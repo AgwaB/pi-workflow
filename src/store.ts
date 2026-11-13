@@ -837,7 +837,8 @@ function isWorkflowLaunchV1Source(value: unknown): boolean {
 	if (isPlainRecordWithKeys(value, ["kind", "name"]))
 		return (
 			value.kind === "tool" &&
-			(value.name === "workflow_run" || value.name === "workflow_dynamic")
+			(value.name === "workflow_run" || value.name === "workflow_dynamic" ||
+				value.name === "workflow_goal_draft" || value.name === "workflow_goal_control")
 		);
 	return false;
 }
@@ -981,7 +982,7 @@ function isWorkflowLaunchV1SemanticCombination(
 	}
 	if (command.state !== "unavailable" || value.routingMode !== "off")
 		return false;
-	if (source.name === "workflow_run")
+	if (source.name === "workflow_run" || source.name === "workflow_goal_draft" || source.name === "workflow_goal_control")
 		return (
 			value.requestKind === "named-workflow" &&
 			(value.profile as Record<string, unknown>).kind !== "not-applicable"

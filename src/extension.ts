@@ -7,7 +7,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, openSync } from "node:fs";
+import { closeSync, lstatSync, openSync } from "node:fs";
 import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import {
 	basename,
@@ -102,6 +102,14 @@ import {
 } from "./store.js";
 import { loadWorkflowSpec } from "./schema.js";
 import { parseGoalWorkflowSpec } from "./goal-workflow-schema.js";
+import {
+	GOAL_CONTROL_GUIDELINES,
+	GOAL_CONTROL_TOOL,
+	GOAL_CONTROL_TOOL_PARAMETERS,
+	GOAL_DRAFT_GUIDELINES,
+	GOAL_DRAFT_TOOL,
+	GOAL_DRAFT_TOOL_PARAMETERS,
+} from "./goal-draft.js";
 import { listWorkflows, resolveWorkflowRef } from "./workflow-specs.js";
 import {
 	type CompiledWorkflow,
@@ -109,6 +117,7 @@ import {
 	type ThinkingLevel,
 	type WorkflowExecutionProfileSelection,
 	type WorkflowRunLaunchCapture,
+	type WorkflowRunRecord,
 	WorkflowValidationError,
 } from "./types.js";
 import {
@@ -420,6 +429,7 @@ export default function workflowExtension(pi: ExtensionAPI): void {
 	registerWorkflowNaturalLanguageTools(pi);
 	registerWorkflowWaitTool(pi);
 	registerGoalTool(pi, process.env);
+	registerGoalConversationTools(pi, goalProduct);
 	// A Goal completion shows its report; other completions keep Pi's default view.
 	pi.registerMessageRenderer?.("workflow-completion", (message, _options, theme) => {
 		const details = message.details as { goalReport?: unknown } | undefined;
@@ -648,6 +658,210 @@ export function registerWorkflowWaitTool(
 	} as any);
 }
 
+/** Definitions this process saved from a model draft, with their exact bytes: only those may be revised in place. */
+const goalDraftFiles = new Map<string, string>();
+
+function toolText(text: string, details: Record<string, unknown> = {}) {
+	return { content: [{ type: "text" as const, text }], details };
+}
+
+/**
+ * Conversation-first Goals: the session model drafts a Goal and the person
+ * confirms it in one dialog; pausing, stopping, continuing and reviewing work
+ * by asking in plain words. Neither tool can start or change a Goal without
+ * the person's choice in a dialog.
+ */
+function registerGoalConversationTools(
+	pi: ExtensionAPI,
+	goalProduct: { runtime: WorkflowGoalEngineRuntime } | undefined,
+	env: NodeJS.ProcessEnv = process.env,
+): void {
+	if (!goalProduct || !isWorkflowSupervisorEnabled(env)) return;
+	pi.registerTool({
+		name: GOAL_DRAFT_TOOL,
+		label: "Workflow Goal draft",
+		description:
+			"Prepare a Goal from a draft and ask the user to confirm it in a dialog. A Goal keeps working until its checks pass or a limit is reached.",
+		promptSnippet: "Use workflow_goal_draft to set up a Goal the user asks for; the user confirms it in a dialog.",
+		promptGuidelines: [...GOAL_DRAFT_GUIDELINES],
+		parameters: GOAL_DRAFT_TOOL_PARAMETERS as any,
+		async execute(_toolCallId: string, params: unknown, _signal: AbortSignal, _onUpdate: unknown, ctx: ExtensionContext) {
+			assertWorkflowToolAllowedForRole();
+			assertWorkflowActionAllowedForRole("goal");
+			const draft = await import("./goal-draft.js");
+			const root = await realpath(ctx.cwd);
+			let built: ReturnType<typeof draft.goalDefinitionFromDraft>;
+			try {
+				built = draft.goalDefinitionFromDraft(params, (path) => {
+					try {
+						const entry = lstatSync(resolvePath(root, path));
+						return entry.isFile() ? "file" : entry.isDirectory() ? "directory" : "other";
+					} catch (error) {
+						return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "other";
+					}
+				});
+			} catch (error) {
+				if (error instanceof draft.GoalDraftError) return toolText(draft.goalDraftReplies.invalid(error.message));
+				throw error;
+			}
+			const name = built.definition.name!;
+			const relativeFile = draft.goalDraftRelativePath(name);
+			const file = resolvePath(root, relativeFile);
+			await prepareGoalDefinitionPath(root, file, true);
+			const existing = await readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
+				if (error.code === "ENOENT") return undefined;
+				throw error;
+			});
+			if (existing !== undefined && goalDraftFiles.get(file) !== existing)
+				return toolText(draft.goalDraftReplies.invalid(`${relativeFile} already exists and was not drafted in this session; choose another name.`));
+			if (existing === undefined) {
+				if (!await writeJsonExclusive(file, built.definition))
+					return toolText(draft.goalDraftReplies.invalid(`${relativeFile} appeared while saving; choose another name.`));
+			} else {
+				await writeJsonAtomic(file, built.definition, undefined, async () => {
+					if (await readFile(file, "utf8") !== existing)
+						throw new Error(`${relativeFile} changed while saving; the draft was not saved.`);
+				});
+			}
+			goalDraftFiles.set(file, await readFile(file, "utf8"));
+			if (!ctx.hasUI || ctx.mode !== "tui" || typeof ctx.ui.select !== "function")
+				return toolText(draft.goalDraftReplies.saveOnly(relativeFile), { definitionPath: relativeFile });
+			const record = params as { objective?: unknown; request?: unknown };
+			const request = (typeof record.request === "string" && record.request.trim()) ||
+				built.definition.goal.objective;
+			let changeRequested = false;
+			const host = workflowGoalPolicyHost(ctx, pi, goalProduct, { onChange: () => { changeRequested = true; } });
+			if (!host) return toolText(draft.goalDraftReplies.saveOnly(relativeFile), { definitionPath: relativeFile });
+			let started: Awaited<ReturnType<typeof startWorkflowRunFromRequest>>;
+			try {
+				started = await startWorkflowRunFromRequest(
+					{ workflow: `./${relativeFile}`, task: request, detach: false },
+					ctx, pi, workflowUiSignalForCwd(ctx.cwd),
+					workflowToolLaunchCapture(GOAL_DRAFT_TOOL, "named-workflow", request, { kind: "base" }),
+					undefined, undefined, host,
+				);
+			} catch (error) {
+				if (changeRequested) {
+					const wanted = await ctx.ui.input?.("What should change?");
+					return toolText(wanted?.trim() ? draft.goalDraftReplies.change(wanted.trim()) : draft.goalDraftReplies.changeWithoutDetails(),
+						{ definitionPath: relativeFile });
+				}
+				const message = error instanceof Error ? error.message : String(error);
+				if (/confirmation cancelled/.test(message))
+					return toolText(draft.goalDraftReplies.cancelled(relativeFile), { definitionPath: relativeFile });
+				return toolText(draft.goalDraftReplies.refused(message), { definitionPath: relativeFile });
+			}
+			const { run } = started;
+			if (run.status !== "running" && run.status !== "completed")
+				return toolText(draft.goalDraftReplies.notStarted(name, run.status, formatHumanRunLaunch(run)), { runId: run.runId });
+			return toolText(draft.goalDraftReplies.started(name, run.runId, built.automatic),
+				{ runId: run.runId, definitionPath: relativeFile });
+		},
+	} as any);
+	pi.registerTool({
+		name: GOAL_CONTROL_TOOL,
+		label: "Workflow Goal control",
+		description:
+			"Pause, stop, continue or review a Goal when the user asks in plain words. The user confirms in a dialog.",
+		promptSnippet: "Use workflow_goal_control when the user asks to pause, stop, continue or review a Goal.",
+		promptGuidelines: [...GOAL_CONTROL_GUIDELINES],
+		parameters: GOAL_CONTROL_TOOL_PARAMETERS as any,
+		async execute(_toolCallId: string, params: unknown, _signal: AbortSignal, _onUpdate: unknown, ctx: ExtensionContext) {
+			assertWorkflowToolAllowedForRole();
+			assertWorkflowActionAllowedForRole("goal");
+			const record = (params ?? {}) as { action?: unknown; goal?: unknown };
+			const action = record.action;
+			if (action !== "pause" && action !== "stop" && action !== "continue" && action !== "judge")
+				return toolText("action must be pause, stop, continue or judge.");
+			if (!ctx.hasUI || ctx.mode !== "tui" || typeof ctx.ui.select !== "function")
+				return toolText("Goals can be paused, stopped, continued or reviewed only from the interactive Pi screen.");
+			const target = await chooseGoalForControl(ctx, action, typeof record.goal === "string" ? record.goal.trim() : "");
+			if (typeof target === "string") return toolText(target);
+			const label = target.name ?? target.runId;
+			try {
+				if (action === "judge")
+					return toolText(await judgeWorkflowGoal(target.runId, ctx, pi, goalProduct), { runId: target.runId });
+				if (action === "pause" || action === "stop") {
+					const pause = action === "pause";
+					const choice = await ctx.ui.select(pause
+						? `Pause the Goal ${label}?\n\n  It finishes the model request in progress, then stops.\n  You can continue it later.`
+						: `Stop the Goal ${label} now?\n\n  The model request in progress is cut off.\n  It can be continued later as a new run, after you confirm again.`,
+					[pause ? "Pause it" : "Stop it now", "Keep it running"]);
+					if (choice !== (pause ? "Pause it" : "Stop it now"))
+						return toolText(`The user chose to keep the Goal ${label} running.`, { runId: target.runId });
+					return toolText(await controlWorkflowGoal(pause ? "pause" : "cancel", target, ctx, pi, goalProduct), { runId: target.runId });
+				}
+				const commands = await import("./goal-workflow-commands.js");
+				const blocker = hasLiveWorkflowGoalAdmission(ctx.cwd, target.runId)
+					? await commands.goalResumeBlocker(ctx.cwd, target).catch(() => "its state could not be checked")
+					: "it was started in an earlier Pi session";
+				if (!blocker) {
+					const choice = await ctx.ui.select(
+						`Continue the Goal ${label}?\n\n  It picks up where it stopped, with the same checks and limits.`,
+						["Continue it", "Not now"]);
+					if (choice !== "Continue it")
+						return toolText(`The user chose not to continue the Goal ${label} now.`, { runId: target.runId });
+					return toolText(await controlWorkflowGoal("resume", target, ctx, pi, goalProduct), { runId: target.runId });
+				}
+				// It cannot pick up in place, so it starts again from where it stopped; the consent dialog asks.
+				const message = await recoverWorkflowGoal(target.runId, ctx, pi, goalProduct,
+					workflowToolLaunchCapture(GOAL_CONTROL_TOOL, "named-workflow", `continue ${target.runId}`, { kind: "base" }));
+				return toolText(`The Goal ${label} could not pick up in place (${blocker}), so after the user confirmed it started again from where it stopped. ${message}`,
+					{ runId: target.runId });
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				if (/confirmation cancelled/.test(message))
+					return toolText(`The user cancelled; the Goal ${label} was not continued.`, { runId: target.runId });
+				if (/requires a non-terminal run/.test(message)) {
+					const now = await readRunRecord(ctx.cwd, target.runId).catch(() => undefined);
+					return toolText(`The Goal ${label} ${goalStateInWords(now?.status ?? "ended")} before Pi could ${action === "pause" ? "pause" : "stop"} it; nothing was changed.`,
+						{ runId: target.runId });
+				}
+				return toolText(`That did not work: ${message}`, { runId: target.runId });
+			}
+		},
+	} as any);
+}
+
+function goalStateInWords(status: string): string {
+	return status === "completed" ? "has already finished"
+		: status === "running" ? "is still running"
+			: status === "interrupted" ? "is stopped"
+				: `has already ended (${status})`;
+}
+
+/** The Goal the person means: by ID or name, or the only one that fits, or their choice. */
+async function chooseGoalForControl(
+	ctx: ExtensionContext,
+	action: "pause" | "stop" | "continue" | "judge",
+	wanted: string,
+): Promise<WorkflowRunRecord | string> {
+	const commands = await import("./goal-workflow-commands.js");
+	const runs = (await commands.listOrdinaryWorkflowGoals(ctx.cwd)).filter((run) => !run.parentRunId);
+	const fits = (run: WorkflowRunRecord) =>
+		action === "continue" ? run.status === "interrupted" : run.status === "running";
+	const named = wanted
+		? runs.filter((run) => run.runId === wanted || run.runId.startsWith(wanted) || run.name === wanted)
+		: undefined;
+	const matching = (named ?? runs).filter(fits);
+	const verb = { pause: "pause", stop: "stop", continue: "continue", judge: "review" }[action];
+	if (!matching.length) {
+		if (named?.length) {
+			const run = [...named].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]!;
+			return `The Goal ${run.name ?? run.runId} ${goalStateInWords(run.status)}, so there is nothing to ${verb}.`;
+		}
+		return wanted ? `No Goal in this project matches "${wanted}".`
+			: action === "continue" ? "No stopped Goal in this project can be continued."
+				: "No Goal is running in this project.";
+	}
+	if (matching.length === 1) return matching[0]!;
+	const newestFirst = [...matching].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+	const labels = newestFirst.map((run) => `${run.name ?? "Goal"} · ${run.status} · ${run.runId}`);
+	const choice = await ctx.ui.select(`Which Goal should Pi ${verb}?`, [...labels, "None"]);
+	const index = choice === undefined ? -1 : labels.indexOf(choice);
+	return index >= 0 ? newestFirst[index]! : "The user did not choose a Goal; nothing was changed.";
+}
+
 export function registerGoalTool(
 	pi: ExtensionAPI,
 	env: NodeJS.ProcessEnv = process.env,
@@ -665,7 +879,7 @@ export function registerGoalTool(
 			"Do not treat Goal registration as production activation or dispatch authority.",
 			"Status is a concise persisted observation, not live freshness; criteria exposes the original profile and criteria, evidence exposes exact receipts and artifact references.",
 			"To tell the user how a Goal went, use status: it reports each attempt (criterion verdicts, test output summary, the worker's own note), what was applied to the working tree with line counts, cost and the next step. Explain that in plain words — what was wrong, what changed, what passed — and read the changed files when the user wants the substance; evidence is raw audit data, not a summary.",
-			"Tool create/control/wait/recover/apply/background requests have no authority. Author via interactive /workflow goal create, execute via goal run; pause/cancel/resume require the original admitted live interactive session.",
+			"This tool only reads. To set up a Goal use workflow_goal_draft; to pause, stop, continue or review one use workflow_goal_control. Both ask the user to confirm in a dialog.",
 			"Missing or ambiguous evidence is UNKNOWN, never reconstructed achievement.",
 		],
 		parameters: GOAL_TOOL_PARAMETERS as any,
@@ -2920,7 +3134,7 @@ function workflowSlashLaunchCapture(
 }
 
 function workflowToolLaunchCapture(
-	name: "workflow_run" | "workflow_dynamic",
+	name: "workflow_run" | "workflow_dynamic" | "workflow_goal_draft" | "workflow_goal_control",
 	requestKind: "named-workflow" | "direct-dynamic",
 	task: string,
 	profile: WorkflowRunLaunchCapture["profile"],
@@ -3911,8 +4125,8 @@ export async function notifyUnfinishedRuns(
 			const next = !goalRunIds.has(run.runId)
 				? `/workflow resume ${run.runId}`
 				: run.status === "interrupted"
-					? `/workflow goal recover ${run.runId}`
-					: `/workflow goal status ${run.runId}`;
+					? "ask Pi to continue it"
+					: "ask Pi about it";
 			return `- ${run.name ?? "(unnamed)"} ${run.runId}${parent}: ${statusLabel}${counts} — ${next}`;
 		});
 	if (needingNotice.length > UNFINISHED_RUN_NOTICE_MAX_RUNS)
@@ -4072,6 +4286,7 @@ function workflowGoalPolicyHost(
 	ctx: ExtensionContext,
 	api: ExtensionAPI,
 	goalProduct: { runtime: WorkflowGoalEngineRuntime } | undefined,
+	consentOptions: GoalConsentOptions = {},
 ): WorkflowGoalPolicyHost | undefined {
 	if (!goalProduct || !ctx.hasUI || ctx.mode !== "tui") return undefined;
 	let runtimeDefaults: WorkflowGoalPolicyHost["currentRuntime"] | undefined;
@@ -4085,35 +4300,50 @@ function workflowGoalPolicyHost(
 		get availableModels() {
 			return models ??= availableWorkflowModels(ctx) ?? [];
 		},
-		confirm: (preview) => confirmGoalPreview(ctx, preview),
+		confirm: (preview) => confirmGoalPreview(ctx, preview, consentOptions),
 	};
 }
 
+interface GoalConsentOptions {
+	/** Offer "Change something"; called when the person picks it (the consent is declined). */
+	onChange?: () => void;
+}
+
+let goalConsentPreviewObserver: ((preview: object) => void) | undefined;
+
+/** Tests observe the exact preview a consent dialog is bound to. */
+export function observeGoalConsentPreviewForTests(observer?: (preview: object) => void): void {
+	goalConsentPreviewObserver = observer;
+}
+
 /**
- * Goal consent: a one-screen summary above the choices, with the full preview
- * (what the consent is bound to) one choice away. A host without a selector or
- * viewer falls back to the full preview in a plain confirmation.
+ * Goal consent: a plain-language summary of everything the person agrees to,
+ * above the choices. A profile exception keeps its exact preview one choice away.
  */
-async function confirmGoalPreview(ctx: ExtensionContext, preview: object): Promise<boolean> {
+async function confirmGoalPreview(ctx: ExtensionContext, preview: object, options: GoalConsentOptions = {}): Promise<boolean> {
 	const consent = await import("./goal-consent-summary.js");
-	const exception = consent.isGoalProfileExceptionPreview(preview);
-	const title = exception ? "Confirm Goal profile exception" : "Confirm Goal execution";
+	goalConsentPreviewObserver?.(preview);
+	// Wrap to the terminal (less the dialog's padding) so Pi does not wrap again.
+	const width = process.stdout.columns ? process.stdout.columns - 4 : undefined;
+	if (!consent.isGoalProfileExceptionPreview(preview)) {
+		const title = consent.GOAL_CONSENT_TITLE;
+		const summary = consent.formatGoalExecutionConsent(preview, width);
+		if (typeof ctx.ui.select !== "function") return ctx.ui.confirm(title, summary);
+		const choice = await ctx.ui.select(`${title}\n${summary}`, [consent.GOAL_CONSENT_RUN,
+			...(options.onChange ? [consent.GOAL_CONSENT_CHANGE] : []), consent.GOAL_CONSENT_CANCEL]);
+		if (choice === consent.GOAL_CONSENT_CHANGE) options.onChange?.();
+		return choice === consent.GOAL_CONSENT_RUN;
+	}
+	const title = "Confirm Goal profile exception";
 	if (typeof ctx.ui.select !== "function" ||
 		(typeof ctx.ui.custom !== "function" && typeof ctx.ui.editor !== "function"))
 		return ctx.ui.confirm(title, JSON.stringify(preview, null, 2));
-	// Wrap to the terminal (less the dialog's padding) so Pi does not wrap again.
-	const width = process.stdout.columns ? process.stdout.columns - 4 : undefined;
-	const details = exception
-		? `${consent.formatGoalProfileExceptionConsent(preview, width)}\n\n${"─".repeat(40)}\nExact preview this consent is bound to (JSON)\n${JSON.stringify(preview, null, 2)}`
-		: consent.formatGoalExecutionDetails(preview, width);
-	const summary = exception
-		? consent.formatGoalProfileExceptionConsent(preview, width)
-		: consent.formatGoalExecutionConsent(preview, width);
-	const accept = exception ? consent.GOAL_CONSENT_APPLY_EXCEPTION : consent.GOAL_CONSENT_RUN;
+	const summary = consent.formatGoalProfileExceptionConsent(preview, width);
+	const details = `${summary}\n\n${"─".repeat(40)}\nExact preview this consent is bound to (JSON)\n${JSON.stringify(preview, null, 2)}`;
 	for (;;) {
 		const choice = await ctx.ui.select(`${title}\n${summary}`,
-			[accept, consent.GOAL_CONSENT_DETAILS, consent.GOAL_CONSENT_CANCEL]);
-		if (choice !== consent.GOAL_CONSENT_DETAILS) return choice === accept;
+			[consent.GOAL_CONSENT_APPLY_EXCEPTION, consent.GOAL_CONSENT_DETAILS, consent.GOAL_CONSENT_CANCEL]);
+		if (choice !== consent.GOAL_CONSENT_DETAILS) return choice === consent.GOAL_CONSENT_APPLY_EXCEPTION;
 		await (await import("./goal-text-viewer.js")).showGoalTextViewer(ctx,
 			`${title}: full details (read-only; Esc or Enter returns)`, details);
 	}
@@ -4285,59 +4515,8 @@ async function handleWorkflowGoalCommand(
 	if (/^judge(?:\s|$)/.test(suffix)) {
 		const [, runId, ...extra] = suffix.split(/\s+/);
 		if (!runId || extra.length) throw new Error("Goal judge requires exactly one workflow run ID; verdicts are selected only in the TUI.");
-		assertWorkflowActionAllowedForRole("goal");
-		if (!ctx.hasUI || ctx.mode !== "tui" || typeof ctx.ui.select !== "function")
-			throw new Error("Goal judgment requires the interactive Pi TUI.");
-		const host = workflowGoalPolicyHost(ctx, api, goalProduct);
-		if (!host) throw new Error("Goal judgment requires the original live interactive host.");
-		const uiSignal = workflowUiSignalForCwd(ctx.cwd);
-		const dialog = new AbortController();
-		const dialogSignal = AbortSignal.any([uiSignal, dialog.signal]);
-		let capability: object | undefined;
-		let consumed = false;
-		try {
-			const review = await beginWorkflowGoalHumanReview(ctx.cwd, runId, host, dialogSignal);
-			capability = review.capability;
-			const snapshot = review.snapshot as Readonly<Record<string, unknown>>;
-			const criterionId = String(snapshot.criterionId ?? "");
-			// The judgment stays bound to the exact captured subject; the dialog shows
-			// it readably (the change as a diff) with the exact bytes one choice away.
-			const judgment = await import("./goal-judgment.js");
-			const context = await goalJudgmentContext(ctx.cwd, runId, criterionId);
-			const view = await judgment.describeGoalJudgment(snapshot, context,
-				(path) => readGoalOriginText(ctx.cwd, path), process.stdout.columns ? process.stdout.columns - 4 : undefined);
-			const canShow = typeof ctx.ui.custom === "function" || typeof ctx.ui.editor === "function";
-			const options = [judgment.GOAL_JUDGE_ACCEPT, judgment.GOAL_JUDGE_REJECT,
-				...(canShow ? [judgment.GOAL_JUDGE_SHOW] : []), judgment.GOAL_JUDGE_PENDING];
-			let choice: string | undefined;
-			for (;;) {
-				choice = await ctx.ui.select(view.summary, options);
-				if (choice !== judgment.GOAL_JUDGE_SHOW) break;
-				await (await import("./goal-text-viewer.js")).showGoalTextViewer(ctx,
-					"Goal judgment: everything (read-only; Esc or Enter returns)", view.details);
-			}
-			const label = context.goalName ? `Goal ${context.goalName}` : `Goal ${runId}`;
-			if (choice === judgment.GOAL_JUDGE_ACCEPT || choice === judgment.GOAL_JUDGE_REJECT) {
-				consumed = true;
-				await submitWorkflowGoalHumanReview(
-					ctx.cwd,
-					runId,
-					host,
-					review.capability,
-					choice === judgment.GOAL_JUDGE_ACCEPT ? "accept" : "reject",
-					dialogSignal,
-				);
-				emit(ctx, `${label}: judgment recorded (${criterionId} ${choice === judgment.GOAL_JUDGE_ACCEPT ? "accepted" : "rejected"}); the Goal continues.`, "info");
-				return;
-			}
-			discardWorkflowGoalHumanReview(review.capability);
-			consumed = true;
-			emit(ctx, `${label}: judgment left pending; it keeps waiting for you (/workflow goal judge ${runId}).`, "info");
-			return;
-		} finally {
-			dialog.abort();
-			if (capability && !consumed) discardWorkflowGoalHumanReview(capability);
-		}
+		await judgeWorkflowGoal(runId, ctx, api, goalProduct);
+		return;
 	}
 	if (/^(?:list|status|criteria|evidence|wait|pause|resume|cancel|apply|recover|background)(?: |$)/.test(suffix)) {
 		const commands = await import("./goal-workflow-commands.js");
@@ -4373,48 +4552,7 @@ async function handleWorkflowGoalCommand(
 			emit(ctx, action === "status" && ctx.hasUI ? commands.summarizeOrdinaryWorkflowGoal(result) : JSON.stringify(result, null, 2), "info");
 			return;
 		}
-		assertWorkflowActionAllowedForRole("goal");
-		if (!ctx.hasUI || ctx.mode !== "tui") throw new Error("Ordinary Goal mutations require the interactive Pi TUI.");
-		const host = workflowGoalPolicyHost(ctx, api, goalProduct);
-		if (!host) throw new Error("Ordinary Goal original live interactive host unavailable");
-		const uiSessionSignal = action === "resume" ? workflowUiSignalForCwd(ctx.cwd) : undefined;
-		let updated: Awaited<ReturnType<typeof stopRun>>["run"];
-		try {
-			if (action === "resume") {
-				updated = (await resumeRun(ctx.cwd, run.runId, { dynamicUi: dynamicUiFromContext(ctx), goalPolicyHost: host })).run;
-			} else {
-				// pause stops after the model requests in flight finish (their usage
-				// stays known, so the run can resume); cancel stops at once.
-				const label = run.name ? `${run.name} (${run.runId})` : run.runId;
-				const pausing = action === "pause"
-					? await pauseWorkflowGoalGracefully(ctx.cwd, run.runId, {
-						onWait: () => emit(ctx, `Goal ${label} is pausing: its current model request finishes first (up to 2 min).`, "info"),
-					})
-					: undefined;
-				// After a stop, held requests are refused (never let through, so
-				// nothing starts after the pause); if the stop fails they continue.
-				try { updated = (await stopRunOrReportFinishedStop(ctx.cwd, run.runId, host)).run; pausing?.deny(); }
-				finally { pausing?.release(); }
-			}
-		} catch (error) {
-			if (action !== "resume") throw error;
-			// A stopped run that cannot resume is continued as a new run.
-			const stopped = await readRunRecord(ctx.cwd, run.runId).catch(() => undefined);
-			const message = error instanceof Error ? error.message : String(error);
-			if (stopped?.status !== "interrupted" || /was continued as/.test(message)) throw error;
-			const blocker = await commands.goalResumeBlocker(ctx.cwd, stopped).catch(() => null);
-			throw new Error(`${message}. This run cannot resume${blocker ? ` because ${blocker}` : ""}; to continue, start a new run ` +
-				`from where it stopped: /workflow goal recover ${run.runId} (asks for consent again).`);
-		}
-		if (uiSessionSignal) {
-			if (updated.status === "running" && !uiSessionSignal.aborted) {
-				await startWorkflowFeedbackTracking(ctx, api, updated.runId, uiSessionSignal);
-			}
-			if (uiSessionSignal.aborted) return;
-		}
-		// Warning level as before. The automated run notice starts with "Workflow <runId> <status> (".
-		emit(ctx, commands.goalControlMessage(action as "pause" | "cancel" | "resume", updated,
-			action === "resume" ? null : await commands.goalResumeBlocker(ctx.cwd, updated).catch(() => null)), "warning");
+		await controlWorkflowGoal(action as "pause" | "cancel" | "resume", run, ctx, api, goalProduct);
 		return;
 	}
 	if (suffix === "protected" || suffix.startsWith("protected "))
@@ -4432,9 +4570,20 @@ async function handleWorkflowGoalCommand(
 		await handleWorkflowCommand(suffix, ctx, api, goalProduct);
 		return;
 	}
-	if (suffix && !suffix.startsWith("create "))
+	if (suffix && suffix !== "create" && !suffix.startsWith("create "))
 		throw new Error("Unknown /workflow goal action. Use /workflow goal help.");
-	let objective = suffix.startsWith("create ") ? suffix.slice("create ".length).trim() : "";
+	const createArgs = suffix.startsWith("create ") ? suffix.slice("create ".length).trim() : "";
+	const manual = /^--manual(?:\s|$)/.test(createArgs);
+	if (!manual) {
+		// The session model reads the conversation and the project, drafts the
+		// Goal and asks the person to confirm it in one dialog.
+		const { goalDraftInstruction } = await import("./goal-draft.js");
+		api.sendMessage({ customType: "workflow-goal-draft", content: goalDraftInstruction(createArgs), display: false },
+			{ triggerTurn: true, deliverAs: "followUp" });
+		emit(ctx, "Pi is preparing the Goal from your request. It will ask you to confirm before anything runs.", "info");
+		return;
+	}
+	let objective = createArgs.slice("--manual".length).trim();
 	if (!objective) objective = (await ctx.ui.input("Goal objective"))?.trim() ?? "";
 	if (!objective) {
 		emit(ctx, "Goal authoring cancelled; no definition, profile preference, or run was created.", "info");
@@ -4677,6 +4826,128 @@ async function handleWorkflowGoalCommand(
 }
 
 /**
+ * Pause (after the model requests in flight), cancel (at once) or resume a Goal
+ * run in its original live session. Emits and returns the outcome.
+ */
+async function controlWorkflowGoal(
+	action: "pause" | "cancel" | "resume",
+	run: WorkflowRunRecord,
+	ctx: ExtensionContext,
+	api: ExtensionAPI,
+	goalProduct: { runtime: WorkflowGoalEngineRuntime } | undefined,
+): Promise<string> {
+	const commands = await import("./goal-workflow-commands.js");
+	assertWorkflowActionAllowedForRole("goal");
+	if (!ctx.hasUI || ctx.mode !== "tui") throw new Error("Ordinary Goal mutations require the interactive Pi TUI.");
+	const host = workflowGoalPolicyHost(ctx, api, goalProduct);
+	if (!host) throw new Error("Ordinary Goal original live interactive host unavailable");
+	const uiSessionSignal = action === "resume" ? workflowUiSignalForCwd(ctx.cwd) : undefined;
+	let updated: Awaited<ReturnType<typeof stopRun>>["run"];
+	try {
+		if (action === "resume") {
+			updated = (await resumeRun(ctx.cwd, run.runId, { dynamicUi: dynamicUiFromContext(ctx), goalPolicyHost: host })).run;
+		} else {
+			// pause stops after the model requests in flight finish (their usage
+			// stays known, so the run can resume); cancel stops at once.
+			const label = run.name ? `${run.name} (${run.runId})` : run.runId;
+			const pausing = action === "pause"
+				? await pauseWorkflowGoalGracefully(ctx.cwd, run.runId, {
+					onWait: () => emit(ctx, `Goal ${label} is pausing: its current model request finishes first (up to 2 min).`, "info"),
+				})
+				: undefined;
+			// After a stop, held requests are refused (never let through, so
+			// nothing starts after the pause); if the stop fails they continue.
+			try { updated = (await stopRunOrReportFinishedStop(ctx.cwd, run.runId, host)).run; pausing?.deny(); }
+			finally { pausing?.release(); }
+		}
+	} catch (error) {
+		if (action !== "resume") throw error;
+		// A stopped run that cannot resume is continued as a new run.
+		const stopped = await readRunRecord(ctx.cwd, run.runId).catch(() => undefined);
+		const message = error instanceof Error ? error.message : String(error);
+		if (stopped?.status !== "interrupted" || /was continued as/.test(message)) throw error;
+		const blocker = await commands.goalResumeBlocker(ctx.cwd, stopped).catch(() => null);
+		throw new Error(`${message}. This run cannot pick up in place${blocker ? ` because ${blocker}` : ""}; to continue, ` +
+			"ask Pi to continue it: it starts again from where it stopped, after you confirm.");
+	}
+	const message = commands.goalControlMessage(action, updated,
+		action === "resume" ? null : await commands.goalResumeBlocker(ctx.cwd, updated).catch(() => null));
+	if (uiSessionSignal) {
+		if (updated.status === "running" && !uiSessionSignal.aborted) {
+			await startWorkflowFeedbackTracking(ctx, api, updated.runId, uiSessionSignal);
+		}
+		if (uiSessionSignal.aborted) return message;
+	}
+	// Warning level as before. The automated run notice starts with "Workflow <runId> <status> (".
+	emit(ctx, message, "warning");
+	return message;
+}
+
+/** The review dialog of a check that waits for the person; returns the outcome in plain words. */
+async function judgeWorkflowGoal(
+	runId: string,
+	ctx: ExtensionContext,
+	api: ExtensionAPI,
+	goalProduct: { runtime: WorkflowGoalEngineRuntime } | undefined,
+): Promise<string> {
+	assertWorkflowActionAllowedForRole("goal");
+	if (!ctx.hasUI || ctx.mode !== "tui" || typeof ctx.ui.select !== "function")
+		throw new Error("Goal judgment requires the interactive Pi TUI.");
+	const host = workflowGoalPolicyHost(ctx, api, goalProduct);
+	if (!host) throw new Error("Goal judgment requires the original live interactive host.");
+	const uiSignal = workflowUiSignalForCwd(ctx.cwd);
+	const dialog = new AbortController();
+	const dialogSignal = AbortSignal.any([uiSignal, dialog.signal]);
+	let capability: object | undefined;
+	let consumed = false;
+	try {
+		const review = await beginWorkflowGoalHumanReview(ctx.cwd, runId, host, dialogSignal);
+		capability = review.capability;
+		const snapshot = review.snapshot as Readonly<Record<string, unknown>>;
+		const criterionId = String(snapshot.criterionId ?? "");
+		// The judgment stays bound to the exact captured subject; the dialog shows
+		// it readably (the change as a diff) with the exact bytes one choice away.
+		const judgment = await import("./goal-judgment.js");
+		const context = await goalJudgmentContext(ctx.cwd, runId, criterionId);
+		const view = await judgment.describeGoalJudgment(snapshot, context,
+			(path) => readGoalOriginText(ctx.cwd, path), process.stdout.columns ? process.stdout.columns - 4 : undefined);
+		const canShow = typeof ctx.ui.custom === "function" || typeof ctx.ui.editor === "function";
+		const options = [judgment.GOAL_JUDGE_ACCEPT, judgment.GOAL_JUDGE_REJECT,
+			...(canShow ? [judgment.GOAL_JUDGE_SHOW] : []), judgment.GOAL_JUDGE_PENDING];
+		let choice: string | undefined;
+		for (;;) {
+			choice = await ctx.ui.select(view.summary, options);
+			if (choice !== judgment.GOAL_JUDGE_SHOW) break;
+			await (await import("./goal-text-viewer.js")).showGoalTextViewer(ctx,
+				"Goal judgment: everything (read-only; Esc or Enter returns)", view.details);
+		}
+		const label = context.goalName ? `Goal ${context.goalName}` : `Goal ${runId}`;
+		if (choice === judgment.GOAL_JUDGE_ACCEPT || choice === judgment.GOAL_JUDGE_REJECT) {
+			consumed = true;
+			await submitWorkflowGoalHumanReview(
+				ctx.cwd,
+				runId,
+				host,
+				review.capability,
+				choice === judgment.GOAL_JUDGE_ACCEPT ? "accept" : "reject",
+				dialogSignal,
+			);
+			const recorded = `${label}: your judgment is recorded (${choice === judgment.GOAL_JUDGE_ACCEPT ? "accepted" : "rejected"}); the Goal continues.`;
+			emit(ctx, recorded, "info");
+			return recorded;
+		}
+		discardWorkflowGoalHumanReview(review.capability);
+		consumed = true;
+		const pending = `${label}: no judgment given; it keeps waiting for you. Ask Pi to review it when you are ready.`;
+		emit(ctx, pending, "info");
+		return pending;
+	} finally {
+		dialog.abort();
+		if (capability && !consumed) discardWorkflowGoalHumanReview(capability);
+	}
+}
+
+/**
  * Cold recovery: a new run of the interrupted Goal's original definition, with
  * fresh consent, prior requests counted against the cap, the last original
  * oracle feedback, and the last observed candidate when the origin is
@@ -4684,10 +4955,11 @@ async function handleWorkflowGoalCommand(
  */
 async function recoverWorkflowGoal(
 	id: string,
-	ctx: ExtensionCommandContext,
+	ctx: ExtensionContext,
 	api: ExtensionAPI,
 	goalProduct: { runtime: WorkflowGoalEngineRuntime } | undefined,
-): Promise<void> {
+	launchCapture?: WorkflowRunLaunchCapture,
+): Promise<string> {
 	assertWorkflowActionAllowedForRole("goal");
 	if (!ctx.hasUI || ctx.mode !== "tui") throw new Error("Goal recovery requires the interactive Pi TUI.");
 	const host = workflowGoalPolicyHost(ctx, api, goalProduct);
@@ -4709,17 +4981,19 @@ async function recoverWorkflowGoal(
 				...(launch.executionProfile ? { executionProfile: launch.executionProfile } : {}),
 			},
 			ctx, api, uiSessionSignal,
-			workflowSlashLaunchCapture("run", "named-workflow", "off", launch.task, `goal recover ${run.runId}`),
+			launchCapture ?? workflowSlashLaunchCapture("run", "named-workflow", "off", launch.task, `goal recover ${run.runId}`),
 			undefined, undefined, host, launch.plan,
 		);
 		recovered = result.run.runId;
 		await recovery.completeWorkflowGoalRecovery(ctx.cwd, run.runId, recovered);
+		const message = `Goal ${run.runId} recovered as ${recovered} (${launch.plan.priorRequests} prior request(s) counted; ` +
+			`${launch.plan.seed ? `continuing from the last candidate of generation ${launch.plan.seed.generation}` :
+				launch.plan.seedSkipped ? `starting from the origin: ${launch.plan.seedSkipped}` : "starting from the origin"}).`;
 		if (!uiSessionSignal.aborted) {
-			emit(ctx, `Goal ${run.runId} recovered as ${recovered} (${launch.plan.priorRequests} prior request(s) counted; ` +
-				`${launch.plan.seed ? `continuing from the last candidate of generation ${launch.plan.seed.generation}` :
-					launch.plan.seedSkipped ? `starting from the origin: ${launch.plan.seedSkipped}` : "starting from the origin"}).`, "info");
+			emit(ctx, message, "info");
 			emitRunStartResult(ctx, result.run.status, result.text);
 		}
+		return message;
 	} finally {
 		// The successor run (and the marker) now prevent a second recovery; the
 		// lease only guarded the consent window.
@@ -5377,7 +5651,7 @@ function formatError(error: unknown): string {
 }
 
 function emitRunStartResult(
-	ctx: ExtensionCommandContext,
+	ctx: ExtensionContext,
 	status: string,
 	text: string,
 ): void {
@@ -5390,7 +5664,7 @@ function emitRunStartResult(
 }
 
 function emit(
-	ctx: ExtensionCommandContext,
+	ctx: ExtensionContext,
 	text: string,
 	level: "info" | "warning" | "error",
 ): void {

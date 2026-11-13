@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  formatGoalExecutionDetails,
   formatGoalExecutionConsent,
   formatGoalProfileExceptionConsent,
   isGoalProfileExceptionPreview,
@@ -39,53 +38,66 @@ function preview(overrides = {}) {
   };
 }
 
-test("the execution consent fits on one screen and names what the Goal may do", () => {
-  const summary = formatGoalExecutionConsent(preview());
+test("the execution consent is plain language, fits on one screen and names what the Goal may do", () => {
+  const summary = formatGoalExecutionConsent({ ...preview(), exclusions: ["deployment", "credentials"] });
   const lines = summary.split("\n");
-  assert.ok(lines.length <= 30, summary);
+  assert.ok(lines.length <= 41, summary);
   assert.ok(lines.every(line => line.length <= 160), summary);
-  assert.match(summary, /^Goal: csv-parser$/m);
-  assert.match(summary, /^Objective \(saved in the definition\): Make parseCsvLine/m);
-  assert.ok(lines.filter(line => /^ {37}\S/.test(line)).length <= 2, "objective is at most three lines");
-  assert.match(summary, /^This run \(your request\): Implement the parser described by the Goal\.$/m);
-  assert.match(summary, /^Done when all 4 criteria hold:$/m);
-  assert.match(summary, /• tests-pass — command passes: node --test test\/csv\.test\.mjs \(timeout 60s\)/);
-  assert.match(summary, /• quality — model rubric, min score 1: Score 1 only if the code is readable/);
-  assert.match(summary, /• owner — your judgment: Owner signs off/);
-  assert.match(summary, /• exact \[summary\] — exact value at \$\.result = \{"ok":true\}/);
-  assert.match(summary, /^May change: src\/csv\.mjs$/m);
-  assert.match(summary, /^Protected: PROTECTED\.md, test\/csv\.test\.mjs$/m);
-  assert.match(summary, /^Allowed: read, write in a separate candidate copy, verify, apply verified changes to your working tree, run declared child workflows$/m);
-  assert.match(summary, /^Child workflows: explain \(Goal\), lint \(workflow\)$/m);
-  assert.match(summary, /^Models: all roles openai-codex\/gpt-6-luna · medium$/m);
-  assert.match(summary, /^Requests: 40 · cost: no cap · attempts \(plan \+ replans\): 10 · Fast: on \(priority tier\)$/m);
-  assert.match(summary, /without asking again\.$/);
+  assert.doesNotMatch(summary, /producerId|candidate-write|origin-apply|"executionFoundation"|resultSlot|\$\.result/,
+    "no internal field names");
+  assert.match(summary, /^  csv-parser\n  Make parseCsvLine/m);
+  const objective = lines.slice(lines.indexOf("  csv-parser") + 1, lines.findIndex(line => line.startsWith("  This time:")));
+  assert.equal(objective.length, 3, "a long objective takes at most three lines");
+  const cut = formatGoalExecutionConsent(preview(), 80).split("\n");
+  assert.match(cut[cut.indexOf("  csv-parser") + 3], /…$/, "and is cut, visibly, when longer");
+  assert.match(summary, /^  This time: Implement the parser described by the Goal\.$/m);
+  assert.match(summary, /^  Finished when all of these hold$/m);
+  assert.match(summary, /^    • `node --test test\/csv\.test\.mjs` succeeds\. It runs in a sandbox, on a copy of your files, for up to 1 min\.$/m);
+  assert.match(summary, /^    • A model judges that: Score 1 only if the code is readable and handles quotes\.$/m);
+  assert.match(summary, /^    • You accept that: Owner signs off$/m);
+  assert.match(summary, /^    • The result is exactly \{"ok":true\}$/m);
+  assert.match(summary, /^  What it may change\n    • src\/csv\.mjs\n  What it never changes\n    • PROTECTED\.md\n    • test\/csv\.test\.mjs$/m);
+  assert.match(summary, /^  When it succeeds\n    • The checked changes are copied into your files\. If those files changed in the meantime, nothing is copied\.$/m);
+  assert.match(summary, /^  Other workflows it may run\n    • explain: a Goal/m);
+  assert.match(summary, /^    • lint: a workflow/m);
+  assert.match(summary, /^  Limits\n    • Up to 10 tries and 40 model requests\. No cost limit\.$/m);
+  assert.match(summary, /^    • Fast: every request asks for priority processing \(costs more\)\.$/m);
+  assert.match(summary, /^    • It cannot publish, deploy, or read your credentials\.$/m);
+  assert.match(summary, /^  Models\n    • openai-codex\/gpt-6-luna, thinking medium$/m);
+  assert.match(summary, /keeps working without asking again until the checks pass or a limit is reached\.$/);
 });
 
-test("the execution consent states candidate-only results, mixed models, recovery and many criteria", () => {
+test("the execution consent wraps to the terminal and states copy-only results, mixed models, recovery and many checks", () => {
+  const narrow = formatGoalExecutionConsent(preview(), 80);
+  assert.ok(narrow.split("\n").every(line => line.length <= 80), narrow);
+  assert.match(narrow, /^    • `node --test test\/csv\.test\.mjs` succeeds\. It runs in a sandbox, on a copy\n      of your files/m,
+    "a wrapped bullet continues under its text");
   const base = preview();
   const goal = { ...base.definition.goal,
     criteria: Array.from({ length: 9 }, (_, index) => rubric(`c${index}`, "x")),
-    authority: { allowedPaths: [], protectedPaths: [], allowedEffects: ["read", "candidate-write", "verify"] },
-    limits: undefined };
+    authority: { allowedPaths: ["src/a.ts"], protectedPaths: [], allowedEffects: ["read", "candidate-write", "verify"] },
+    limits: { costMicros: 500_000 } };
   const summary = formatGoalExecutionConsent(preview({
     definition: { name: "mixed", goal },
-    profile: { roles: [{ role: "planning", model: "a/x", thinking: "high" }, { role: "verification", model: "b/y", thinking: "low" }] },
+    profile: { roles: [{ role: "planning", model: "a/x", thinking: "high" }, { role: "research-execution", model: "a/x", thinking: "high" },
+      { role: "verification", model: "b/y", thinking: "low" }] },
     workflows: [],
     recovery: { fromRunId: "workflow_old", priorRequests: 7, priorGenerations: 2, carriedCandidate: ["src/a.ts"] },
   }));
-  assert.match(summary, /^  … and 3 more \(see full details\)$/m);
-  assert.match(summary, /^Allowed: read, write in a separate candidate copy, verify$/m, "no child workflows, no child effect");
-  assert.match(summary, /^May change: nothing \(no file paths\)$/m);
-  assert.match(summary, /^Results stay in the candidate copy; your working tree is not changed\.$/m);
-  assert.match(summary, /^Models: planning a\/x · high; verification b\/y · low$/m);
-  assert.match(summary, /^Requests: no cap · cost: no cap · attempts \(plan \+ replans\): 10$/m);
-  assert.match(summary, /^Recovers workflow_old: counts its 2 attempt\(s\) and 7 request\(s\); starts from its last candidate \(src\/a\.ts\)\.$/m);
-  assert.doesNotMatch(summary, /Child workflows|Fast/);
+  assert.match(summary, /^    • and 3 more checks$/m);
+  assert.match(summary, /^    • Your files are not changed; the result stays in a separate copy\.$/m);
+  assert.doesNotMatch(summary, /What it never changes|Other workflows|Fast|cannot publish/);
+  assert.match(summary, /^  Models\n    • a\/x, thinking high\n    • Checking uses b\/y, thinking low$/m);
+  assert.match(summary, /^    • Up to 10 tries and no limit on model requests\. Estimated cost limit: \$0\.50\.$/m);
+  assert.match(summary, /^  Continues an earlier run\n    • Picks up from workflow_old: its 2 tries and 7 requests count toward the limits\.\n    • Starts from its last changes \(src\/a\.ts\)\.$/m);
+  const readOnly = formatGoalExecutionConsent(preview({ definition: { name: "r", goal: { ...goal,
+    authority: { allowedPaths: [], protectedPaths: [], allowedEffects: ["read", "verify"] } } } }));
+  assert.match(readOnly, /^  What it may change\n    • No files$/m);
+  assert.match(readOnly, /^    • Nothing is written; it only reads and checks\.$/m);
   const reset = formatGoalExecutionConsent(preview({ recovery: { fromRunId: "w", priorRequests: 1, priorGenerations: 1,
     carriedCandidate: [], candidateNotCarried: "the origin changed" } }));
-  assert.match(reset, /starts from the working tree \(the origin changed\)\./);
-  assert.match(formatGoalExecutionConsent({}), /could not be summarized; open the full details/);
+  assert.match(reset, /Starts from your current files \(the origin changed\)\./);
+  assert.match(formatGoalExecutionConsent({}), /could not be summarized, so it should not be started/);
 });
 
 test("the profile exception consent names the task, the runtime change and the reason", () => {
@@ -101,39 +113,4 @@ test("the profile exception consent names the task, the runtime change and the r
     "Reason: needs a stronger verifier",
     "Only this task changes; saved profiles, other tasks and shared limits stay as they are.",
   ].join("\n"));
-});
-
-
-test("full details explain every part in plain language and end with the exact bound preview", () => {
-  const value = preview({ exclusions: ["deployment", "arbitrary-commands", "cost-accounting"],
-    profile: { name: "captured", roles: [{ role: "planning", model: "openai-codex/gpt-6.1-sol", thinking: "xhigh" },
-      { role: "verification", model: "openai-codex/gpt-6-luna", thinking: "high" }] },
-    workflows: [{ id: "explain", uses: "./explain.json", definition: { name: "explain", goal: { objective: "Explain unknown outcomes." } } }],
-    recovery: { fromRunId: "workflow_old", priorRequests: 3, priorGenerations: 1, carriedCandidate: [], feedbackCriteria: ["tests-pass: not-met"] } });
-  const details = formatGoalExecutionDetails(value);
-  const [readable, raw] = details.split("Exact preview this consent is bound to (JSON)\n");
-  assert.deepEqual(JSON.parse(raw), value, "the exact preview follows unchanged");
-  assert.doesNotMatch(readable, /"executionFoundation"|"profileProposal"/);
-  for (const expected of [
-    /^Objective \(saved in the definition\)$/m,
-    /^This run \(your request\)\n  Implement the parser described by the Goal\.$/m,
-    /^Completion criteria — the Goal is achieved only when all 4 hold$/m,
-    /^  1\. tests-pass\n     Checked by: running a command on a sandboxed copy/m,
-    /^     Command: node --test test\/csv\.test\.mjs$/m,
-    /^     Working directory: \. · time limit 60 s$/m,
-    /^  2\. quality\n     Checked by: a model scoring the result \(needs score 1\) against:\n       Score 1 only if the code is readable/m,
-    /^  3\. owner\n     Checked by: you, with \/workflow goal judge <runId>/m,
-    /^     Expected: \{"ok":true\}$/m,
-    /^  Protected \(never changed\): PROTECTED\.md, test\/csv\.test\.mjs$/m,
-    /^    • apply verified changes to your working tree$/m,
-    /^  Not part of this consent:\n    • deploying or publishing anything\n    • running commands other than the ones written in the criteria\n    • authoritative cost accounting/m,
-    /^Models \(profile captured\)\n  planning +openai-codex\/gpt-6\.1-sol · xhigh\n  checking \(rubric\) +openai-codex\/gpt-6-luna · high$/m,
-    /^  Fast: on \(OpenAI priority tier for every request\)$/m,
-    /^  Model requests: 40 · estimated cost: no cap$/m,
-    /^  Attempts \(first plan \+ replans\): 10$/m,
-    /^  • explain — Goal explain \(\.\/explain\.json\)\n      Objective: Explain unknown outcomes\.$/m,
-    /^Recovery of workflow_old\n  Counts its 1 attempt\(s\) and 3 request\(s\) against the limits\n  Starts from the working tree\n  Last verdicts passed to the planner: tests-pass: not-met$/m,
-  ]) assert.match(readable, expected);
-  assert.ok(readable.split("\n").every(line => line.length <= 160), "lines fit a normal terminal");
-  assert.match(formatGoalExecutionDetails({ weird: true }), /could not be described; its exact content follows\.\n\n\{/);
 });

@@ -93,7 +93,7 @@ export function renderActiveWorkflowUi(
 		if (judgmentAnnounced.has(key)) continue;
 		judgmentAnnounced.add(key);
 		safeUiCall(() => ctx.ui.notify(
-			`Goal ${run.name ?? run.runId} is waiting for your judgment. Review it with /workflow goal judge ${run.runId}`,
+			`Goal ${run.name ?? run.runId} is waiting for your judgment. Ask Pi to review it with you.`,
 			"warning"));
 	}
 	safeUiCall(() =>

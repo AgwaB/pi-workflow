@@ -21,8 +21,8 @@ test("notifyUnfinishedRuns points a stopped Goal to goal recover and a failed Go
 		await notifyUnfinishedRuns(cwd, (message, type) => notices.push({ message, type }), nowMs);
 		assert.equal(notices.length, 1);
 		const text = notices[0].message;
-		assert.match(text, /workflow_goalstopped: interrupted.* — \/workflow goal recover workflow_goalstopped$/m);
-		assert.match(text, /workflow_goalfailed: failed.* — \/workflow goal status workflow_goalfailed$/m);
+		assert.match(text, /workflow_goalstopped: interrupted.* — ask Pi to continue it$/m);
+		assert.match(text, /workflow_goalfailed: failed.* — ask Pi about it$/m);
 		assert.match(text, /workflow_plain: \w+.* — \/workflow resume workflow_plain$/m, "other workflows keep /workflow resume");
 		assert.doesNotMatch(text, /\/workflow resume workflow_goal/, "a Goal is never sent to /workflow resume");
 	} finally {

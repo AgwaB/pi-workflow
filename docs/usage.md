@@ -119,13 +119,40 @@ pi-workflow supervise --all [--poll-ms N] [--max-runtime-ms N]
 
 ### Goal
 
-The Goal surface is `/workflow goal` and the read-only `workflow_goal` tool.
+The Goal surface is `/workflow goal`, the read-only `workflow_goal` tool, and
+two conversation tools: `workflow_goal_draft` and `workflow_goal_control`.
 There is no standalone `/goal` command and no `pi-workflow goal` CLI subcommand.
 The product execution path is the ordinary workflow-engine Goal: author or select
 a Goal definition, confirm it once, and the Goal plans, runs workers or admitted
 child workflows, verifies every criterion and replans within the confirmed scope
 without further approvals. Local fixture tests are not evidence that a specific
 installed package or provider behaves the same way.
+
+**Asking for a Goal in plain words.** Ask Pi for a Goal in the conversation (or
+type `/workflow goal create <what you want>`, which gives the same request to the
+session model). The model reads the conversation and the project, chooses the
+checks, the exact files the Goal may change or create (a Goal changes exact
+files, not directories) and the limits, asks one short question only when
+something essential is missing, and calls `workflow_goal_draft`. The tool
+validates the draft, saves it as `.pi/workflows/<name>.json` (project-private,
+found by name; it only overwrites a draft it saved itself in this Pi process)
+and opens the consent dialog with three choices: *Run this Goal*, *Change
+something* (you say what, and the model revises the draft) and *Cancel*.
+Defaults the draft fills when the model does not: 40 model requests, 10 tries,
+no cost limit, Fast off, and the test files a command check names are
+protected; applying checked changes to your files is on when files may change.
+All of it is shown in the dialog. The model cannot answer the dialog; outside
+the interactive TUI the tool only saves the draft. Preparing a Goal uses
+ordinary model requests in the conversation, not the Goal's own limits.
+`/workflow goal create --manual [objective]` keeps the step-by-step questions.
+
+**Pausing, stopping and continuing in plain words.** Ask Pi to pause, stop,
+continue or review a Goal; the model calls `workflow_goal_control`, which asks
+you to confirm in a dialog (or to choose the Goal when several fit) and then
+does exactly what `pause`, `cancel`, `resume` or `judge` does. *Continue*
+resumes a Goal stopped in this session; when it cannot pick up in place (for
+example after a restart, or when a request was cut off) it starts again from
+where it stopped as a recovery, which shows its own consent dialog.
 
 **Applying results.** A coding Goal works in a separate candidate workspace. If
 the confirmed definition's `allowedEffects` include both `candidate-write` and
@@ -240,17 +267,16 @@ consent or launch providers. Existing files are not silently overwritten.
 Typing `/workflow goal ` suggests its subcommands, and `/workflow goal run `
 suggests saved workflow names.
 
-**Consent screen.** Running a Goal shows one summary above the choices *Run this
-Goal*, *Show full details* and *Cancel*: objective (saved in the definition), this
-run's request, each
-criterion (command, rubric, human or exact value), the paths it may change and the
-protected ones, the allowed effects (whether verified changes are applied to the
-working tree), child workflows, role models, request/cost/attempt limits, Fast, and
-for a recovery what it continues from. Nothing is sent to a model before you
-confirm. *Show full details* opens a read-only viewer with every part in plain
-language (each criterion's command, rubric or condition; scope; what the consent does
-not cover; models per role; limits; child workflows; recovery), followed by the exact
-JSON the consent is bound to, and returns to the summary. While a
+**Consent screen.** Running a Goal shows one plain-language summary titled *Run
+this Goal?* above the choices *Run this Goal* and *Cancel* (plus *Change something*
+for a draft prepared by Pi): the name and objective, this run's request, when it is
+finished (each check as a sentence: the command and its sandbox, the rubric
+statement, your condition, or the exact value), the files it may change and the
+ones it never changes, what happens when it succeeds (copied into your files or kept
+in a separate copy), other workflows it may run, the limits (tries, model requests,
+cost, Fast), the models, and for a recovery what it continues from. Nothing is sent
+to a model before you confirm. The consent stays bound to the exact definition,
+which remains in the saved file and the run record. While a
 Goal runs, the *Active workflows* line below the editor shows its attempt, phase and
 elapsed time, for example `● Goal csv-parser · attempt 2 · verifying · 2m` (outside
 the TUI the same line is the status text), and the `/workflow` run view names its

@@ -28,38 +28,31 @@ import {
 import type { WorkflowRunRecord, WorkflowTaskRunRecord, CompiledWorkflow } from "./types.js";
 import type { GoalProfileCaptureRevision, GoalProfileScope } from "./goal-types.js";
 
-/** `/workflow goal help`: grouped by when each command is useful, within ~100 columns. */
+/** `/workflow goal help`: what to ask Pi first; commands for people who prefer typing. Within ~100 columns. */
 export const WORKFLOW_GOAL_HELP = [
-  "Goal: give Pi an objective and checks. It plans, works, checks and retries until they all pass.",
+  "Goal: Pi keeps working on something until checks show it is done, or a limit is reached.",
   "",
   "Start",
-  "  /workflow goal create [objective]             Write a Goal definition step by step",
-  "  /workflow goal run <definition> \"<request>\"   Run a saved definition (asks for consent once)",
+  "  Ask Pi in plain words, for example: \"fix the CSV parser as a Goal until its tests pass\".",
+  "  Pi looks at the project, prepares the Goal and asks you to confirm it once. Nothing runs before that.",
   "",
-  "See how it went",
-  "  /workflow goal status [runId]                 Result, attempts, changed files and the next step",
-  "                                                Without a runId: every Goal in this project",
-  "  /workflow goal list                           One line per Goal run",
-  "",
-  "Stop or continue",
-  "  /workflow goal pause <runId>                  Pause after the current model request finishes",
-  "  /workflow goal resume <runId>                 Continue a paused Goal in this Pi session",
-  "  /workflow goal recover <runId>                Continue as a new run after a restart or failure",
-  "                                                (asks for consent again; earlier attempts count)",
-  "  /workflow goal cancel <runId>                 Stop now; a model request in progress is cut off,",
-  "                                                so continue with recover",
-  "",
-  "When a Goal waits for you",
-  "  /workflow goal judge <runId>                  Accept or reject a criterion that needs you",
-  "",
-  "Details for troubleshooting (JSON)",
-  "  /workflow goal criteria <runId>               Criteria, verdicts and models",
-  "  /workflow goal evidence <runId>               Raw check output and records",
+  "While it runs, or after it stops",
+  "  Ask Pi in plain words: \"how is the Goal going?\", \"pause it\", \"stop it\", \"continue it\",",
+  "  or \"review the check that waits for me\". Pi asks you to confirm before it changes anything.",
   "",
   "Good to know",
-  "  • If the definition allows it, an achieved coding Goal copies its verified changes into your",
-  "    files automatically, only for the allowed paths. If those files changed, nothing is written.",
-  "  • The run ID (workflow_…) is shown when a Goal starts and by status.",
+  "  • If you allow it, a Goal that succeeds copies its checked changes into your files, only for the",
+  "    files it may change. If those files changed in the meantime, nothing is written.",
+  "  • Preparing a Goal uses ordinary model requests in this conversation; the Goal's own limits",
+  "    count only the work after you confirm.",
+  "",
+  "Commands, if you prefer typing",
+  "  /workflow goal create [what you want]         Same as asking Pi",
+  "  /workflow goal create --manual [objective]    Answer each question yourself",
+  "  /workflow goal run <definition> \"<request>\"   Run a saved definition",
+  "  /workflow goal status [runId] · list          Results, tries, changed files",
+  "  /workflow goal pause | cancel | resume | recover | judge <runId>",
+  "  /workflow goal criteria | evidence <runId>    Details for troubleshooting (JSON)",
 ].join("\n");
 
 export function parseOrdinaryWorkflowGoalTool(input: unknown): { action: "list" | "status" | "criteria" | "evidence"; goalId?: string } {
@@ -73,7 +66,7 @@ export function parseOrdinaryWorkflowGoalTool(input: unknown): { action: "list" 
     throw new Error("Ordinary Goal tool rejects unknown fields and accessors");
   const action = descriptors.action?.value;
   if (!["list", "status", "criteria", "evidence"].includes(action))
-    throw new Error("Ordinary Goal tool is read-only; use genuine interactive /workflow goal create/run or pause/cancel/resume. No tool wait/recover/apply/background authority.");
+    throw new Error("workflow_goal only reads Goals. To set one up use workflow_goal_draft; to pause, stop, continue or review one use workflow_goal_control.");
   const goalId = descriptors.goalId?.value;
   if ((descriptors.goalId && (typeof goalId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(goalId))) ||
       (action === "list" && descriptors.goalId) || ((action === "criteria" || action === "evidence") && !descriptors.goalId))
@@ -930,7 +923,7 @@ export async function readOrdinaryWorkflowGoalStatuses(cwd: string, isLive?: (ru
     : summarizeOrdinaryWorkflowGoal(result)).join("\n\n") : "No goals found in ordinary workflow-engine records.";
   // One line per run, oldest first so the newest sits next to the prompt.
   const order = runs.map((run, index) => ({ index, at: run.updatedAt })).sort((a, b) => a.at < b.at ? -1 : a.at > b.at ? 1 : 0);
-  const listText = results.length ? [`Goal runs in this project (${results.length}); details: /workflow goal status <runId>`,
+  const listText = results.length ? [`Goal runs in this project (${results.length}); ask Pi about any of them for details`,
     ...order.map(({ index }) => {
       const result = results[index]!;
       return `  ${"error" in result ? `${result.runId} — records could not be verified (${result.error})`
@@ -1009,18 +1002,18 @@ export function summarizeOrdinaryWorkflowGoal(data: Awaited<ReturnType<typeof re
     if (problem) lines.push(`Why: ${clip(problem, 200)}`);
     else if (counts.UNKNOWN && !achieved) lines.push("Why: exact criterion evidence is unavailable");
     if (data.runStatus === "running" && !waiting && p.statusDetail !== "cancellation_pending")
-      next.push(`pause: /workflow goal pause ${data.runId}`);
-    if (waiting) next.push(`judge: /workflow goal judge ${data.runId}`);
+      next.push("to pause it, ask Pi to pause it");
+    if (waiting) next.push("a check waits for you: ask Pi to review it");
     // A stopped run still live in this session resumes, unless its records
     // rule that out; then (and after the session ended) it is recovered.
     if (!achieved && !waiting && data.runStatus === "interrupted" && data.liveInSession && !data.resumeBlocker)
-      next.push(`continue: /workflow goal resume ${data.runId}`);
+      next.push("to continue, ask Pi to continue it");
     // Recovery counts earlier attempts, so a used-up attempt limit cannot be recovered.
     else if (!achieved && /generation limit \(\d+\) reached/.test(problem ?? ""))
-      next.push("more attempts: raise limits.generations in the definition and run it again");
+      next.push("all tries are used: ask Pi to run it again with more tries");
     else if (!achieved && !waiting && ["failed", "interrupted", "completed"].includes(data.runStatus) && !data.recoveredBy)
-      next.push(`continue: /workflow goal recover ${data.runId}${data.runStatus === "interrupted" && data.liveInSession &&
-        data.resumeBlocker ? ` (a new run; this one cannot resume: ${data.resumeBlocker})` : ""}`);
+      next.push(`to continue, ask Pi to continue it (it starts again from where it stopped, after you confirm${
+        data.runStatus === "interrupted" && data.liveInSession && data.resumeBlocker ? `; it cannot pick up in place: ${data.resumeBlocker}` : ""})`);
   }
   if (data.recovery) lines.push(`Continues ${data.recovery.fromRunId}: its ${data.recovery.priorRequests} request(s) count against the cap; ${data.recovery.seededPaths.length ? `started from its last candidate (${data.recovery.seededPaths.join(", ")})` : "started from the working tree"}.`);
   if (data.recoveredBy) lines.push(`Continued as ${data.recoveredBy}; this run is kept as recorded.`);
@@ -1073,11 +1066,10 @@ export function goalControlMessage(action: "pause" | "cancel" | "resume",
     return run.status === "running" ? `Goal ${label} resumed.` : `Goal ${label} resumed and ended: ${run.status}.`;
   const done = action === "pause" ? "paused" : "stopped";
   if (run.status === "interrupted" && resumeBlocker)
-    return `Goal ${label} ${done}. Nothing more is applied to your files. It cannot resume because ${resumeBlocker}; ` +
-      `to continue, start a new run from where it stopped: /workflow goal recover ${run.runId} (asks for consent again).`;
+    return `Goal ${label} ${done}. Nothing more is applied to your files. It cannot pick up in place because ${resumeBlocker}; ` +
+      "to continue, ask Pi to continue it: it starts again from where it stopped, after you confirm.";
   if (run.status === "interrupted")
-    return `Goal ${label} ${done}. Nothing more is applied to your files. To continue: ` +
-      `/workflow goal resume ${run.runId} in this Pi session, or /workflow goal recover ${run.runId} after restarting Pi.`;
-  if (run.status === "running") return `Goal ${label} is stopping. Check it with /workflow goal status ${run.runId}.`;
+    return `Goal ${label} ${done}. Nothing more is applied to your files. To continue, ask Pi to continue it.`;
+  if (run.status === "running") return `Goal ${label} is stopping. Ask Pi how it is going.`;
   return `Goal ${label} had already ended: ${run.status}.`;
 }
