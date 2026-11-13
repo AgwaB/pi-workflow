@@ -681,7 +681,11 @@ function registerGoalConversationTools(
 	pi.registerTool({
 		name: GOAL_DRAFT_TOOL,
 		executionMode: "sequential",
-		label: "Workflow Goal draft",
+		label: "Prepare a Goal",
+		renderCall() { return new Text("Prepare a Goal", 0, 0); },
+		renderResult(result: { content?: Array<{ type: string; text?: string }>; details?: { displayText?: string } }) {
+			return new Text(result.details?.displayText ?? result.content?.filter(part => part.type === "text").map(part => part.text ?? "").join("\n") ?? "", 0, 0);
+		},
 		description:
 			"Prepare a Goal from a draft and ask the user to confirm it in a dialog. A Goal keeps working until its checks pass or a limit is reached.",
 		promptSnippet: "Use workflow_goal_draft to set up a Goal the user asks for; the user confirms it in a dialog.",
@@ -705,7 +709,8 @@ function registerGoalConversationTools(
 					}
 				});
 			} catch (error) {
-				if (error instanceof draft.GoalDraftError) return toolText(draft.goalDraftReplies.invalid(error.message));
+				if (error instanceof draft.GoalDraftError) return toolText(draft.goalDraftReplies.invalid(error.message),
+					{ displayText: `This Goal is not ready: ${error.message}` });
 				throw error;
 			}
 			const name = built.definition.name!;
@@ -721,7 +726,8 @@ function registerGoalConversationTools(
 			const ownerKey = `${sessionId ?? "no-session"}\0${file}`;
 			const previous = goalDraftFiles.get(ownerKey);
 			if (existing !== undefined && (!sessionId || previous?.bytes !== existing))
-				return toolText(draft.goalDraftReplies.invalid(`${relativeFile} already exists and was not drafted in this session; choose another name.`));
+				return toolText(draft.goalDraftReplies.invalid(`${relativeFile} already exists and was not drafted in this session; choose another name.`),
+					{ displayText: "A saved definition already uses this name; nothing was overwritten." });
 			try {
 				const saved = await (await import("./goal-draft-store.js")).saveGoalDraftFile(root, file, built.definition,
 					existing === undefined ? undefined : previous, operationSignal);
@@ -732,13 +738,15 @@ function registerGoalConversationTools(
 				return toolText(draft.goalDraftReplies.refused(error instanceof Error ? error.message : String(error)));
 			}
 			if (!ctx.hasUI || ctx.mode !== "tui" || typeof ctx.ui.select !== "function")
-				return toolText(draft.goalDraftReplies.saveOnly(relativeFile), { definitionPath: relativeFile });
+				return toolText(draft.goalDraftReplies.saveOnly(relativeFile), { definitionPath: relativeFile,
+					displayText: "Draft saved. Open Pi's interactive screen to review and run it." });
 			const record = params as { objective?: unknown; request?: unknown };
 			const request = (typeof record.request === "string" && record.request.trim()) ||
 				built.definition.goal.objective;
 			let changeRequested = false;
 			const host = workflowGoalPolicyHost(ctx, pi, goalProduct, { signal: operationSignal, onChange: () => { changeRequested = true; } });
-			if (!host) return toolText(draft.goalDraftReplies.saveOnly(relativeFile), { definitionPath: relativeFile });
+			if (!host) return toolText(draft.goalDraftReplies.saveOnly(relativeFile), { definitionPath: relativeFile,
+				displayText: "Draft saved; a live interactive Pi session is needed to run it." });
 			let started: Awaited<ReturnType<typeof startWorkflowRunFromRequest>>;
 			try {
 				started = await startWorkflowRunFromRequest(
@@ -753,24 +761,28 @@ function registerGoalConversationTools(
 					const wanted = await ctx.ui.input?.("What should change?", undefined, { signal: operationSignal });
 					operationSignal.throwIfAborted();
 					return toolText(wanted?.trim() ? draft.goalDraftReplies.change(wanted.trim()) : draft.goalDraftReplies.changeWithoutDetails(),
-						{ definitionPath: relativeFile });
+						{ definitionPath: relativeFile, displayText: wanted?.trim() ? `Requested change: ${wanted.trim()}` : "What would you like to change?" });
 				}
 				const message = error instanceof Error ? error.message : String(error);
 				if (/confirmation cancelled/.test(message))
-					return toolText(draft.goalDraftReplies.cancelled(relativeFile), { definitionPath: relativeFile });
+					return toolText(draft.goalDraftReplies.cancelled(relativeFile), { definitionPath: relativeFile, displayText: "Cancelled. Nothing started." });
 				return toolText(draft.goalDraftReplies.refused(message), { definitionPath: relativeFile });
 			}
 			const { run } = started;
 			if (run.status !== "running" && run.status !== "completed")
 				return toolText(draft.goalDraftReplies.notStarted(name, run.status, formatHumanRunLaunch(run)), { runId: run.runId });
 			return toolText(draft.goalDraftReplies.started(name, run.runId, built.automatic),
-				{ runId: run.runId, definitionPath: relativeFile });
+				{ runId: run.runId, definitionPath: relativeFile, displayText: `Goal started: ${name}` });
 		},
 	} as any);
 	pi.registerTool({
 		name: GOAL_CONTROL_TOOL,
 		executionMode: "sequential",
-		label: "Workflow Goal control",
+		label: "Control a Goal",
+		renderCall(args?: { action?: string } | null) {
+			const labels: Record<string, string> = { pause: "Pause the Goal", stop: "Stop the Goal", continue: "Continue the Goal", judge: "Review a Goal check" };
+			return new Text(labels[args?.action ?? ""] ?? "Control a Goal", 0, 0);
+		},
 		description:
 			"Pause, stop, continue or review a Goal when the user asks in plain words. The user confirms in a dialog.",
 		promptSnippet: "Use workflow_goal_control when the user asks to pause, stop, continue or review a Goal.",

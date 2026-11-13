@@ -353,6 +353,17 @@ test("failed and unsuccessful-finished Goals can be selected for continuation; a
   assert.ok(asked); assert.match(text(result), /nothing was changed/);
 });
 
+test("Goal tool rows use readable labels rather than argument or model-guidance dumps", () => {
+  const { tools } = surface();
+  const prepare = tools.get("workflow_goal_draft"), control = tools.get("workflow_goal_control");
+  const rendered = component => component.render(80).map(line => line.trimEnd()).join("\n");
+  assert.equal(rendered(prepare.renderCall({ name: "csv", objective: "internal draft values" })), "Prepare a Goal");
+  assert.equal(rendered(control.renderCall({ action: "pause", goal: "workflow_internal" })), "Pause the Goal");
+  assert.equal(rendered(control.renderCall(null)), "Control a Goal");
+  assert.equal(rendered(prepare.renderResult({ content: [{ type: "text", text: "model instructions: revise and call workflow_goal_draft" }],
+    details: { displayText: "Requested change: use three tries" } })), "Requested change: use three tries");
+});
+
 test("a requested dollar cap is refused before saving or asking the person to run", async t => {
   const cwd = await project(t); const { tools } = surface();
   const result = await tools.get("workflow_goal_draft").execute("c", { ...draft, maxCostUsd: 0.5 }, new AbortController().signal, undefined,
