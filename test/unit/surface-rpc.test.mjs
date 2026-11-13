@@ -59,7 +59,7 @@ test("registered /workflow goal authoring preserves literal JSON and save-only h
    notify: (text, level) => notices.push({ text, level }),
   },
  };
- await workflow.handler("goal create preserve literal JSON", ctx);
+ await workflow.handler("goal create --manual preserve literal JSON", ctx);
  const saved = JSON.parse(await readFile(join(cwd, "goals", "literal.json"), "utf8"));
  assert.deepEqual(
   saved.goal.criteria[0].verifier.config.expected,
@@ -76,7 +76,7 @@ test("registered /workflow goal authoring preserves literal JSON and save-only h
  ), /rejects unknown fields and accessors/);
  await assert.rejects(() => tools.find(tool => tool.name === GOAL_TOOL).execute(
   "call", { action: "create" }, new AbortController().signal, undefined, { cwd },
- ), /Ordinary Goal tool is read-only/);
+ ), /workflow_goal only reads Goals/);
  assert.equal((await readFile(join(cwd, ".pi", "goals", "current"), "utf8").catch(error => error.code)), "ENOENT");
 });
 
@@ -96,7 +96,7 @@ test("registered /workflow goal cancellation and readonly dispatch do not enter 
    notify: (text, level) => notices.push({ text, level }),
   },
  };
- await workflow.handler("goal", ctx);
+ await workflow.handler("goal create --manual", ctx);
  assert.equal(inputs, 1);
  assert.equal(notices.some(({ text }) => /cancelled/i.test(text)), true);
  await workflow.handler("goal list", ctx);
@@ -112,7 +112,7 @@ test("registered /workflow goal cancellation and readonly dispatch do not enter 
    notify: (text, level) => notices.push({ text, level }),
   },
  };
- await workflow.handler("goal create cancelled scope", scopeCancelled);
+ await workflow.handler("goal create --manual cancelled scope", scopeCancelled);
  assert.equal((await readFile(join(cwd, ".pi", "goals", "current"), "utf8").catch(error => error.code)), "ENOENT");
 });
 
@@ -135,7 +135,7 @@ test("registered /workflow goal authors a sandboxed command criterion without a 
   } };
  };
  const words = author("node --test test/a.test.mjs", "Candidate writes, read, and verify", "goals/words.json");
- await fakeWorkflowSurface().workflow.handler("goal create make tests pass", words.ctx);
+ await fakeWorkflowSurface().workflow.handler("goal create --manual make tests pass", words.ctx);
  const saved = JSON.parse(await readFile(join(cwd, "goals/words.json"), "utf8"));
  assert.deepEqual(saved.goal.criteria[0].verifier, {
   kind: "deterministic", producerId: "command-exit-v1", target: "candidate",
@@ -144,11 +144,11 @@ test("registered /workflow goal authors a sandboxed command criterion without a 
  });
  assert.match(words.previews.at(-1), /macOS sandbox/);
  const json = author('["node","-e","process.exit(0)"]', "Candidate writes, read, and verify", "goals/json.json");
- await fakeWorkflowSurface().workflow.handler("goal create json argv", json.ctx);
+ await fakeWorkflowSurface().workflow.handler("goal create --manual json argv", json.ctx);
  assert.deepEqual(JSON.parse(await readFile(join(cwd, "goals/json.json"), "utf8")).goal.criteria[0].verifier.config.argv,
   ["node", "-e", "process.exit(0)"], "a JSON argv keeps arguments containing spaces");
  const readOnly = author("node --test", "Read and verify only", "goals/read-only.json");
- await fakeWorkflowSurface().workflow.handler("goal create read only", readOnly.ctx);
+ await fakeWorkflowSurface().workflow.handler("goal create --manual read only", readOnly.ctx);
  assert.ok(readOnly.notices.some(({ text, level }) => level === "error" && /candidate-writing effect/.test(text)),
   "a read-only command criterion is refused");
  assert.equal(await readFile(join(cwd, "goals/read-only.json"), "utf8").catch(error => error.code), "ENOENT");
@@ -172,7 +172,7 @@ test("registered /workflow goal create writes nothing when cancelled at any prom
    assert.equal(dialog[current]?.[0], kind, `prompt ${current} is a ${dialog[current]?.[0]}`);
    return current === cancelAt ? undefined : dialog[current][1];
   };
-  await fakeWorkflowSurface().workflow.handler("goal create make a true", {
+  await fakeWorkflowSurface().workflow.handler("goal create --manual make a true", {
    cwd, hasUI: true, mode: "tui",
    ui: { input: async () => answer("input"), select: async () => answer("select"),
     confirm: async () => { throw new Error("cancelled authoring must not confirm"); }, notify() {} },
@@ -196,7 +196,7 @@ test("registered /workflow goal create authors several criteria, an attempt limi
  const choices = ["Command exit code (sandboxed)", "Add another criterion", "Model-rubric statement", "Done adding criteria",
   "Candidate/origin writes, read, and verify", "Fast on (OpenAI priority tier; every role model must support it)", "Save definition"];
  const titles = [];
- await fakeWorkflowSurface().workflow.handler("goal create make csv parsing correct", {
+ await fakeWorkflowSurface().workflow.handler("goal create --manual make csv parsing correct", {
   cwd, hasUI: true, mode: "tui",
   ui: {
    input: async (title) => { titles.push(title); return inputs.shift(); },
@@ -223,7 +223,7 @@ test("registered /workflow goal create authors several criteria, an attempt limi
  const refused = ["node --test", "src/a.mjs", "", "", "", "0"];
  const refusedChoices = ["Command exit code (sandboxed)", "Done adding criteria", "Candidate writes, read, and verify"];
  const notices = [];
- await fakeWorkflowSurface().workflow.handler("goal create bad limit", {
+ await fakeWorkflowSurface().workflow.handler("goal create --manual bad limit", {
   cwd, hasUI: true, mode: "tui",
   ui: { input: async () => refused.shift(), select: async () => refusedChoices.shift(),
    confirm: async () => { throw new Error("must not confirm"); }, notify: (text, level) => notices.push({ text, level }) },
@@ -274,12 +274,12 @@ test("registered /workflow goal rejects symlink definitions and fences overwrite
    },
   };
  };
- await workflow.handler("goal create symlink", author("linked/definition.json"));
+ await workflow.handler("goal create --manual symlink", author("linked/definition.json"));
  assert.equal(await readFile(join(cwd, "outside", "definition.json"), "utf8"), "{}");
  await mkdir(join(cwd, "goals"));
  const target = join(cwd, "goals", "race.json");
  await writeFile(target, '{"old":true}\n');
- await workflow.handler("goal create race", author("goals/race.json", async () => {
+ await workflow.handler("goal create --manual race", author("goals/race.json", async () => {
   await writeFile(target, '{"changed":true}\n');
   return true;
  }));
@@ -292,7 +292,7 @@ test("registered /workflow goal profile path saves the definition without a runt
  const { workflow } = fakeWorkflowSurface();
  const inputs = ["true", "", "", "", "", "", "goals/profile.json"];
  const notices = [];
- await workflow.handler("goal create profile save", {
+ await workflow.handler("goal create --manual profile save", {
   cwd, hasUI: true, mode: "tui",
   ui: {
    input: async () => inputs.shift(),

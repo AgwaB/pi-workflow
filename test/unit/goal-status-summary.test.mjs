@@ -26,16 +26,16 @@ test("partial application, failure and judgment each name the next step", () => 
   assert.match(failed, /^Criteria: 1 of 2 met, 1 not met$/m);
   assert.match(failed, /^  ✗ c1 — not met \(exit 1\): exit 1: 3 tests failed$/m);
   assert.match(failed, /^Why: Root replan exhausted: generation limit \(3\) reached$/m);
-  assert.match(failed, /^Next: more attempts: raise limits\.generations in the definition and run it again$/m,
+  assert.match(failed, /^Next: all tries are used: ask Pi to run it again with more tries$/m,
     "a used-up attempt limit cannot be recovered");
   assert.doesNotMatch(summarizeOrdinaryWorkflowGoal(status({ runStatus: "failed", state: "x", taskStatus: "failed",
-    verdicts: ["not-met"], recoveredBy: "workflow_next" })), /continue:/, "a recovered run points to its successor instead");
+    verdicts: ["not-met"], recoveredBy: "workflow_next" })), /to continue/, "a recovered run points to its successor instead");
   const judging = summarizeOrdinaryWorkflowGoal(status({ runStatus: "running", state: "engine:pending", taskStatus: "blocked",
     statusDetail: "goal_waiting_user", verdicts: ["met", "pending"], currentWork: [{ specId: "goal.main", status: "blocked" }] }));
   assert.match(judging, / — waiting for your judgment$/m);
   assert.match(judging, /^Criteria: 1 of 2 met, 1 waiting for your judgment$/m);
   assert.match(judging, /^  … c2 — waiting for your judgment$/m);
-  assert.match(judging, /^Next: judge: \/workflow goal judge workflow_s$/m);
+  assert.match(judging, /^Next: a check waits for you: ask Pi to review it$/m);
   assert.doesNotMatch(judging, /^Why:/m);
 });
 
@@ -64,12 +64,13 @@ test("a stopped Goal continues with resume in its own session and with recover a
   const stopped = live => summarizeOrdinaryWorkflowGoal(status({ runStatus: "interrupted", state: "engine:unknown",
     taskStatus: "interrupted", statusDetail: "workflow_stopped", message: "Workflow stopped by user request",
     verdicts: ["unknown"], liveInSession: live }));
-  assert.match(stopped(true), /^Next: continue: \/workflow goal resume workflow_s$/m);
-  assert.match(stopped(false), /^Next: continue: \/workflow goal recover workflow_s$/m);
+  // Both say "continue"; only one that cannot pick up in place says it starts again and asks again.
+  assert.match(stopped(true), /^Next: to continue, ask Pi to continue it$/m);
+  assert.match(stopped(false), /^Next: to continue, ask Pi to continue it \(it starts again from where it stopped, after you confirm\)$/m);
   const exhausted = summarizeOrdinaryWorkflowGoal(status({ runStatus: "failed", state: "engine:not-achieved", taskStatus: "failed",
     statusDetail: "launch_failed", message: "Root replan exhausted: unchanged failed candidate", verdicts: ["not-met"],
     liveInSession: true }));
-  assert.match(exhausted, /^Next: continue: \/workflow goal recover workflow_s$/m,
+  assert.match(exhausted, /^Next: to continue, ask Pi to continue it \(it starts again from where it stopped, after you confirm\)$/m,
     "a finished run cannot resume even in its own session");
 });
 
@@ -83,7 +84,7 @@ test("list shows one readable line per Goal run", async () => {
   // pause stops after the requests in flight (paused), cancel at once (stopped); both say how to continue.
   const run = { runId: "workflow_s", name: "csv-parser" };
   assert.match(goalControlMessage("pause", { ...run, status: "interrupted" }),
-    /^Goal csv-parser \(workflow_s\) paused\. Nothing more is applied to your files\. To continue: \/workflow goal resume workflow_s in this Pi session, or \/workflow goal recover workflow_s after restarting Pi\.$/);
+    /^Goal csv-parser \(workflow_s\) paused\. Nothing more is applied to your files\. To continue, ask Pi to continue it\.$/);
   assert.match(goalControlMessage("cancel", { ...run, status: "interrupted" }), /^Goal csv-parser \(workflow_s\) stopped\. /);
   assert.equal(goalControlMessage("resume", { ...run, status: "running" }), "Goal csv-parser (workflow_s) resumed.");
   assert.doesNotMatch(goalControlMessage("pause", { ...run, status: "running" }), /admission|origin/);
@@ -95,12 +96,10 @@ test("a stopped run that cannot resume points to recover, with the reason", asyn
   const text = summarizeOrdinaryWorkflowGoal(status({ runStatus: "interrupted", state: "engine:unknown",
     taskStatus: "interrupted", statusDetail: "workflow_stopped", message: "Workflow stopped by user request",
     verdicts: ["unknown"], liveInSession: true, resumeBlocker: blocker }));
-  assert.match(text, new RegExp(`^Next: continue: /workflow goal recover workflow_s \\(a new run; this one cannot resume: ${blocker}\\)$`, "m"));
-  assert.doesNotMatch(text, /goal resume/);
+  assert.match(text, new RegExp(`^Next: to continue, ask Pi to continue it \\(it starts again from where it stopped, after you confirm; it cannot pick up in place: ${blocker}\\)$`, "m"));
   const reply = goalControlMessage("pause", { runId: "workflow_s", name: "csv-parser", status: "interrupted" }, blocker);
-  assert.match(reply, /It cannot resume because a model request was cut off/);
-  assert.match(reply, /\/workflow goal recover workflow_s \(asks for consent again\)\.$/);
-  assert.doesNotMatch(reply, /goal resume/);
+  assert.match(reply, /It cannot pick up in place because a model request was cut off/);
+  assert.match(reply, /ask Pi to continue it: it starts again from where it stopped, after you confirm\.$/);
 });
 
 test("the resume blocker is read from the stopped run's records", async () => {

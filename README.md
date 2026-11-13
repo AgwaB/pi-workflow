@@ -101,18 +101,15 @@ exact role matrix, persistence contract, precedence, and batching constraints.
 
 ## Usage: work toward a Goal
 
-`/workflow goal` gives Pi an objective and checks, then plans, works, checks and retries until every check passes or a limit is reached. A Goal definition states the objective, its criteria (a sandboxed command such as your test suite, a model rubric, or your own judgment), the paths it may change, and limits on attempts, model requests and cost. You confirm it once before it starts.
+A Goal keeps Pi working on something until checks show it is done, or a limit is reached. Ask for one in plain words:
 
 ```text
-/workflow goal create make parseCsvLine pass test/csv.test.mjs
-/workflow goal run workflows/csv-parser.json "fix the CSV parser"
-/workflow goal status
-/workflow goal pause <runId>      # stop after the current model request
-/workflow goal resume <runId>     # continue in the same Pi session
-/workflow goal recover <runId>    # continue as a new run after a restart
+Fix the CSV parser as a Goal until test/csv.test.mjs passes.
 ```
 
-A coding Goal works on a separate copy of your files. If its definition allows it, an achieved Goal copies the verified changes into the allowed paths and writes nothing if those files changed meanwhile. Command criteria need macOS (Seatbelt sandbox). See [usage](docs/usage.md#goal) for the definition format, limits and recovery rules.
+Pi looks at the project, picks the check (usually a test command), the files it may change and sensible limits, and asks you to confirm in one dialog: **Run this Goal**, **Change something** or **Cancel**. Nothing runs before you confirm, and a running Goal cannot change its checks, files or limits. While it runs, or after it stops, just ask: "how is it going?", "pause it", "stop it", "continue it". Pi asks you to confirm before it changes anything.
+
+A coding Goal works on a separate copy of your files. If you allow it, a Goal that succeeds copies the checked changes into your files. Conflicting edits stop copying; files already copied stay changed. Command checks need macOS (Seatbelt sandbox). `/workflow goal help` lists the commands for people who prefer typing; see [usage](docs/usage.md#goal) for the definition format, limits and recovery rules.
 
 ## Usage: choose an execution mode
 

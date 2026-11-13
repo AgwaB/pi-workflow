@@ -1562,7 +1562,7 @@ export interface WorkflowRunProvenance {
 
 export type WorkflowRunLaunchV1Source =
 	| { kind: "slash-command"; action: "run" | "dynamic" }
-	| { kind: "tool"; name: "workflow_run" | "workflow_dynamic" };
+	| { kind: "tool"; name: "workflow_run" | "workflow_dynamic" | "workflow_goal_draft" | "workflow_goal_control" };
 
 /** Includes `auto` for consumers that render either launch-provenance generation. */
 export type WorkflowRunLaunchSource =

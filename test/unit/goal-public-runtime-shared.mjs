@@ -68,6 +68,7 @@ import workflowExtension, {
   WORKFLOW_RUN_TOOL,
   WORKFLOW_WAIT_TOOL,
   stopWorkflowFeedbackAndDrainForTests,
+  observeGoalConsentPreviewForTests,
   stopActiveWorkflowUiForTests,
   watchWorkflowFeedbackForTests,
 } from "../../.tmp/unit/extension.js";
@@ -244,7 +245,7 @@ test("ordinary Goal summary preserves stopping and unknown usage without mutatin
     assert.ok(lines.includes("Why: Stopping: original descendant drain remains UNKNOWN"));
     assert.ok(lines.includes("Now: candidate running, verification blocked"));
     assert.ok(lines.includes(expectedUsage), summary);
-    assert.equal(lines.at(-1), "Next: pause: /workflow goal pause workflow_summary_fixture");
+    assert.equal(lines.at(-1), "Next: to pause it, ask Pi to pause it");
     assert.doesNotMatch(summary, /DO_NOT_EXPAND_DEFINITION_IN_SUMMARY/);
     assert.ok(summary.length < 2000);
     assert.deepEqual(data, before, "formatting must not change the supplied persisted observation");
@@ -310,53 +311,44 @@ function goalSessionFence(t) {
   };
 }
 
-/**
- * Goal consent as a person uses it in the TUI: read the one-screen summary,
- * open the full details, then run or cancel. `decide(title, preview)` sees the
- * full preview the consent is bound to.
- */
+/** Goal consent as in the TUI: one readable, scrollable question, bound to the exact observed preview. */
 /** Full views of Goal judgments opened through "Show everything", newest last. */
 const goalJudgmentViews = [];
 
 function goalConsentUi(ui, decide) {
   let opened;
+  observeGoalConsentPreviewForTests(preview => { opened = preview; });
   return { ...ui,
-    // A Goal consent must go through the summary flow, never the plain fallback.
     async confirm(title, text) {
-      assert.doesNotMatch(title, /^Confirm Goal/, "Goal consent fell back to the plain confirmation");
+      assert.doesNotMatch(title, /^(Run this Goal\?|Change the model)/, "Goal consent fell back to plain confirmation");
       return ui.confirm(title, text);
     },
-    async select(title, options) {
-      const match = /^(Confirm Goal (?:execution|profile exception))\n/.exec(title);
-      if (!match) return ui.select(title, options);
-      assert.ok(title.split("\n").length <= 40, `the consent summary fits on one screen:\n${title}`);
-      assert.deepEqual(options.slice(1), ["Show full details", "Cancel"]);
-      if (!opened) return "Show full details";
-      const preview = opened; opened = undefined;
-      return (await decide(match[1], preview)) ? options[0] : "Cancel";
-    },
-    // Full details open in a read-only viewer that starts at the top.
+    async select(title, options, config) { return ui.select(title, options, config); },
     custom(factory) {
-      return new Promise(resolve => {
+      return new Promise((resolve, reject) => {
         let component;
         const done = value => { component?.dispose?.(); resolve(value); };
         component = factory({ requestRender() {}, terminal: { rows: 40 } }, { fg(_role, value) { return value; }, bold: value => value },
-          undefined, done);
+          { matches: () => false }, done);
         if (typeof component?.title === "string" && component.title.startsWith("Goal judgment")) {
           goalJudgmentViews.push(component.text);
           component.handleInput("\u001b");
           return;
         }
-        if (typeof component?.title !== "string" || !component.title.startsWith("Confirm Goal")) return;
-        assert.match(component.title, /^Confirm Goal (?:execution|profile exception): full details/);
-        const marker = "Exact preview this consent is bound to (JSON)\n";
-        assert.ok(component.text.includes(marker), "full details end with the exact bound preview");
-        assert.doesNotMatch(component.text.slice(0, component.text.lastIndexOf(marker)), /"executionFoundation"/,
-          "the readable part is not raw JSON");
-        const firstPage = component.render(120).join("\n");
-        assert.match(firstPage, /^ (Goal: |Run: )/m, "the viewer opens at the top, on the readable part");
-        opened = JSON.parse(component.text.slice(component.text.lastIndexOf(marker) + marker.length));
-        component.handleInput("\u001b");
+        const execution = component?.title === "Run this Goal?";
+        const exception = component?.title === "Change the model for this work?";
+        // The ordinary launch loader has no title and completes through its own done callback.
+        if (!execution && !exception) return;
+        try {
+          assert.ok(opened, "the question is bound to the exact preview");
+          assert.doesNotMatch(component.summary, /"executionFoundation"|producerId|origin-apply|candidate-write/);
+          const frame = component.render(160);
+          assert.ok(frame.length <= 40, "a long consent scrolls above its choices");
+          assert.ok(frame.includes("Cancel") || frame.some(line => line.trim() === "Cancel"));
+          const preview = opened; opened = undefined;
+          Promise.resolve(decide(execution ? "Confirm Goal execution" : "Confirm Goal profile exception", preview))
+            .then(accepted => done(accepted ? execution ? "Run this Goal" : "Apply this profile exception" : "Cancel"), reject);
+        } catch (error) { reject(error); }
       });
     },
   };
@@ -8320,7 +8312,7 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
     assert.match(await invoke(`judge ${run.runId}`, { ...commandContext, hasUI: false, mode: "print" }, 1), /interactive Pi TUI/);
     const tool = commandTools.get("workflow_goal");
     await assert.rejects(tool.execute("human-forged", { action: "judge", goalId: run.runId, verdict: true },
-      new AbortController().signal, undefined, { cwd, hasUI: false, mode: "print", sessionManager: commandContext.sessionManager }), /unknown fields|read-only/);
+      new AbortController().signal, undefined, { cwd, hasUI: false, mode: "print", sessionManager: commandContext.sessionManager }), /unknown fields|only reads Goals/);
     assert.equal(workflowDefinitionFingerprint(await readRunRecord(cwd, run.runId)), before);
     for (const selection of [undefined, "Leave pending", true]) {
       let showed = false;
@@ -8341,7 +8333,7 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
         assert.ok(details.includes(worker.taskId));
         return selection;
       };
-      assert.match(await invoke(`judge ${run.runId}`), /left pending/);
+      assert.match(await invoke(`judge ${run.runId}`), /no judgment given; it keeps waiting for you/);
       assert.equal((await readRunRecord(cwd, run.runId)).tasks.find(task => task.goalRoot).statusDetail, "goal_waiting_user");
       assert.equal(budgetPhysicalRequests, 2);
       await assertOracleReads("owner", "pending", 1);
@@ -8372,7 +8364,7 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
           assert.ok(title.includes(definition.goal.criteria[1].verifier.config.condition.statement));
           return "Accept this criterion";
         };
-        assert.match(await invoke(`judge ${run.runId}`), /judgment recorded/);
+        assert.match(await invoke(`judge ${run.runId}`), /your judgment is recorded/);
         await stopWorkflowFeedbackAndDrainForTests(cwd, run.runId);
         await stopWorkflowWatchersForTests([cwd]);
         run = await readRunRecord(cwd, run.runId);
@@ -8539,7 +8531,7 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
             // not replay of the consumed review capability or UNKNOWN outcome.
             await new Promise(resolve => setTimeout(resolve, 10));
           } while (performance.now() < decisionDeadline && !t.signal.aborted);
-          assert.match(response, /judgment recorded/);
+          assert.match(response, /your judgment is recorded/);
           if (humanMultiple) assert.equal(observedDecisionContention, true);
           invocationCompleted = true;
           await observe();
@@ -8595,7 +8587,7 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
           assert.equal(budgetPhysicalRequests, 4);
           await assertOracleReads("owner", "pending");
           commandContext.ui.select = async () => "Leave pending";
-          assert.match(await invoke(`judge ${run.runId}`), /left pending/);
+          assert.match(await invoke(`judge ${run.runId}`), /no judgment given; it keeps waiting for you/);
           assert.equal(budgetPhysicalRequests, 4);
           current = await decide("owner", "Accept this criterion", "correct");
           if (humanMultiple) {
@@ -8632,7 +8624,7 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
       assert.equal(budgetPhysicalRequests, 2);
     } else {
       commandContext.ui.select = async () => "Accept this criterion";
-      assert.match(await invoke(`judge ${run.runId}`), /judgment recorded/);
+      assert.match(await invoke(`judge ${run.runId}`), /your judgment is recorded/);
       await stopWorkflowWatchersForTests([cwd]);
       run = await readRunRecord(cwd, run.runId);
       const achieved = run.tasks.find(task => task.goalRoot);
@@ -9071,7 +9063,7 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
     assert.ok(completion, "the Goal completion message was sent");
     assert.match(completion.content, new RegExp(`^Goal \\S+ \\(${originalRunId}\\) — `, "m"), completion.content);
     assert.match(completion.content, /^Criteria: \d+ of \d+ met/m);
-    assert.match(completion.content, new RegExp(`^Next: .*continue: /workflow goal recover ${originalRunId}`, "m"));
+    assert.match(completion.content, /^Next: .*to continue, ask Pi to continue it \(it starts again from where it stopped/m);
     assert.doesNotMatch(completion.content, /goal-candidate-evidence-v1|"controlHash"|truncated; open/);
     assert.equal(typeof completion.details?.goalReport, "string", "the screen shows the Goal report itself");
     assert.ok(completion.content.endsWith(completion.details.goalReport), "the model receives the same report after its instruction");
@@ -15606,7 +15598,7 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
       { action: "list", unexpected: true },
       ...["create", "run", "wait", "recover", "apply", "background", "pause", "resume", "cancel"].map(action => ({ action, goalId: run.runId })),
     ];
-    for (const params of invalidInputs) await assert.rejects(goalTool.execute("invalid-goal-read", params, new AbortController().signal, undefined, forbiddenContext), /plain data object|unknown fields|read-only/);
+    for (const params of invalidInputs) await assert.rejects(goalTool.execute("invalid-goal-read", params, new AbortController().signal, undefined, forbiddenContext), /plain data object|unknown fields|only reads Goals/);
     assert.equal(traps, 0); assert.equal(getters, 0); assert.equal(rootReads, 0);
     for (const goalId of ["../escape", "goal_engine_bad", "private-goal-id", run.runId.slice(0, -1)])
       await assert.rejects(invokeTool({ action: "status", goalId }), /exact|Invalid|unavailable/);
@@ -19741,7 +19733,7 @@ async function savedGoalRegistryFixture(t) {
   });
   const inputs = ['{"values":["saved"]}', "src", ".pi", "", "", "", "workflows/saved-goal.json"];
   const choices = ["Deterministic exact JSON value", "Done adding criteria", "Read and verify only", "Fast off", "Save definition"];
-  await commands.get("workflow").handler("goal create reuse exact saved result", {
+  await commands.get("workflow").handler("goal create --manual reuse exact saved result", {
     cwd, hasUI: true, mode: "tui", ui: {
       input: async () => inputs.shift(), select: async () => choices.shift(),
       confirm: async () => { throw new Error("registry fixture must not consent or execute"); }, notify() {},
@@ -19806,7 +19798,8 @@ test("registered /workflow goal authors a finite reusable scope and saves withou
     cwd, hasUI: true, mode: "tui",
     ui: { notify(message, level) { messages.push({ message, level }); } },
   });
-  assert.match(messages.at(-1).message, /^  \/workflow goal judge <runId> +Accept or reject/m);
+  assert.match(messages.at(-1).message, /^  Ask Pi in plain words/m);
+  assert.match(messages.at(-1).message, /^  \/workflow goal create --manual \[objective\] +Answer each question yourself$/m);
   assert.deepEqual(await readdir(cwd), [], "help does not create a run or require profile selection");
   await commands.get("workflow").handler("goal protected help", {
     cwd, hasUI: true, mode: "tui",
@@ -19815,7 +19808,7 @@ test("registered /workflow goal authors a finite reusable scope and saves withou
   assert.match(messages.at(-1).message, /protected Goal interface is not part of this build/);
   assert.equal(messages.at(-1).level, "error");
   assert.deepEqual(await readdir(cwd), [], "removed protected namespace does not create a store or grant execution");
-  await commands.get("workflow").handler("goal create author an exact result", {
+  await commands.get("workflow").handler("goal create --manual author an exact result", {
     cwd, hasUI: true, mode: "tui",
     ui: {
       input: async () => inputs.shift(),
@@ -19857,7 +19850,7 @@ test("registered /workflow goal profile cancellation preserves only the saved de
   let savedBytes;
   let savedIdentity;
   let profilePrompts = 0;
-  await commands.get("workflow").handler("goal create preserve saved definition", {
+  await commands.get("workflow").handler("goal create --manual preserve saved definition", {
     cwd, hasUI: true, mode: "tui",
     ui: {
       input: async () => inputs.shift(),
@@ -19903,7 +19896,7 @@ test("registered /workflow goal cancellation never writes a definition or Goal n
     registerCommand(name, definition) { commands.set(name, definition); },
     getThinkingLevel() { return "medium"; },
   });
-  await commands.get("workflow").handler("goal create cancel scope", {
+  await commands.get("workflow").handler("goal create --manual cancel scope", {
     cwd, hasUI: true, mode: "tui",
     ui: {
       input: async title => title.startsWith("Request cap") ? undefined : (
@@ -19931,7 +19924,7 @@ test("registered /workflow goal final preview cancellation leaves the workspace 
   const inputs = ["true", "src", ".pi", "", "", "", "goals/cancelled.json"];
   const selections = [];
   const messages = [];
-  await commands.get("workflow").handler("goal create cancel final preview", {
+  await commands.get("workflow").handler("goal create --manual cancel final preview", {
     cwd, hasUI: true, mode: "tui",
     ui: {
       input: async () => inputs.shift(),
@@ -19972,7 +19965,7 @@ test("registered /workflow goal preserves explicit zero user caps", async t => {
   });
   const inputs = ['true', "", "", "0", "0", "", "goals/zero-caps.json"];
   let preview = "";
-  await commands.get("workflow").handler("goal create preserve zero caps", {
+  await commands.get("workflow").handler("goal create --manual preserve zero caps", {
     cwd, hasUI: true, mode: "tui",
     ui: {
       input: async () => inputs.shift(),
@@ -20057,6 +20050,8 @@ test("C01 C06 DP15 extension registration and empty read surfaces are inert", as
         WORKFLOW_DYNAMIC_TOOL,
         WORKFLOW_WAIT_TOOL,
         GOAL_TOOL,
+        "workflow_goal_draft",
+        "workflow_goal_control",
       ],
     );
     assert.equal(existsSync(join(cwd, ".pi")), false);

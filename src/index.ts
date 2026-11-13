@@ -190,7 +190,7 @@ Usage:
   /workflow list
   /workflow profile [workflow-name-or-path]
   /workflow auto "<task>"
-  /workflow goal [create <objective>]
+  /workflow goal [create [--manual] <objective>]
   /workflow run [--model MODEL] [--thinking LEVEL] [--profile NAME] <workflow-name-or-path> "<task>" [--detach] [--force-new]
   /workflow dynamic [--model MODEL] [--thinking LEVEL] "<task>" [--detach] [--force-new]
   /workflow status [run-id]
@@ -248,8 +248,10 @@ profiles plus Base; headless/print runs use defaultExecutionProfile when
 present, otherwise Base. Unknown names and unavailable saved model/thinking
 pairs fail closed without substitution or silent clamp.
 
-/workflow goal is the only interactive Goal authoring surface. It collects
-completion semantics and scope, saves a reusable JSON definition only on an
-explicit Save choice, and executes through the selected profile. It also hosts
-Goal list/status/criteria/evidence inspection and interactive lifecycle actions.
+/workflow goal create asks the session model to prepare a Goal from the
+request and the project; the model's draft is confirmed by the user in one
+dialog (Run this Goal / Change something / Cancel). --manual keeps the
+step-by-step authoring questions. /workflow goal also hosts Goal
+list/status/criteria/evidence inspection and interactive lifecycle actions,
+which the model can also request in plain words (the user confirms).
 `;
