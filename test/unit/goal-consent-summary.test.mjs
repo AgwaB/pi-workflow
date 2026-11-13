@@ -123,6 +123,17 @@ test("literal spaces in expected values, arguments and exact paths survive both 
   }
 });
 
+test("an unbroken token leaves a boundary-crossing wide character for the next line", () => {
+  assert.deepEqual(wrapGoalConsentText("abcd한", 5), ["abcd", "한"]);
+  for (const value of ["a".repeat(39) + "한", "a".repeat(39) + "💡", "a".repeat(39) + "👩‍💻", "가나다라한", "é".repeat(40) + "한"]) {
+    for (let width = 2; width <= 80; width++) {
+      const lines = wrapGoalConsentText(value, width);
+      assert.equal(lines.join(""), value, `${width}: ${JSON.stringify(lines)}`);
+      assert.ok(lines.every(line => visibleWidth(line) <= width), `${width}: ${JSON.stringify(lines)}`);
+    }
+  }
+});
+
 test("profile changes use a full readable explanation with no details/JSON choice", () => {
   const value = { schema: "workflow-goal-profile-exception-preview-v1", runId: "workflow_r",
     target: { materializedTaskId: "task-4" }, scope: { role: "verification" }, reason: "needs a stronger verifier",

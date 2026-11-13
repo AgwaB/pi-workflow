@@ -363,10 +363,12 @@ const WORKFLOW_DYNAMIC_TOOL_PARAMETERS = {
 export default function workflowExtension(pi: ExtensionAPI): void {
 	let workflowCompletionCache: Array<{ name: string }> = [];
 	let releaseNativeHostContext: (() => void) | undefined;
+	const goalDraftFiles = new Map<string, import("./goal-draft-store.js").GoalDraftFile>();
 	const goalProduct = isWorkflowSupervisorEnabled()
 		? { runtime: createWorkflowGoalEngineRuntime(installGoalHostSessionIssuer(pi)) }
 		: undefined;
 	pi.on("session_start", async (event, ctx) => {
+		goalDraftFiles.clear();
 		releaseNativeHostContext?.();
 		releaseNativeHostContext = captureWorkflowNativeHostContext(pi, ctx);
 		invalidateWorkflowUiSession(ctx.cwd);
@@ -404,6 +406,7 @@ export default function workflowExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
+		goalDraftFiles.clear();
 		releaseNativeHostContext?.();
 		releaseNativeHostContext = undefined;
 		invalidateWorkflowUiSession(ctx.cwd);
@@ -429,7 +432,7 @@ export default function workflowExtension(pi: ExtensionAPI): void {
 	registerWorkflowNaturalLanguageTools(pi);
 	registerWorkflowWaitTool(pi);
 	registerGoalTool(pi, process.env);
-	registerGoalConversationTools(pi, goalProduct);
+	registerGoalConversationTools(pi, goalProduct, goalDraftFiles);
 	// A Goal completion shows its report; other completions keep Pi's default view.
 	pi.registerMessageRenderer?.("workflow-completion", (message, _options, theme) => {
 		const details = message.details as { goalReport?: unknown } | undefined;
@@ -671,12 +674,10 @@ function toolText(text: string, details: Record<string, unknown> = {}) {
 function registerGoalConversationTools(
 	pi: ExtensionAPI,
 	goalProduct: { runtime: WorkflowGoalEngineRuntime } | undefined,
+	goalDraftFiles: Map<string, import("./goal-draft-store.js").GoalDraftFile>,
 	env: NodeJS.ProcessEnv = process.env,
 ): void {
 	if (!goalProduct || !isWorkflowSupervisorEnabled(env)) return;
-	const goalDraftFiles = new Map<string, import("./goal-draft-store.js").GoalDraftFile>();
-	pi.on("session_start", () => { goalDraftFiles.clear(); });
-	pi.on("session_shutdown", () => { goalDraftFiles.clear(); });
 	pi.registerTool({
 		name: GOAL_DRAFT_TOOL,
 		executionMode: "sequential",

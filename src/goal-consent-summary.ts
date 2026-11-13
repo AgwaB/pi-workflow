@@ -46,7 +46,7 @@ export function wrapGoalConsentText(value: string, width: number): string[] {
 		const out: string[] = [];
 		let remaining = source;
 		while (visibleWidth(remaining) > width) {
-			let chunk = sliceByColumn(remaining, 0, width);
+			let chunk = sliceByColumn(remaining, 0, width, true);
 			const space = chunk.lastIndexOf(" ");
 			if (space > 0) chunk = chunk.slice(0, space + 1);
 			if (!chunk.length) break;
