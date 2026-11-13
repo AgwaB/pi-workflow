@@ -311,61 +311,43 @@ function goalSessionFence(t) {
   };
 }
 
-/**
- * Goal consent as a person uses it in the TUI: read the one-screen summary,
- * open the full details, then run or cancel. `decide(title, preview)` sees the
- * full preview the consent is bound to.
- */
+/** Goal consent as in the TUI: one readable, scrollable question, bound to the exact observed preview. */
 /** Full views of Goal judgments opened through "Show everything", newest last. */
 const goalJudgmentViews = [];
 
 function goalConsentUi(ui, decide) {
   let opened;
-  // The dialog shows a plain-language summary; tests decide on the exact preview it is bound to.
-  observeGoalConsentPreviewForTests(preview => {
-    if (preview?.schema !== "workflow-goal-profile-exception-preview-v1") opened = preview;
-  });
+  observeGoalConsentPreviewForTests(preview => { opened = preview; });
   return { ...ui,
-    // A Goal consent must go through the summary dialog, never the plain fallback.
     async confirm(title, text) {
-      assert.doesNotMatch(title, /^(Run this Goal\?|Confirm Goal)/, "Goal consent fell back to the plain confirmation");
+      assert.doesNotMatch(title, /^(Run this Goal\?|Change the model)/, "Goal consent fell back to plain confirmation");
       return ui.confirm(title, text);
     },
-    async select(title, options) {
-      if (title.startsWith("Run this Goal?\n")) {
-        assert.ok(title.split("\n").length <= 42, `the consent summary fits on one screen:\n${title}`);
-        assert.doesNotMatch(title, /"executionFoundation"|producerId|origin-apply|candidate-write/, "the summary is plain language");
-        assert.deepEqual(options, ["Run this Goal", "Cancel"]);
-        assert.ok(opened, "the dialog is bound to an exact preview");
-        const preview = opened; opened = undefined;
-        return (await decide("Confirm Goal execution", preview)) ? options[0] : "Cancel";
-      }
-      const match = /^(Confirm Goal profile exception)\n/.exec(title);
-      if (!match) return ui.select(title, options);
-      assert.ok(title.split("\n").length <= 40, `the consent summary fits on one screen:\n${title}`);
-      assert.deepEqual(options.slice(1), ["Show full details", "Cancel"]);
-      if (!opened) return "Show full details";
-      const preview = opened; opened = undefined;
-      return (await decide(match[1], preview)) ? options[0] : "Cancel";
-    },
-    // A profile exception's full details open in a read-only viewer that starts at the top.
+    async select(title, options, config) { return ui.select(title, options, config); },
     custom(factory) {
-      return new Promise(resolve => {
+      return new Promise((resolve, reject) => {
         let component;
         const done = value => { component?.dispose?.(); resolve(value); };
         component = factory({ requestRender() {}, terminal: { rows: 40 } }, { fg(_role, value) { return value; }, bold: value => value },
-          undefined, done);
+          { matches: () => false }, done);
         if (typeof component?.title === "string" && component.title.startsWith("Goal judgment")) {
           goalJudgmentViews.push(component.text);
           component.handleInput("\u001b");
           return;
         }
-        if (typeof component?.title !== "string" || !component.title.startsWith("Confirm Goal")) return;
-        assert.match(component.title, /^Confirm Goal profile exception: full details/);
-        const marker = "Exact preview this consent is bound to (JSON)\n";
-        assert.ok(component.text.includes(marker), "full details end with the exact bound preview");
-        opened = JSON.parse(component.text.slice(component.text.lastIndexOf(marker) + marker.length));
-        component.handleInput("\u001b");
+        const execution = component?.title === "Run this Goal?";
+        const exception = component?.title === "Change the model for this work?";
+        if (!execution && !exception) { reject(new Error(`Unexpected Goal screen: ${component?.title}`)); return; }
+        try {
+          assert.ok(opened, "the question is bound to the exact preview");
+          assert.doesNotMatch(component.summary, /"executionFoundation"|producerId|origin-apply|candidate-write/);
+          const frame = component.render(160);
+          assert.ok(frame.length <= 40, "a long consent scrolls above its choices");
+          assert.ok(frame.includes("Cancel") || frame.some(line => line.trim() === "Cancel"));
+          const preview = opened; opened = undefined;
+          Promise.resolve(decide(execution ? "Confirm Goal execution" : "Confirm Goal profile exception", preview))
+            .then(accepted => done(accepted ? execution ? "Run this Goal" : "Apply this profile exception" : "Cancel"), reject);
+        } catch (error) { reject(error); }
       });
     },
   };

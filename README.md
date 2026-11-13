@@ -109,7 +109,7 @@ Fix the CSV parser as a Goal until test/csv.test.mjs passes.
 
 Pi looks at the project, picks the check (usually a test command), the files it may change and sensible limits, and asks you to confirm in one dialog: **Run this Goal**, **Change something** or **Cancel**. Nothing runs before you confirm, and a running Goal cannot change its checks, files or limits. While it runs, or after it stops, just ask: "how is it going?", "pause it", "stop it", "continue it". Pi asks you to confirm before it changes anything.
 
-A coding Goal works on a separate copy of your files. If you allow it, a Goal that succeeds copies the checked changes into your files, and writes nothing if those files changed in the meantime. Command checks need macOS (Seatbelt sandbox). `/workflow goal help` lists the commands for people who prefer typing; see [usage](docs/usage.md#goal) for the definition format, limits and recovery rules.
+A coding Goal works on a separate copy of your files. If you allow it, a Goal that succeeds copies the checked changes into your files. Conflicting edits stop copying; files already copied stay changed. Command checks need macOS (Seatbelt sandbox). `/workflow goal help` lists the commands for people who prefer typing; see [usage](docs/usage.md#goal) for the definition format, limits and recovery rules.
 
 ## Usage: choose an execution mode
 

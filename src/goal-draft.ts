@@ -73,7 +73,7 @@ export const GOAL_DRAFT_TOOL_PARAMETERS = {
 		},
 		maxTries: { type: "integer", minimum: 1, maximum: 100, description: "First plan plus replans. Default 10." },
 		maxRequests: { type: "integer", minimum: 1, description: "Most model requests for the whole Goal. Default 40." },
-		maxCostUsd: { type: "number", exclusiveMinimum: 0, description: "Estimated cost limit in US dollars. Default: none." },
+		maxCostUsd: { type: "number", exclusiveMinimum: 0, description: "A dollar cap the user requires. Dollar-capped execution is currently unavailable; the draft is refused, never run without that cap." },
 		fast: { type: "boolean", description: "Ask for priority processing on every request (costs more). Only when the user asks." },
 	},
 	required: ["name", "objective", "checks"],
@@ -251,11 +251,10 @@ export function goalDefinitionFromDraft(value: unknown, pathKind: (path: string)
 			: ["read", "candidate-write", "verify", "workflow-create"] as const;
 	const generations = positiveInteger(draft.maxTries, "maxTries", 100) ?? GOAL_DRAFT_DEFAULTS.generations;
 	const requests = positiveInteger(draft.maxRequests, "maxRequests") ?? GOAL_DRAFT_DEFAULTS.requests;
-	let costMicros: number | undefined;
 	if (draft.maxCostUsd !== undefined) {
 		if (typeof draft.maxCostUsd !== "number" || !Number.isFinite(draft.maxCostUsd) || draft.maxCostUsd <= 0)
 			throw new GoalDraftError("maxCostUsd must be a dollar amount greater than 0, such as 0.50.");
-		costMicros = Math.round(draft.maxCostUsd * 1_000_000);
+		throw new GoalDraftError("Dollar-capped Goals cannot run yet. Keep the user's spending constraint; explain this limitation and ask how they want to proceed. Do not remove the cap or substitute a request limit without their agreement.");
 	}
 	if (draft.fast !== undefined && typeof draft.fast !== "boolean") throw new GoalDraftError("fast must be true or false.");
 	const definition: GoalWorkflowSpec = {
@@ -267,7 +266,7 @@ export function goalDefinitionFromDraft(value: unknown, pathKind: (path: string)
 			criteria: checks.map((verifier, index) => ({ id: index === 0 ? "done" : `done-${index + 1}`, verifier })),
 			authority: { allowedPaths: changes, protectedPaths: protect, allowedEffects: [...effects] },
 			nesting: { maxDepth: 3 },
-			limits: { requests, generations, ...(costMicros === undefined ? {} : { costMicros }) },
+			limits: { requests, generations },
 		},
 	};
 	try {
@@ -312,9 +311,9 @@ export const goalDraftReplies = {
 	saveOnly: (path: string) =>
 		`Saved the draft in ${path}. A Goal can only be started from the interactive Pi screen, so nothing was started.`,
 	invalid: (reason: string) =>
-		`The draft cannot be used: ${reason} Fix it and call ${GOAL_DRAFT_TOOL} again; do not ask the user unless you need information from them.`,
+		`The draft cannot be used: ${reason} Fix ordinary draft errors and call ${GOAL_DRAFT_TOOL} again. If a requested constraint is unsupported, explain it and ask the user; do not weaken it or keep retrying.`,
 	refused: (reason: string) =>
-		`The Goal could not be prepared: ${reason} Fix the draft if you can and call ${GOAL_DRAFT_TOOL} again; otherwise tell the user why in plain words.`,
+		`The Goal could not be prepared: ${reason} Fix the draft if you can and call ${GOAL_DRAFT_TOOL} again; otherwise tell the user why in plain words. Never weaken a spending or scope constraint to make it run.`,
 };
 
 export const GOAL_DRAFT_GUIDELINES = [

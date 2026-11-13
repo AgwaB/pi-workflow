@@ -1,8 +1,9 @@
 /**
  * Human-readable consent summaries. The consent itself stays bound to the full
  * preview object; these summaries say in plain language what a person agrees
- * to, on one screen above the choices.
+ * to. Long summaries scroll in the same dialog; authority is never omitted.
  */
+import { stripTerminalSequences, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 
 const LINE_WIDTH = 160;
 const MIN_WIDTH = 60;
@@ -18,22 +19,17 @@ function withWidth<T>(width: number | undefined, format: () => T): T {
 	lineWidth = Math.max(MIN_WIDTH, Math.min(LINE_WIDTH, Math.floor(width ?? LINE_WIDTH)));
 	try { return format(); } finally { lineWidth = previous; }
 }
-const MAX_CRITERIA = 6;
-
 export const GOAL_CONSENT_TITLE = "Run this Goal?";
 export const GOAL_CONSENT_RUN = "Run this Goal";
 export const GOAL_CONSENT_CHANGE = "Change something";
 export const GOAL_CONSENT_APPLY_EXCEPTION = "Apply this profile exception";
-export const GOAL_CONSENT_DETAILS = "Show full details";
 export const GOAL_CONSENT_CANCEL = "Cancel";
 
 type Json = Record<string, unknown>;
 const isRecord = (value: unknown): value is Json =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
 const text = (value: unknown): string => (typeof value === "string" ? value : "");
-const oneLine = (value: string): string => value.replace(/\s+/g, " ").trim();
-const clip = (value: string, width = lineWidth): string =>
-	value.length <= width ? value : `${value.slice(0, width - 1)}…`;
+const oneLine = (value: string): string => stripTerminalSequences(value).replace(/\s+/g, " ").trim();
 
 /** A cost cap in micros (millionths of a dollar) as dollars: $0.50, $0.0025. */
 export function formatCostCap(micros: number): string {
@@ -43,23 +39,10 @@ export function formatCostCap(micros: number): string {
 	return `$${whole}.${fraction.padEnd(2, "0")}`;
 }
 
-/** Wrap prose to at most `lines` lines of `width`, marking the cut. */
-function wrap(value: string, width: number, lines: number, indent: string): string[] {
-	const words = oneLine(value).split(" ").filter(Boolean);
-	const out: string[] = [];
-	let current = "";
-	for (const word of words) {
-		if (current && current.length + 1 + word.length > width) {
-			out.push(current);
-			current = word;
-		} else current = current ? `${current} ${word}` : word;
-	}
-	if (current) out.push(current);
-	if (out.length > lines) {
-		out.length = lines;
-		out[lines - 1] = clip(`${out[lines - 1]} …`, width);
-	}
-	return out.map((line, index) => (index === 0 ? line : `${indent}${line}`));
+/** Wrap all prose, including wide characters and long paths, without cutting it. */
+function wrap(value: string, width: number, indent: string): string[] {
+	return wrapTextWithAnsi(oneLine(value), Math.max(1, width))
+		.map((line, index) => index === 0 ? line : `${indent}${line}`);
 }
 
 const EFFECT_LABELS: Record<string, string> = {
@@ -84,13 +67,13 @@ export function formatGoalExecutionConsent(preview: unknown, width?: number): st
 }
 
 /** Prose under a two-space indent, wrapped to the current width. */
-function para(value: string, indent = "  ", lines = 3): string[] {
-	return wrap(value, lineWidth - indent.length, lines, indent).map((line, index) => (index === 0 ? `${indent}${line}` : line));
+function para(value: string, indent = "  ", _lines?: number): string[] {
+	return wrap(value, lineWidth - indent.length, indent).map((line, index) => (index === 0 ? `${indent}${line}` : line));
 }
 
 /** A bullet whose continuation lines align under its text. */
-function bullet(value: string, lines = 3): string[] {
-	return wrap(value, lineWidth - 6, lines, "      ").map((line, index) => (index === 0 ? `    • ${line}` : line));
+function bullet(value: string, _lines?: number): string[] {
+	return wrap(value, lineWidth - 6, "      ").map((line, index) => (index === 0 ? `    • ${line}` : line));
 }
 
 function timeLimit(ms: unknown): string {
@@ -104,7 +87,10 @@ function criterionSentence(criterion: unknown): string {
 	const verifier = criterion.verifier;
 	const config = isRecord(verifier.config) ? verifier.config : {};
 	if (verifier.producerId === "command-exit-v1") {
-		const argv = Array.isArray(config.argv) ? config.argv.map(String).join(" ") : "";
+		const argv = Array.isArray(config.argv) ? config.argv.map((part) => {
+			const arg = String(part);
+			return /^[A-Za-z0-9_./=:@+-]+$/u.test(arg) ? arg : JSON.stringify(arg);
+		}).join(" ") : "";
 		const cwd = text(config.cwd) ? ` (in ${text(config.cwd)})` : "";
 		return `\`${argv}\`${cwd} succeeds. It runs in a sandbox, on a copy of your files, for up to ${timeLimit(config.timeoutMs)}.`;
 	}
@@ -117,7 +103,7 @@ function criterionSentence(criterion: unknown): string {
 		return `You accept that: ${oneLine(condition) || "the result is acceptable"}`;
 	}
 	if (verifier.producerId === "json-exact-value-v1")
-		return `The result is exactly ${clip(JSON.stringify(config.expected) ?? "", 80)}`;
+		return `The result is exactly ${JSON.stringify(config.expected) ?? ""}`;
 	return `A check (${text(verifier.kind) || "unknown"}) passes.`;
 }
 
@@ -143,10 +129,8 @@ function modelLines(profile: unknown): string[] {
 		.flatMap((role) => bullet(`${role.role} uses ${role.runtime}`, 1))];
 }
 
-function pathLines(paths: readonly string[], none: string, max = 5): string[] {
-	if (!paths.length) return bullet(none);
-	return [...paths.slice(0, max).flatMap((path) => bullet(path, 1)),
-		...(paths.length > max ? bullet(`and ${paths.length - max} more`) : [])];
+function pathLines(paths: readonly string[], none: string): string[] {
+	return paths.length ? paths.flatMap((path) => bullet(path)) : bullet(none);
 }
 
 function executionConsent(preview: unknown): string {
@@ -154,13 +138,12 @@ function executionConsent(preview: unknown): string {
 		return "This Goal could not be summarized, so it should not be started. Cancel and check the definition.";
 	const definition = preview.definition;
 	const goal = definition.goal as Json;
-	const lines: string[] = ["", clip(`  ${text(definition.name) || "Goal"}`), ...para(text(goal.objective))];
+	const lines: string[] = ["", ...para(text(definition.name) || "Goal"), ...para(text(goal.objective))];
 	const target = runTarget(preview);
 	if (target) lines.push(...para(`This time: ${target}`, "  ", 2));
 	const criteria = Array.isArray(goal.criteria) ? goal.criteria : [];
 	lines.push("", criteria.length > 1 ? "  Finished when all of these hold" : "  Finished when");
-	for (const criterion of criteria.slice(0, MAX_CRITERIA)) lines.push(...bullet(criterionSentence(criterion), 2));
-	if (criteria.length > MAX_CRITERIA) lines.push(...bullet(`and ${criteria.length - MAX_CRITERIA} more checks`));
+	for (const criterion of criteria) lines.push(...bullet(criterionSentence(criterion)));
 	const authority = isRecord(goal.authority) ? goal.authority : {};
 	const allowed = Array.isArray(authority.allowedPaths) ? authority.allowedPaths.map(String) : [];
 	const protectedPaths = Array.isArray(authority.protectedPaths) ? authority.protectedPaths.map(String) : [];
@@ -171,16 +154,12 @@ function executionConsent(preview: unknown): string {
 	lines.push("", "  When it succeeds");
 	if (!writes) lines.push(...bullet("Nothing is written; it only reads and checks."));
 	else if (effects.includes("origin-apply"))
-		lines.push(...bullet("The checked changes are copied into your files. If those files changed in the meantime, nothing is copied.", 2));
+		lines.push(...bullet("The checked changes are copied into your files. Pi checks for conflicting edits before copying. If an edit is detected partway through, files already copied stay changed; the rest are not copied.", 2));
 	else lines.push(...bullet("Your files are not changed; the result stays in a separate copy.", 2));
 	const workflows = Array.isArray(preview.workflows) ? preview.workflows.filter(isRecord) : [];
 	if (workflows.length) {
 		lines.push("", "  Other workflows it may run");
-		for (const child of workflows.slice(0, 4)) {
-			const childDefinition = isRecord(child.definition) ? child.definition : {};
-			lines.push(...bullet(`${text(child.id)}: ${"goal" in childDefinition ? "a Goal" : "a workflow"} (${text(childDefinition.name) || text(child.uses)})`, 1));
-		}
-		if (workflows.length > 4) lines.push(...bullet(`and ${workflows.length - 4} more`));
+		for (const child of workflows) lines.push(...childConsentLines(child));
 	}
 	const limits = isRecord(goal.limits) ? goal.limits : {};
 	const defaults = isRecord(definition.defaults) ? definition.defaults : {};
@@ -191,7 +170,7 @@ function executionConsent(preview: unknown): string {
 	if (defaults.fast === "on") lines.push(...bullet("Fast: every request asks for priority processing (costs more).", 2));
 	const exclusions = Array.isArray(preview.exclusions) ? preview.exclusions.map(String) : [];
 	if (exclusions.includes("deployment") || exclusions.includes("credentials"))
-		lines.push(...bullet("It cannot publish, deploy, or read your credentials."));
+		lines.push(...bullet("Publishing, deployment and credential access are not authorised. Only command checks run in a sandbox."));
 	lines.push("", "  Models", ...modelLines(preview.profile));
 	if (isRecord(preview.recovery)) {
 		const recovery = preview.recovery;
@@ -205,6 +184,27 @@ function executionConsent(preview: unknown): string {
 	}
 	lines.push("", ...para("Once started, it keeps working without asking again until the checks pass or a limit is reached.", "  ", 2));
 	return lines.join("\n");
+}
+
+function childConsentLines(child: Json): string[] {
+	const definition = isRecord(child.definition) ? child.definition : {};
+	const lines = bullet(`${text(child.id)}: ${"goal" in definition ? "a Goal" : "a workflow"} (${text(definition.name) || text(child.uses)})`);
+	if (isRecord(definition.goal)) {
+		const goal = definition.goal;
+		lines.push(...bullet(`Its objective: ${text(goal.objective)}`));
+		for (const criterion of Array.isArray(goal.criteria) ? goal.criteria : []) lines.push(...bullet(criterionSentence(criterion)));
+		const authority = isRecord(goal.authority) ? goal.authority : {};
+		for (const [label, values] of [["May change", authority.allowedPaths], ["Must not change", authority.protectedPaths]] as const)
+			for (const path of Array.isArray(values) ? values : []) lines.push(...bullet(`${label}: ${String(path)}`));
+		const effects = Array.isArray(authority.allowedEffects) ? authority.allowedEffects.map(String) : [];
+		lines.push(...bullet(`May: ${describeGoalEffects(effects, Array.isArray(child.workflows) && child.workflows.length > 0)}`));
+	}
+	for (const agent of Array.isArray(child.agents) ? child.agents.filter(isRecord) : []) {
+		lines.push(...bullet(`${text(agent.name) || "Worker"}: ${text(agent.model) || "inherited model"}, thinking ${text(agent.thinking) || "inherited"}; ` +
+			`tools: ${Array.isArray(agent.tools) ? agent.tools.join(", ") : "inherited"}${agent.readOnly === true ? "; read-only" : ""}`));
+	}
+	for (const nested of Array.isArray(child.workflows) ? child.workflows.filter(isRecord) : []) lines.push(...childConsentLines(nested));
+	return lines;
 }
 
 function runTarget(preview: Json): string {
@@ -224,10 +224,10 @@ function profileExceptionConsent(preview: unknown): string {
 	const target = isRecord(preview.target) ? preview.target : {};
 	const scope = isRecord(preview.scope) ? preview.scope : {};
 	return [
-		clip(`Run: ${text(preview.runId)}`),
-		clip(`Task: ${text(target.materializedTaskId) || text(target.template)}${text(scope.role) ? ` (${text(scope.role)})` : ""}`),
-		clip(`Change: ${runtime(preview.oldRuntime)} → ${runtime(preview.newRuntime)}`),
-		clip(`Reason: ${oneLine(text(preview.reason))}`),
+		...para(`Goal run: ${text(preview.runId)}`),
+		...para(`Work to change: ${text(target.materializedTaskId) || text(target.template)}${text(scope.role) ? ` (${text(scope.role)})` : ""}`),
+		...para(`Model: ${runtime(preview.oldRuntime)} → ${runtime(preview.newRuntime)}`),
+		...para(`Why: ${oneLine(text(preview.reason))}`),
 		"Only this task changes; saved profiles, other tasks and shared limits stay as they are.",
 	].join("\n");
 }

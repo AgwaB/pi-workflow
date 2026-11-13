@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -11,6 +11,7 @@ import {
   goalDraftName,
 } from "../../.tmp/unit/goal-draft.js";
 import workflowExtension from "../../.tmp/unit/extension.js";
+import { saveGoalDraftFile, setGoalDraftSaveHookForTests } from "../../.tmp/unit/goal-draft-store.js";
 
 const files = new Set(["test/csv.test.mjs", "src/csv.mjs", "README.md"]);
 const isFile = path => files.has(path) ? "file" : path === "src" || path === "test" ? "directory" : "missing";
@@ -32,13 +33,13 @@ test("a draft becomes a Goal definition with visible defaults and protected test
   assert.deepEqual(automatic, ["test/csv.test.mjs is protected because a check runs it."]);
 });
 
-test("a draft keeps the user's own choices: no applying, limits, cost, Fast and other check kinds", () => {
+test("a draft keeps the user's own choices: no applying, limits, Fast and other check kinds", () => {
   const { definition, automatic } = goalDefinitionFromDraft({
     name: "docs", objective: "Explain the parser.",
     checks: [{ kind: "rubric", statement: "The README explains quoting." }, { kind: "human", statement: "Reads well" },
       { kind: "exact", expected: { ok: true } }, { ...commandCheck, cwd: "pkg", timeoutSeconds: 30 }],
     changes: ["README.md", "test/csv.test.mjs"], protect: ["LICENSE"], applyToFiles: false,
-    maxTries: 3, maxRequests: 12, maxCostUsd: 0.5, fast: true,
+    maxTries: 3, maxRequests: 12, fast: true,
   }, isFile);
   assert.deepEqual(definition.goal.criteria.map(c => [c.id, c.verifier.producerId]), [
     ["done", "json-control-rubric-v1"], ["done-2", "human-acceptance-v1"], ["done-3", "json-exact-value-v1"], ["done-4", "command-exit-v1"]]);
@@ -46,7 +47,7 @@ test("a draft keeps the user's own choices: no applying, limits, cost, Fast and 
   assert.deepEqual(definition.goal.authority.allowedEffects, ["read", "candidate-write", "verify", "workflow-create"]);
   assert.deepEqual(definition.goal.authority.protectedPaths, ["LICENSE"], "a file the user allows to change is not protected");
   assert.deepEqual(automatic, []);
-  assert.deepEqual(definition.goal.limits, { requests: 12, generations: 3, costMicros: 500000 });
+  assert.deepEqual(definition.goal.limits, { requests: 12, generations: 3 });
   assert.deepEqual(definition.defaults, { fast: "on" });
   const here = goalDefinitionFromDraft({ name: "here", objective: "o", checks: [{ ...commandCheck, cwd: "." }], changes: ["src/csv.mjs"] }, isFile);
   assert.deepEqual(here.definition.goal.criteria[0].verifier.config, { argv: ["node", "--test", "test/csv.test.mjs"] },
@@ -74,6 +75,7 @@ test("an unusable draft is refused with a reason the model can act on", () => {
     [{ name: "x", objective: "o", checks: [commandCheck], changes: ["/etc"] }, /inside the project/],
     [{ name: "x", objective: "o", checks: [{ kind: "human", statement: "s" }], maxTries: 0 }, /maxTries/],
     [{ name: "x", objective: "o", checks: [{ kind: "human", statement: "s" }], maxCostUsd: -1 }, /maxCostUsd/],
+    [{ name: "x", objective: "o", checks: [{ kind: "human", statement: "s" }], maxCostUsd: 0.5 }, /Dollar-capped Goals cannot run yet/],
   ]) assert.throws(() => goalDefinitionFromDraft(draft, isFile), error => error instanceof GoalDraftError && reason.test(error.message),
     JSON.stringify(draft));
   assert.equal(goalDraftName("  CSV Parser: Quotes  "), "csv-parser-quotes");
@@ -245,4 +247,117 @@ test("the control tool asks which Goal when several fit, and nothing changes unl
     tuiContext(cwd, { select: async () => { throw new Error("no dialog for a finished Goal"); } }));
   assert.equal(text(finished), "The Goal docs has already finished, so there is nothing to pause.");
   assert.equal(await readFile(join(cwd, ".pi", "workflows", "workflow_aa1_one", "run.json"), "utf8"), before);
+});
+
+test("cancelled calls cannot save or act on a later affirmative dialog reply", async t => {
+  const cwd = await project(t);
+  const { tools, handlers } = surface();
+  const ctx = tuiContext(cwd, {});
+  for (const fn of handlers.get("session_start") ?? []) await fn({}, ctx);
+  t.after(async () => { for (const fn of handlers.get("session_shutdown") ?? []) await fn({}, ctx); });
+  const cancelled = AbortSignal.abort();
+  await assert.rejects(tools.get("workflow_goal_draft").execute("c", draft, cancelled, undefined, ctx), /abort/i);
+  await assert.rejects(readFile(join(cwd, ".pi", "workflows", "fix-csv.json")), { code: "ENOENT" });
+  await assert.rejects(tools.get("workflow_goal_control").execute("c", { action: "pause" }, cancelled, undefined, ctx), /abort/i);
+  for (const action of ["draft", "pause", "stop"]) {
+    const runId = "workflow_cc3_cancel";
+    const dir = join(cwd, ".pi", "workflows", runId);
+    await mkdir(dir, { recursive: true });
+    const bytes = JSON.stringify({ schemaVersion: 1, runId, name: "live", cwd, status: "running", updatedAt: new Date().toISOString(),
+      goalParticipation: { schemaVersion: 1, resumeRequired: false, goalPaths: ["goal"] },
+      tasks: [{ taskId: "task-1", kind: "goal", specId: "goal.main", status: "running" }] });
+    await writeFile(join(dir, "run.json"), bytes);
+    const controller = new AbortController();
+    let dialogSeen = false;
+    const tool = tools.get(action === "draft" ? "workflow_goal_draft" : "workflow_goal_control");
+    await assert.rejects(tool.execute("c", action === "draft" ? draft : { action, goal: runId }, controller.signal, undefined,
+      tuiContext(cwd, { select: async (title, options) => {
+        if (title.startsWith("Run this Goal?") || title.startsWith("Pause the Goal") || title.startsWith("Stop the Goal")) {
+          dialogSeen = true; controller.abort();
+        }
+        return options[0];
+      } })), /abort/i);
+    assert.ok(dialogSeen, action);
+    assert.equal(await readFile(join(dir, "run.json"), "utf8"), bytes);
+    assert.deepEqual((await readdir(join(cwd, ".pi", "workflows"))).filter(x => x.startsWith("workflow_")), [runId]);
+  }
+});
+
+test("saved ownership is session-local and never adopts later edits", async t => {
+  const cwd = await project(t);
+  const { tools, handlers } = surface();
+  const tool = tools.get("workflow_goal_draft");
+  const noUi = { ...tuiContext(cwd, {}), hasUI: false, mode: "print" };
+  for (const fn of handlers.get("session_start") ?? []) await fn({}, noUi);
+  const first = await tool.execute("c", draft, new AbortController().signal, undefined, noUi);
+  assert.match(text(first), /Saved the draft/);
+  const file = join(cwd, ".pi", "workflows", "fix-csv.json");
+  const authored = await readFile(file, "utf8");
+  await writeFile(file, `${authored} `);
+  const edited = await tool.execute("c", draft, new AbortController().signal, undefined, noUi);
+  assert.match(text(edited), /already exists and was not drafted in this session/);
+  assert.equal(await readFile(file, "utf8"), `${authored} `);
+  await writeFile(file, authored);
+  for (const fn of handlers.get("session_shutdown") ?? []) await fn({}, noUi);
+  for (const fn of handlers.get("session_start") ?? []) await fn({}, noUi);
+  const otherSession = await tool.execute("c", draft, new AbortController().signal, undefined, noUi);
+  assert.match(text(otherSession), /already exists and was not drafted in this session/);
+  assert.equal(await readFile(file, "utf8"), authored);
+  for (const fn of handlers.get("session_shutdown") ?? []) await fn({}, noUi);
+});
+
+test("draft publication stays in its pinned directory even if the pathname is replaced by a symlink", async t => {
+  const cwd = await project(t);
+  const outside = await project(t);
+  const folder = join(cwd, ".pi", "workflows"); await mkdir(folder, { recursive: true });
+  const file = join(folder, "test-draft.json");
+  t.after(() => setGoalDraftSaveHookForTests());
+  const saved = await saveGoalDraftFile(cwd, file, { own: true }, undefined, new AbortController().signal);
+  assert.equal(saved.bytes, '{\n  "own": true\n}\n');
+  await writeFile(file, "human edit");
+  await assert.rejects(saveGoalDraftFile(cwd, file, { own: false }, saved, new AbortController().signal), /draft changed/);
+  assert.equal(await readFile(file, "utf8"), "human edit");
+  await writeFile(file, saved.bytes);
+  for (const previous of [undefined, saved]) {
+    setGoalDraftSaveHookForTests(async () => {
+      await rename(folder, `${folder}-pinned`);
+      await symlink(outside, folder);
+    });
+    await assert.rejects(saveGoalDraftFile(cwd, previous ? file : join(folder, "new-draft.json"), { outside: false }, previous,
+      new AbortController().signal), /draft folder changed/);
+    assert.deepEqual(await readdir(outside), ["src", "test"], "not even a temporary file is written outside");
+    await rm(folder); await rename(`${folder}-pinned`, folder);
+  }
+});
+
+test("failed and unsuccessful-finished Goals can be selected for continuation; achieved and recovered ones cannot", async t => {
+  const cwd = await project(t);
+  for (const [id, status, achieved] of [["failed", "failed", false], ["unfinished", "completed", false],
+    ["achieved", "completed", true], ["recovered", "interrupted", false]]) {
+    const runId = `workflow_${id}`;
+    const dir = join(cwd, ".pi", "workflows", runId); await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "run.json"), JSON.stringify({ schemaVersion: 1, runId, name: id, cwd, status,
+      updatedAt: "2026-11-11T03:00:00.000Z", goalParticipation: { schemaVersion: 1, resumeRequired: false, goalPaths: ["goal"] },
+      tasks: [{ taskId: "task-1", specId: "goal.main", kind: "goal", status: "completed", ...(achieved ? { goal: { state: "engine:achieved" } } : {}) }] }));
+    if (id === "recovered") await writeFile(join(dir, "goal-recovery.json"), JSON.stringify({ schema: "goal-recovery-marker-v1",
+      state: "recovered", recoveredRunId: "workflow_successor" }));
+  }
+  const { tools } = surface();
+  let asked = false;
+  const result = await tools.get("workflow_goal_control").execute("c", { action: "continue" }, new AbortController().signal, undefined,
+    tuiContext(cwd, { select: async (title, choices) => {
+      asked = true; assert.equal(title, "Which Goal should Pi continue?");
+      assert.equal(choices.length, 3); assert.ok(choices.some(x => x.startsWith("failed ·")));
+      assert.ok(choices.some(x => x.startsWith("unfinished ·"))); return "None";
+    } }));
+  assert.ok(asked); assert.match(text(result), /nothing was changed/);
+});
+
+test("a requested dollar cap is refused before saving or asking the person to run", async t => {
+  const cwd = await project(t); const { tools } = surface();
+  const result = await tools.get("workflow_goal_draft").execute("c", { ...draft, maxCostUsd: 0.5 }, new AbortController().signal, undefined,
+    tuiContext(cwd, { select: async () => { throw new Error("no consent for an unsupported cap"); } }));
+  assert.match(text(result), /Dollar-capped Goals cannot run yet/);
+  assert.match(text(result), /Do not remove the cap/);
+  await assert.rejects(readFile(join(cwd, ".pi", "workflows", "fix-csv.json")), { code: "ENOENT" });
 });

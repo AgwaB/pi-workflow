@@ -135,13 +135,17 @@ checks, the exact files the Goal may change or create (a Goal changes exact
 files, not directories) and the limits, asks one short question only when
 something essential is missing, and calls `workflow_goal_draft`. The tool
 validates the draft, saves it as `.pi/workflows/<name>.json` (project-private,
-found by name; it only overwrites a draft it saved itself in this Pi process)
+found by name; it only overwrites an unchanged draft it saved itself in this session)
 and opens the consent dialog with three choices: *Run this Goal*, *Change
 something* (you say what, and the model revises the draft) and *Cancel*.
 Defaults the draft fills when the model does not: 40 model requests, 10 tries,
 no cost limit, Fast off, and the test files a command check names are
 protected; applying checked changes to your files is on when files may change.
-All of it is shown in the dialog. The model cannot answer the dialog; outside
+All of it is shown in the dialog; long text scrolls above the same three choices,
+without omitting checks or file permissions. Dollar-capped execution is not yet
+available: a draft requiring a dollar cap is refused before saving or consent;
+Pi must not remove that cap without your agreement.
+The model cannot answer the dialog; outside
 the interactive TUI the tool only saves the draft. Preparing a Goal uses
 ordinary model requests in the conversation, not the Goal's own limits.
 `/workflow goal create --manual [objective]` keeps the step-by-step questions.

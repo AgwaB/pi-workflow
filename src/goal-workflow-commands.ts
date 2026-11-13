@@ -42,7 +42,7 @@ export const WORKFLOW_GOAL_HELP = [
   "",
   "Good to know",
   "  • If you allow it, a Goal that succeeds copies its checked changes into your files, only for the",
-  "    files it may change. If those files changed in the meantime, nothing is written.",
+  "    files it may change. Conflicting edits stop copying; files already copied stay changed.",
   "  • Preparing a Goal uses ordinary model requests in this conversation; the Goal's own limits",
   "    count only the work after you confirm.",
   "",
