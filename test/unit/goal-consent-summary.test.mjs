@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { formatGoalExecutionConsent, formatGoalProfileExceptionConsent, isGoalProfileExceptionPreview } from "../../.tmp/unit/goal-consent-summary.js";
+import { formatGoalExecutionConsent, formatGoalProfileExceptionConsent, isGoalProfileExceptionPreview, wrapGoalConsentText } from "../../.tmp/unit/goal-consent-summary.js";
 import { GoalConsentDialog, showGoalConsentDialog } from "../../.tmp/unit/goal-consent-dialog.js";
 
 const rubric = (id, statement) => ({ id, verifier: { kind: "model-rubric", config: { rubric: { statement } } } });
@@ -101,6 +101,26 @@ test("the scrollable question keeps all content and choices accessible, includin
   } } }, "Run?", text, ["Run", "Cancel"], controller.signal);
   controller.abort(); finish("Run");
   await assert.rejects(pending, /abort/i, "a stale affirmative reply after cancellation grants nothing");
+});
+
+test("literal spaces in expected values, arguments and exact paths survive both formatting and narrow wrapping", () => {
+  const p = preview();
+  p.definition.goal.criteria = [
+    { verifier: { kind: "deterministic", producerId: "json-exact-value-v1", config: { expected: "a  b" } } },
+    { verifier: { kind: "deterministic", producerId: "command-exit-v1", config: { argv: ["node", "a  b.mjs"] } } },
+  ];
+  p.definition.goal.authority.allowedPaths = ["src/my  file.ts"];
+  const summary = formatGoalExecutionConsent(p);
+  assert.match(summary, /The result is exactly "a  b"/);
+  assert.match(summary, /node "a  b.mjs"/);
+  assert.match(summary, /"src\/my  file.ts"/);
+  for (const text of ['The result is exactly "a  b"', 'node "a  b.mjs"', 'src/my  file.ts', "한글 x  y 💡 z"]) {
+    for (const width of [5, 9, 14, 24, 40]) {
+      const wrapped = wrapGoalConsentText(text, width);
+      assert.equal(wrapped.join(""), text, `${width}: ${JSON.stringify(wrapped)}`);
+      assert.ok(wrapped.every(line => visibleWidth(line) <= width));
+    }
+  }
 });
 
 test("profile changes use a full readable explanation with no details/JSON choice", () => {

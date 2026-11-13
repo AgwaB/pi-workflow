@@ -337,7 +337,8 @@ function goalConsentUi(ui, decide) {
         }
         const execution = component?.title === "Run this Goal?";
         const exception = component?.title === "Change the model for this work?";
-        if (!execution && !exception) { reject(new Error(`Unexpected Goal screen: ${component?.title}`)); return; }
+        // The ordinary launch loader has no title and completes through its own done callback.
+        if (!execution && !exception) return;
         try {
           assert.ok(opened, "the question is bound to the exact preview");
           assert.doesNotMatch(component.summary, /"executionFoundation"|producerId|origin-apply|candidate-write/);

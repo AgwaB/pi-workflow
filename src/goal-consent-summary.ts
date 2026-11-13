@@ -3,7 +3,7 @@
  * preview object; these summaries say in plain language what a person agrees
  * to. Long summaries scroll in the same dialog; authority is never omitted.
  */
-import { stripTerminalSequences, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { sliceByColumn, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 
 const LINE_WIDTH = 160;
 const MIN_WIDTH = 60;
@@ -29,7 +29,7 @@ type Json = Record<string, unknown>;
 const isRecord = (value: unknown): value is Json =>
 	typeof value === "object" && value !== null && !Array.isArray(value);
 const text = (value: unknown): string => (typeof value === "string" ? value : "");
-const oneLine = (value: string): string => stripTerminalSequences(value).replace(/\s+/g, " ").trim();
+const oneLine = (value: string): string => stripTerminalSequences(value);
 
 /** A cost cap in micros (millionths of a dollar) as dollars: $0.50, $0.0025. */
 export function formatCostCap(micros: number): string {
@@ -39,10 +39,27 @@ export function formatCostCap(micros: number): string {
 	return `$${whole}.${fraction.padEnd(2, "0")}`;
 }
 
-/** Wrap all prose, including wide characters and long paths, without cutting it. */
+/** Keep literal spaces as well as characters: ordinary word wrapping trims boundary whitespace. */
+export function wrapGoalConsentText(value: string, width: number): string[] {
+	width = Math.max(2, width);
+	return stripTerminalSequences(value).split("\n").flatMap((source) => {
+		const out: string[] = [];
+		let remaining = source;
+		while (visibleWidth(remaining) > width) {
+			let chunk = sliceByColumn(remaining, 0, width);
+			const space = chunk.lastIndexOf(" ");
+			if (space > 0) chunk = chunk.slice(0, space + 1);
+			if (!chunk.length) break;
+			out.push(chunk);
+			remaining = remaining.slice(chunk.length);
+		}
+		out.push(remaining);
+		return out;
+	});
+}
+
 function wrap(value: string, width: number, indent: string): string[] {
-	return wrapTextWithAnsi(oneLine(value), Math.max(1, width))
-		.map((line, index) => index === 0 ? line : `${indent}${line}`);
+	return wrapGoalConsentText(value, width).map((line, index) => index === 0 ? line : `${indent}${line}`);
 }
 
 const EFFECT_LABELS: Record<string, string> = {
@@ -130,7 +147,7 @@ function modelLines(profile: unknown): string[] {
 }
 
 function pathLines(paths: readonly string[], none: string): string[] {
-	return paths.length ? paths.flatMap((path) => bullet(path)) : bullet(none);
+	return paths.length ? paths.flatMap((path) => bullet(/\s/u.test(path) ? JSON.stringify(path) : path)) : bullet(none);
 }
 
 function executionConsent(preview: unknown): string {

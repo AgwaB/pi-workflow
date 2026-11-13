@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { matchesKey, SelectList, stripTerminalSequences, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { matchesKey, SelectList, stripTerminalSequences, truncateToWidth } from "@earendil-works/pi-tui";
+import { wrapGoalConsentText } from "./goal-consent-summary.js";
 
 type Theme = { bold(text: string): string; fg(color: any, text: string): string };
 type Tui = { terminal?: { rows?: number }; requestRender(): void };
@@ -53,7 +54,7 @@ export class GoalConsentDialog {
 		width = Math.max(1, width);
 		if (width !== this.width) {
 			this.width = width;
-			this.lines = this.summary.split("\n").flatMap((line) => wrapTextWithAnsi(stripTerminalSequences(line), width));
+			this.lines = wrapGoalConsentText(this.summary, Math.max(2, width));
 		}
 		const options = this.choices.render(width);
 		this.page = Math.max(1, (this.tui.terminal?.rows ?? process.stdout.rows ?? 40) - options.length - 10);
