@@ -101,11 +101,13 @@ exact role matrix, persistence contract, precedence, and batching constraints.
 
 ## Usage: work toward a Goal
 
-A Goal keeps Pi working on something until checks show it is done, or a limit is reached. Ask for one in plain words:
+A Goal keeps Pi working on something until checks show it is done, or a limit is reached. Type what you want directly after `/workflow goal`:
 
 ```text
-Fix the CSV parser as a Goal until test/csv.test.mjs passes.
+/workflow goal Fix the CSV parser until test/csv.test.mjs passes.
 ```
+
+You can also ask for a Goal in the conversation without a command.
 
 Pi looks at the project, picks the check (usually a test command), the files it may change and sensible limits, and asks you to confirm in one dialog: **Run this Goal**, **Change something** or **Cancel**. Nothing runs before you confirm, and a running Goal cannot change its checks, files or limits. While it runs, or after it stops, just ask: "how is it going?", "pause it", "stop it", "continue it". Pi asks you to confirm before it changes anything.
 

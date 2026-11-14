@@ -276,7 +276,7 @@ export function goalDefinitionFromDraft(value: unknown, pathKind: (path: string)
 	}
 }
 
-/** The instruction `/workflow goal create` gives the session model. */
+/** The instruction `/workflow goal <request>` gives the session model (`create` is an alias). */
 export function goalDraftInstruction(objective: string): string {
 	return [
 		objective

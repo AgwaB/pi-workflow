@@ -143,6 +143,55 @@ test("bare /workflow goal and create hand the conversation to the model without 
   }
 });
 
+test("/workflow goal <request> passes the full inline request to drafting without create or fixed questions", async t => {
+  const cwd = await project(t);
+  for (const request of ["테스트가 통과하도록 CSV 파서를 고쳐줘", "fix parsing of \"a  b.csv\" with 3 tries",
+    "runbook.md의 예제를 고쳐줘", "Keep this line\nand this second line", "--manual is request text, not the wizard",
+    '"run npm test and fix its failures"']) {
+    const { commands, sent } = surface();
+    const notices = [];
+    await commands.get("workflow").handler(`goal ${request}`, tuiContext(cwd, {
+      input: async () => { throw new Error("no fixed question"); },
+      select: async () => { throw new Error("no fixed question"); },
+      notify(message, level) { notices.push({ message, level }); },
+    }));
+    assert.equal(sent.length, 1, JSON.stringify(notices));
+    assert.equal(sent[0].message.customType, "workflow-goal-draft");
+    assert.equal(sent[0].message.display, false);
+    assert.ok(sent[0].message.content.startsWith(`The user wants to work toward this as a Goal: ${request}\n\nPrepare it`),
+      "quotes, spaces, line breaks and the whole request reach the drafting model unchanged");
+    assert.deepEqual(sent[0].options, { triggerTurn: true, deliverAs: "followUp" });
+    assert.equal(notices.some(n => n.level === "error"), false);
+    assert.deepEqual(await readdir(cwd), ["src", "test"], "the command neither saves nor starts a Goal before consent");
+  }
+});
+
+test("inline Goal help advertises the request syntax while reserved commands and RPC still refuse invalid use", async t => {
+  const cwd = await project(t);
+  const { commands, sent } = surface();
+  const notices = [];
+  const ctx = tuiContext(cwd, {
+    input: async () => { throw new Error("invalid commands must not open an input"); },
+    select: async () => { throw new Error("invalid commands must not open a selector"); },
+    notify(message, level) { notices.push({ message, level }); },
+  });
+  await commands.get("workflow").handler("goal help", ctx);
+  assert.match(notices.at(-1).message, /^  \/workflow goal <what you want> +Prepare the Goal, then confirm$/m);
+  for (const [args, message] of [["goal pause", /exactly one workflow run ID/], ["goal judge", /exactly one workflow run ID/],
+    ["goal profile", /exactly one workflow run ID/], ["goal run", /Goal run needs a saved Goal definition/],
+    ["goal run csv-parser", /This Goal run needs a request/], ["goal protected help", /protected Goal interface is not part/],
+    ...["apply", "background", "wait"].map(action => [`goal ${action} workflow_owned`, /Unsupported Goal action/])]) {
+    await commands.get("workflow").handler(args, ctx);
+    assert.equal(notices.at(-1).level, "error", args);
+    assert.match(notices.at(-1).message, message, args);
+  }
+  await commands.get("workflow").handler("goal 테스트를 고쳐줘", { ...ctx, mode: "rpc" });
+  assert.equal(notices.at(-1).level, "error");
+  assert.match(notices.at(-1).message, /require the interactive Pi TUI/);
+  assert.equal(sent.length, 0, "management errors and non-TUI calls must not become drafting requests");
+  assert.deepEqual(await readdir(cwd), ["src", "test"]);
+});
+
 test("the draft tool saves the draft and asks once: Run, Change something or Cancel", async t => {
   const cwd = await project(t);
   const { tools, handlers } = surface();
