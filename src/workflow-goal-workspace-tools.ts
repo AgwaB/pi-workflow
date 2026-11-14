@@ -1534,18 +1534,22 @@ export function createGoalRequestBudget(limit: number | undefined) {
   // so a pause that starts in that gap still waits for them.
   let admitting = 0;
   const waitWhileHeld = async (live: () => void) => {
-    const state = hold;
-    if (!state?.active) return;
-    const entry = { since: Date.now() };
-    state.waiting.add(entry);
-    try {
-      while (state.active) {
-        live(); // a stop of the Goal ends the wait (and so the request) at once
-        await new Promise(resolve => setTimeout(resolve, 50));
-      }
-      if (state.denied) throw new Error("Goal pause refused the held request");
-    } catch (error) { throw new GoalHeldRequestDenied(error); }
-    finally { state.waiting.delete(entry); }
+    for (;;) {
+      const state = hold;
+      // Passage and accounting are atomic, including the handoff after a hold.
+      if (!state?.active) { admitting++; return; }
+      const entry = { since: Date.now() };
+      state.waiting.add(entry);
+      try {
+        while (state.active) {
+          live(); // a stop of the Goal ends the wait (and so the request) at once
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        if (state.denied) throw new Error("Goal pause refused the held request");
+      } catch (error) { throw new GoalHeldRequestDenied(error); }
+      finally { state.waiting.delete(entry); }
+      // A newer hold may have replaced the one just released.
+    }
   };
   return {
     /**
@@ -1646,7 +1650,7 @@ export function createGoalRequestBudget(limit: number | undefined) {
         throw new Error("Goal source request settlement requires its native read witness");
       // Held before entering the serialized ledger, so settlements of requests
       // already in flight are never queued behind a held reservation.
-      if (input.action === "reserve") { await waitWhileHeld(input.live); admitting++; }
+      if (input.action === "reserve") await waitWhileHeld(input.live);
       const predecessor = queue;
       let admitted = input.action === "reserve";
       const operation = predecessor.catch(() => undefined).then(async () => {
@@ -1710,11 +1714,15 @@ export function createGoalRequestBudget(limit: number | undefined) {
           return poison(new Error("Goal request reservation ownership UNKNOWN"), false);
         if (input.action === "release" && record.phase === "reserved" && !poisoned) record.phase = "released";
         else if (input.action === "settle" && record.phase === "released" && input.known === true && !poisoned)
-          record.phase = record.nativeSettlementChannel === undefined ? "settled" : "settling";
+          record.phase = "settling";
         else record.phase = "unknown";
+        // Plain/host requests remain in flight through durable publication and
+        // final currentness. Native requests additionally require their ACK.
+        const publishedPhase = record.phase === "settling"
+          ? record.nativeSettlementChannel === undefined ? "settled" : "released" : record.phase;
         try {
           await writeJsonAtomicDurable(record.path, { schema: "goal-request-reservation-v1", id: input.id,
-            commitment: record.commitment, authority, phase: record.phase === "settling" ? "released" : record.phase });
+            commitment: record.commitment, authority, phase: publishedPhase });
         } catch (error) {
           // The rename may have committed. Do not rewrite uncertain original
           // receipt bytes merely to improve the diagnostic.
@@ -1727,6 +1735,8 @@ export function createGoalRequestBudget(limit: number | undefined) {
           return poison(new Error("Goal request authority changed after publication"), true);
         if (record.phase === "unknown")
           return poison(new Error("Goal request outcome UNKNOWN"), false);
+        if (record.phase === "settling" && record.nativeSettlementChannel === undefined)
+          record.phase = "settled";
       });
       trackOperation(operation);
       // A reservation refused before it was recorded stops counting as in flight.

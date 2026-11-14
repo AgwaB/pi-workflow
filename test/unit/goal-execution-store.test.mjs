@@ -23,7 +23,7 @@ const build = resolve(
 );
 const load = (name) => import(pathToFileURL(join(build, `${name}.js`)));
 const { openGoalExecutionStore } = await load("goal-execution-store");
-const { goalHash, goalJson } = await load("goal-json");
+const { goalHash, goalJson, GOAL_MAX_EVENTS } = await load("goal-json");
 const { createGoalExecutionSession, goalExecutionRequestFingerprint } =
 	await load("goal-execution-session");
 const { createGoalExecutionBudget } = await load("goal-execution-budget");
@@ -113,6 +113,162 @@ function read(f, namespace, revision, operationId) {
 		readFileSync(revisionPath(f, namespace, revision, operationId), "utf8"),
 	);
 }
+
+test("store operation bound defaults to GOAL_MAX_EVENTS and can only be narrowed", async t => {
+	for (const maximumOperations of [0, -0, -1, 1.5, Infinity, NaN, GOAL_MAX_EVENTS + 1]) {
+		const f = fixture(t, { maximumOperations });
+		await rejects(() => f.open());
+		assert.equal(existsSync(f.root), false);
+	}
+	const f = fixture(t), store = await f.open();
+	assert.equal(store.createSession.capacity.maximumOperations, GOAL_MAX_EVENTS);
+	assert.equal(store.createBudget.capacity.maximumOperations, GOAL_MAX_EVENTS);
+});
+
+test("shared storage budget capacity is ordinary rejection before charging or fencing", async t => {
+	const f = fixture(t, { maximumOperations: 1 }), store = await f.open();
+	const accounting = createGoalExecutionBudget({
+		owner: f.options.owner, parentId: "parent", epoch: 7, stopped: new AbortController().signal,
+		caps: { requests: 10, tokens: 100, tools: 10, jobs: 10, concurrency: 3 }, assertLive() {},
+		createExclusive: store.createBudget, update: store.updateBudget,
+	});
+	const input = { operationId: "first", requestFingerprint: "c".repeat(64), maximum };
+	const pending = accounting.reserve(accounting.parent, input);
+	assert.throws(() => accounting.reserve(accounting.parent, { ...input, operationId: "second" }), /operation capacity/);
+	assert.deepEqual(accounting.account(accounting.parent).charged, maximum);
+	const reservation = await pending;
+	await accounting.start(reservation);
+	assert.doesNotThrow(() => accounting.assertRunning(reservation));
+	await accounting.settle(reservation, { kind: "known", usage: { requests: 1, tokens: 5, tools: 1, jobs: 1 } });
+	assert.throws(() => accounting.reserve(accounting.parent, { ...input, operationId: "second" }), /operation capacity/);
+	assert.equal(await accounting.reserve(accounting.parent, input), reservation);
+	assert.equal(read(f, "budgets", 2, "first").record.phase, "settled");
+	assert.equal(readdirSync(join(f.root, "budgets")).length, 1);
+});
+
+test("shared store lifetime capacity rejects before coordinator admission/charging and preserves original flush", async t => {
+	const f = fixture(t, { maximumOperations: 1 }), store = await f.open(), stop = new AbortController();
+	let effects = 0, captures = 0;
+	const coordinator = createGoalExecutionSession({
+		owner: f.options.owner, ownerId: "host", epoch: 7, stopped: stop.signal, assertLive() {},
+		profiles: [{ id: "offline", kind: "offline", profileHash }],
+		captureSnapshot: async () => { captures++; throw new Error("no capture assigned"); },
+		assertSnapshotCurrent: async () => {},
+		driver: async () => { effects++; throw new Error("no launch assigned"); },
+		createExclusive: store.createSession, update: store.updateSession,
+	});
+	const accounting = createGoalExecutionBudget({
+		owner: f.options.owner, parentId: "parent", epoch: 7, stopped: stop.signal,
+		caps: { requests: 10, tokens: 100, tools: 10, jobs: 10, concurrency: 3 }, assertLive() {},
+		createExclusive: store.createBudget, update: store.updateBudget,
+	});
+	const input = session().request, pendingSession = coordinator.request(input, {});
+	const budgetInput = { operationId: input.operationId, requestFingerprint: input.requestFingerprint, maximum };
+	const pendingBudget = accounting.reserve(accounting.parent, budgetInput);
+	const before = accounting.account(accounting.parent).charged;
+	assert.throws(() => coordinator.request(session("second").request, {}), /operation capacity/);
+	assert.throws(() => accounting.reserve(accounting.parent, { ...budgetInput, operationId: "second" }), /operation capacity/);
+	assert.deepEqual(accounting.account(accounting.parent).charged, before);
+	await pendingSession;
+	const reservation = await pendingBudget;
+	assert.equal((await coordinator.request(input, {})).phase, "requested");
+	assert.equal(await accounting.reserve(accounting.parent, budgetInput), reservation);
+	for (const capacity of [coordinator.capacity, accounting.capacity, store.createSession.capacity, store.createBudget.capacity]) {
+		assert.deepEqual(capacity, { maximumOperations: 1, admittedOperations: 1 });
+		assert.ok(Object.isFrozen(capacity));
+	}
+	await rejects(() => store.createSession(session("second")), /operation capacity/);
+	await rejects(() => store.createBudget(budget("second")), /operation capacity/);
+	await Promise.all([coordinator.stop(), accounting.stop()]);
+	assert.equal(read(f, "sessions", 1).record.phase, "revoked");
+	assert.equal(read(f, "budgets", 1).record.phase, "unknown");
+	assert.deepEqual(accounting.account(accounting.parent).charged, maximum);
+	assert.equal(captures, 0); assert.equal(effects, 0);
+	assert.equal(readdirSync(join(f.root, "sessions")).length, 1);
+	assert.equal(readdirSync(join(f.root, "budgets")).length, 1);
+});
+
+test("R2: an occupied budget namespace is refused before any new coordinator charges", async t => {
+	const f = fixture(t, { maximumOperations: 2 }), store = await f.open(), seed = budget("seed");
+	await store.createBudget(seed);
+	let accounting, refusal;
+	try { accounting = createGoalExecutionBudget({
+		owner: f.options.owner, parentId: "parent", epoch: 7, stopped: new AbortController().signal,
+		caps: { requests: 10, tokens: 100, tools: 10, jobs: 10, concurrency: 3 }, assertLive() {},
+		createExclusive: store.createBudget, update: store.updateBudget,
+	}); } catch (error) { refusal = error; }
+	if (accounting) {
+		const input = { operationId: "first", requestFingerprint: "c".repeat(64), maximum };
+		const a = accounting.reserve(accounting.parent, input);
+		const b = accounting.reserve(accounting.parent, { ...input, operationId: "second" });
+		await Promise.allSettled([a, b]);
+		const charged = accounting.account(accounting.parent).charged.requests;
+		await accounting.stop().catch(() => undefined);
+		assert.fail(`occupied namespace admitted two requests and charged ${charged} model requests for one remaining slot`);
+	}
+	assert.match(String(refusal), /initially empty|already bound/);
+	assert.equal(readdirSync(join(f.root, "budgets")).length, 1);
+	await store.updateBudget({ ...seed, revision: 1, phase: "unknown" }, 0);
+	assert.equal(read(f, "budgets", 1, "seed").record.phase, "unknown", "refusal cannot fence original evidence");
+});
+
+test("R2: an occupied session namespace is refused before two same-turn admissions", async t => {
+	const f = fixture(t, { maximumOperations: 2 }), store = await f.open(), seed = session("seed");
+	await store.createSession(seed);
+	let coordinator, refusal;
+	try { coordinator = createGoalExecutionSession({
+		owner: f.options.owner, ownerId: "host", epoch: 7, stopped: new AbortController().signal, assertLive() {},
+		profiles: [{ id: "offline", kind: "offline", profileHash }],
+		captureSnapshot: async () => { throw new Error("no capture assigned"); }, assertSnapshotCurrent: async () => {},
+		driver: async () => { throw new Error("no launch assigned"); },
+		createExclusive: store.createSession, update: store.updateSession,
+	}); } catch (error) { refusal = error; }
+	if (coordinator) {
+		const a = coordinator.request(session("first").request, {});
+		const b = coordinator.request(session("second").request, {});
+		await Promise.allSettled([a, b]); await coordinator.stop().catch(() => undefined);
+		assert.fail("occupied namespace admitted two requests for one remaining slot");
+	}
+	assert.match(String(refusal), /initially empty|already bound/);
+	assert.equal(readdirSync(join(f.root, "sessions")).length, 1);
+	await store.updateSession({ ...seed, revision: 1, phase: "revoked", reason: "stopped" }, 0);
+	assert.equal(read(f, "sessions", 1, "seed").record.phase, "revoked");
+});
+
+test("R2: exclusive original binding rejects raw allocation without fencing either coordinator", async t => {
+	const f = fixture(t, { maximumOperations: 2 }), store = await f.open();
+	const accounting = createGoalExecutionBudget({
+		owner: f.options.owner, parentId: "parent", epoch: 7, stopped: new AbortController().signal,
+		caps: { requests: 10, tokens: 100, tools: 10, jobs: 10, concurrency: 3 }, assertLive() {},
+		createExclusive: store.createBudget, update: store.updateBudget,
+	});
+	const coordinator = createGoalExecutionSession({
+		owner: f.options.owner, ownerId: "host", epoch: 7, stopped: new AbortController().signal, assertLive() {},
+		profiles: [{ id: "offline", kind: "offline", profileHash }],
+		captureSnapshot: async () => { throw new Error("no capture assigned"); }, assertSnapshotCurrent: async () => {},
+		driver: async () => { throw new Error("no launch assigned"); },
+		createExclusive: store.createSession, update: store.updateSession,
+	});
+	await rejects(() => store.createBudget(budget("foreign")), /already bound/);
+	await rejects(() => store.createSession(session("foreign")), /already bound/);
+	assert.equal(store.createBudget.capacity.admittedOperations, 0);
+	assert.equal(store.createSession.capacity.admittedOperations, 0);
+	const allocations = ["first", "second"].map(operationId => accounting.reserve(accounting.parent,
+		{ operationId, requestFingerprint: "c".repeat(64), maximum }));
+	const sessions = ["first", "second"].map(operationId => coordinator.request(session(operationId).request, {}));
+	const reservations = await Promise.all(allocations);
+	await Promise.all(sessions);
+	for (const reservation of reservations) {
+		await accounting.start(reservation);
+		await accounting.settle(reservation, { kind: "known", usage: { requests: 1, tokens: 5, tools: 1, jobs: 1 } });
+		assert.equal(accounting.status(reservation).phase, "settled");
+	}
+	await coordinator.stop();
+	assert.equal(store.createBudget.capacity.admittedOperations, 2);
+	assert.equal(store.createSession.capacity.admittedOperations, 2);
+	for (const operationId of ["first", "second"])
+		assert.equal(read(f, "sessions", 1, operationId).record.phase, "revoked");
+});
 
 test("exclusive durable root and independent session/budget immutable revision namespaces", async (t) => {
 	const points = [],

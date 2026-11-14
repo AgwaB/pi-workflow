@@ -89,8 +89,11 @@ export function parseGoalPaidExecutionView(value: unknown): GoalPaidExecutionVie
   return view;
 }
 
-const line = (value: string): string => value.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/gu,
-  character => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
+const line = (value: string): string => value.replace(/\\/g, "\\\\").replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu,
+  character => {
+    const point = character.codePointAt(0)!;
+    return point <= 0xffff ? `\\u${point.toString(16).padStart(4, "0")}` : `\\u{${point.toString(16)}}`;
+  });
 
 /** Complete readable display, not a decision. The original TUI port must bind
  * this view to its original snapshot/epoch and consume its opaque capability. */

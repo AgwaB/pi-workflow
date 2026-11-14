@@ -482,7 +482,7 @@ export async function captureGoalExecutionInputs(
 		.map((file) => ({
 			path: file.path,
 			mode: file.mode,
-			bytes: Buffer.from(Buffer.from(file.buffer, file.offset, file.length)),
+			bytes: Buffer.from(new Uint8Array(file.buffer, file.offset, file.length)),
 		}))
 		.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 	const manifest: GoalDockerInputManifest = frozen({

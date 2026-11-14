@@ -1,4 +1,5 @@
-import { digest, goalHash, id, nat, obj, parse, str } from "./goal-json.js";
+import { digest, goalHash, id, nat, obj, parse, str, GOAL_MAX_EVENTS } from "./goal-json.js";
+import type { GoalExecutionExclusiveCreate, GoalExecutionOperationCapacity } from "./goal-execution-session.js";
 
 /** Host accounting units, NOT token prices, invoice totals or a dollar guarantee. */
 export interface GoalExecutionBudgetAmounts {
@@ -52,6 +53,9 @@ export interface GoalExecutionBudgetRecord extends GoalExecutionBudgetStatus {
 	readonly revision: number;
 }
 export interface GoalExecutionBudgetOptions {
+	/** Lifetime bound, 1..GOAL_MAX_EVENTS. Storage may only narrow it.
+	 * Host qualification must reconcile all planned operations before consent. */
+	readonly maximumOperations?: number;
 	/** Original live admission identity; never a deserialized parent record. */
 	readonly owner: object;
 	readonly epoch: number;
@@ -65,9 +69,7 @@ export interface GoalExecutionBudgetOptions {
 		epoch: number,
 	) => void;
 	/** Must atomically create durable evidence, never overwrite or recover authority. */
-	readonly createExclusive: (
-		record: GoalExecutionBudgetRecord,
-	) => Promise<"created" | "collision">;
+	readonly createExclusive: GoalExecutionExclusiveCreate<GoalExecutionBudgetRecord>;
 	/** Must durably compare-and-swap this original record at expectedRevision. */
 	readonly update: (
 		record: GoalExecutionBudgetRecord,
@@ -75,6 +77,7 @@ export interface GoalExecutionBudgetOptions {
 	) => Promise<void>;
 }
 export interface GoalExecutionBudget {
+	readonly capacity: GoalExecutionOperationCapacity;
 	readonly parent: GoalExecutionBudgetScope;
 	createTrial(
 		id: string,
@@ -133,6 +136,7 @@ type Allocation = {
 	actual: GoalExecutionBudgetUsage | null;
 	revision: number;
 	owned: boolean;
+	publicationFailed: boolean;
 	tail: Promise<void>;
 	ready: Promise<GoalExecutionBudgetReservation>;
 };
@@ -144,7 +148,11 @@ const originalParents = new WeakMap<object, Set<string>>();
 export function createGoalExecutionBudget(
 	options: GoalExecutionBudgetOptions,
 ): GoalExecutionBudget {
-	const { owner, epoch, assertLive, createExclusive, update, stopped } = options;
+	const { owner, epoch, assertLive, createExclusive: suppliedCreate, update, stopped } = options;
+	const requestedMaximum = options.maximumOperations ?? GOAL_MAX_EVENTS;
+	nat(requestedMaximum);
+	if (requestedMaximum < 1 || requestedMaximum > GOAL_MAX_EVENTS)
+		throw new Error("Goal execution budget invalid maximumOperations");
 	if (owner === null || typeof owner !== "object")
 		throw new Error("Goal execution budget original owner required");
 	nat(epoch);
@@ -177,8 +185,10 @@ export function createGoalExecutionBudget(
 			throw new Error("Goal execution budget stopped/UNKNOWN");
 		try {
 			const result: unknown = assertLive(owner, epoch);
-			if (result !== undefined)
+			if (result !== undefined) {
+				void Promise.resolve(result).catch(() => undefined); // Observe, never accept async authority.
 				throw new Error("Goal execution budget assertLive must be synchronous");
+			}
 		} catch (error) {
 			fence();
 			throw error;
@@ -229,7 +239,7 @@ export function createGoalExecutionBudget(
 		allocation: Allocation,
 		phase = allocation.phase,
 	): Promise<void> => {
-		if (!allocation.owned)
+		if (!allocation.owned || allocation.publicationFailed)
 			return Promise.reject(
 				new Error("Goal execution budget record not originally owned"),
 			);
@@ -241,7 +251,10 @@ export function createGoalExecutionBudget(
 				throw new Error("Goal execution budget durable update must resolve void");
 		});
 		allocation.tail = work;
-		void work.catch(() => fence());
+		void work.catch(() => {
+			allocation.publicationFailed = true;
+			fence();
+		});
 		return work;
 	};
 	const makeAccount = (
@@ -278,10 +291,25 @@ export function createGoalExecutionBudget(
 		throw new Error(
 			"Goal execution budget original parent already registered; cannot reopen",
 		);
+	const bindOriginal = suppliedCreate.bindOriginal;
+	const createExclusive = bindOriginal === undefined ? suppliedCreate : bindOriginal(owner);
+	if (typeof createExclusive !== "function") {
+		void Promise.resolve(createExclusive).catch(() => undefined);
+		throw new Error("Goal execution budget original storage binding must be synchronous");
+	}
+	const storageCapacity = createExclusive.capacity;
+	const maximumOperations = Math.min(requestedMaximum, storageCapacity?.maximumOperations ?? GOAL_MAX_EVENTS);
+	nat(maximumOperations);
+	if (maximumOperations < 1)
+		throw new Error("Goal execution budget invalid storage operation capacity");
 	original.add(parentId);
 	originalParents.set(owner, original);
 
 	const api: GoalExecutionBudget = {
+		capacity: Object.freeze({
+			maximumOperations,
+			get admittedOperations() { return operations.size; },
+		}),
 		parent: parent.token,
 		createTrial(name, caps) {
 			live();
@@ -325,6 +353,9 @@ export function createGoalExecutionBudget(
 				return existing.ready;
 			}
 			live();
+			if (operations.size >= maximumOperations ||
+				(storageCapacity && storageCapacity.admittedOperations >= storageCapacity.maximumOperations))
+				throw new Error("Goal execution budget operation capacity exhausted");
 			for (const ancestor of account.ancestors) {
 				for (const key of dimensions) {
 					if (request.maximum[key]! > ancestor.caps[key]! - ancestor.charged[key]!)
@@ -345,6 +376,7 @@ export function createGoalExecutionBudget(
 				actual: null,
 				revision: 0,
 				owned: false,
+				publicationFailed: false,
 				tail: Promise.resolve(),
 				ready: Promise.resolve(reservation),
 			};
@@ -352,9 +384,14 @@ export function createGoalExecutionBudget(
 			operations.set(request.operationId, allocation);
 			const initial = record(allocation);
 			const work = Promise.resolve().then(async () => {
-				if ((await createExclusive(initial)) !== "created")
-					throw new Error("Goal execution budget durable collision");
-				allocation.owned = true;
+				try {
+					if ((await createExclusive(initial)) !== "created")
+						throw new Error("Goal execution budget durable collision");
+					allocation.owned = true;
+				} catch (error) {
+					allocation.publicationFailed = true;
+					throw error;
+				}
 			});
 			allocation.tail = work;
 			allocation.ready = work
@@ -459,12 +496,20 @@ export function createGoalExecutionBudget(
 			closed = true;
 			const writes: Promise<void>[] = [];
 			for (const allocation of operations.values()) {
-				if (allocation.phase === "settled" || allocation.phase === "unknown")
-					continue;
+				if (allocation.phase === "settled" || allocation.publicationFailed) continue;
 				allocation.phase = "unknown";
 				if (allocation.owned) writes.push(publish(allocation));
+				else {
+					// Join admitted creation, never arbitrary driver/UI work.
+					writes.push(allocation.tail.then(() => {
+						if (allocation.owned && !allocation.publicationFailed) return publish(allocation);
+					}, () => undefined));
+				}
 			}
-			stopping = Promise.all(writes).then(() => undefined);
+			stopping = Promise.allSettled(writes).then(results => {
+				const failure = results.find(result => result.status === "rejected");
+				if (failure?.status === "rejected") throw failure.reason;
+			});
 			return stopping;
 		},
 	};

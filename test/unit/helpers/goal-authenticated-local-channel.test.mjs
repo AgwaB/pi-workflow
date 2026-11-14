@@ -152,6 +152,51 @@ test("invalid envelope identity is rejected before request transmission", async 
   } finally { await session.close(); }
 });
 
+test("F3: already-aborted per-exchange signal refuses before transmission", async t => {
+  const { server, requests } = await fixture(t);
+  const session = await openGoalAuthenticatedLocalSession(server);
+  const aborted = new AbortController();
+  aborted.abort(new Error("pre-send refusal"));
+  try {
+    await assert.rejects(session.exchange({ id: "must-not-send" },
+      { operationId: "aborted", fingerprint: goalHash("aborted") }, aborted.signal), error => {
+      assert.equal(goalAuthenticatedRequestWasSent(error), false);
+      return /pre-send refusal/.test(String(error));
+    });
+  } finally { await session.close(); await server.drain(); }
+  assert.deepEqual(requests, []);
+});
+
+test("F3: per-exchange abort while queued behind a real exchange never transmits", async t => {
+  let enter, release;
+  const entered = new Promise(resolve => { enter = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const { server, requests } = await fixture(t, { async onRequest(value) {
+    if (value.id === "first") { enter(); await gate; }
+    return { status: "ok", echo: value.id };
+  } });
+  const session = await openGoalAuthenticatedLocalSession(server);
+  const first = session.exchange({ id: "first" }, { operationId: "first", fingerprint: goalHash("first") });
+  const aborted = new AbortController();
+  let queued;
+  try {
+    await entered;
+    queued = session.exchange({ id: "must-not-send" },
+      { operationId: "queued-abort", fingerprint: goalHash("queued-abort") }, aborted.signal);
+    const refused = assert.rejects(queued, error => {
+      assert.equal(goalAuthenticatedRequestWasSent(error), false);
+      return /queued refusal/.test(String(error));
+    });
+    aborted.abort(new Error("queued refusal")); release();
+    assert.equal((await first).status, "ok");
+    await refused;
+  } finally {
+    release(); await first.catch(() => undefined); await queued?.catch(() => undefined);
+    await session.close(); await server.drain();
+  }
+  assert.deepEqual(requests, [{ id: "first" }]);
+});
+
 test("foreign host pin and password are rejected before request admission", async t => {
   const { server, requests } = await fixture(t);
   await assert.rejects(exchangeGoalAuthenticatedLocalChannel({ ...server, hostKeyPin: "00".repeat(32) }, { id: "pin" }));

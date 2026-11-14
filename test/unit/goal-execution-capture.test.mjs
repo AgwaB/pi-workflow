@@ -531,6 +531,18 @@ test("typed-array buffer accessors are ignored; only the original intrinsic byte
 	);
 });
 
+test("backing ArrayBuffer byteLength accessor is never executed while copying intrinsic bytes", async (t) => {
+	const f = fixture(t), backing = new ArrayBuffer(3), bytes = new Uint8Array(backing);
+	bytes.set([17, 21, 33]);
+	let called = 0;
+	Object.defineProperty(backing, "byteLength", { get() { called++; return 3; } });
+	f.options.files[0].bytes = bytes;
+	await f.capture();
+	assert.equal(called, 0, "backing-buffer accessor must not execute");
+	assert.deepEqual([...readFileSync(join(f.root, "ref/data.txt"))], [17, 21, 33]);
+	assert.deepEqual([...bytes], [17, 21, 33]);
+});
+
 test("zero-length bytes and exact finite byte boundary are supported", async (t) => {
 	const f = fixture(t);
 	f.options.files[0].bytes = Buffer.alloc(0);

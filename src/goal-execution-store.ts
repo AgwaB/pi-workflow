@@ -35,6 +35,8 @@ import {
 import {
 	goalExecutionRequestFingerprint,
 	type GoalExecutionRecord,
+	type GoalExecutionExclusiveCreate,
+	type GoalExecutionOperationCapacity,
 } from "./goal-execution-session.js";
 import type { GoalExecutionBudgetRecord } from "./goal-execution-budget.js";
 
@@ -44,6 +46,9 @@ export type GoalExecutionStoreFaultPoint =
 	| "file-synced"
 	| "directory-synced";
 export interface GoalExecutionStoreOptions {
+	/** Lifetime bound per namespace, 1..GOAL_MAX_EVENTS. Qualification must
+	 * reconcile the whole plan; reaching capacity never permits omitted cells. */
+	readonly maximumOperations?: number;
 	/** Initially ABSENT canonical absolute root under an existing physical,
 	 * current-user-owned parent with owner rwx and no group/other writes. */
 	readonly root: string;
@@ -60,16 +65,16 @@ export interface GoalExecutionStoreOptions {
 	) => void;
 }
 export interface GoalExecutionStore {
-	readonly createSession: (
-		record: GoalExecutionRecord,
-	) => Promise<"created" | "collision">;
+	readonly createSession: GoalExecutionExclusiveCreate<GoalExecutionRecord> & {
+		readonly capacity: GoalExecutionOperationCapacity;
+	};
 	readonly updateSession: (
 		record: GoalExecutionRecord,
 		expectedRevision: number,
 	) => Promise<void>;
-	readonly createBudget: (
-		record: GoalExecutionBudgetRecord,
-	) => Promise<"created" | "collision">;
+	readonly createBudget: GoalExecutionExclusiveCreate<GoalExecutionBudgetRecord> & {
+		readonly capacity: GoalExecutionOperationCapacity;
+	};
 	readonly updateBudget: (
 		record: GoalExecutionBudgetRecord,
 		expectedRevision: number,
@@ -277,6 +282,10 @@ export async function openGoalExecutionStore(
 	options: GoalExecutionStoreOptions,
 ): Promise<GoalExecutionStore> {
 	const { root, owner, ownerId, epoch, parentId, faultForTests } = options;
+	const maximumOperations = options.maximumOperations ?? GOAL_MAX_EVENTS;
+	nat(maximumOperations);
+	if (maximumOperations < 1 || maximumOperations > GOAL_MAX_EVENTS)
+		throw new Error("Goal execution store invalid maximumOperations");
 	if (
 		process.platform === "win32" ||
 		!constants.O_NOFOLLOW ||
@@ -576,8 +585,8 @@ export async function openGoalExecutionStore(
 			throw new Error("Goal execution store invalid initial revision");
 		const key = goalHash({ operationId: record.operationId });
 		const existing = slots[namespace].get(key);
-		if (!existing && slots[namespace].size >= GOAL_MAX_EVENTS)
-			throw new Error("Goal execution store operation bound");
+		if (!existing && slots[namespace].size >= maximumOperations)
+			throw new Error("Goal execution store operation capacity exhausted");
 		const slot = existing ?? { tail: Promise.resolve(), receipts: [] };
 		slots[namespace].set(key, slot);
 		return enqueue(slot, () => {
@@ -634,13 +643,40 @@ export async function openGoalExecutionStore(
 			publish(namespace, join(root, namespace, key), slot, record);
 		});
 	};
+	const capacity = (namespace: Namespace): GoalExecutionOperationCapacity => Object.freeze({
+		maximumOperations,
+		get admittedOperations() { return slots[namespace].size; },
+	});
+	const createPort = (namespace: Namespace) => {
+		const observation = capacity(namespace);
+		let bound = false;
+		const unavailable = () => new Error("Goal execution store namespace already bound; operation capacity belongs to original coordinator");
+		return Object.freeze(Object.assign((record: ExecutionRecord) => {
+			if (bound) return Promise.reject(unavailable());
+			return create(namespace, record);
+		}, {
+			capacity: observation,
+			bindOriginal(originalOwner: object) {
+				assertStore();
+				if (originalOwner !== owner) throw new Error("Goal execution store original owner required");
+				if (bound) throw unavailable();
+				if (slots[namespace].size !== 0)
+					throw new Error("Goal execution store coordinator requires an initially empty namespace");
+				bound = true;
+				// Only this original coordinator receives the private create port.
+				// Raw-port refusal neither allocates a slot nor fences its siblings.
+				return Object.freeze(Object.assign((record: ExecutionRecord) => create(namespace, record), {
+					capacity: observation,
+				}));
+			},
+		}));
+	};
 	assertStore();
 	return Object.freeze({
-		createSession: (record: GoalExecutionRecord) => create("sessions", record),
+		createSession: createPort("sessions"),
 		updateSession: (record: GoalExecutionRecord, expected: number) =>
 			update("sessions", record, expected),
-		createBudget: (record: GoalExecutionBudgetRecord) =>
-			create("budgets", record),
+		createBudget: createPort("budgets"),
 		updateBudget: (record: GoalExecutionBudgetRecord, expected: number) =>
 			update("budgets", record, expected),
 	});

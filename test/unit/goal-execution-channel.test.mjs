@@ -25,7 +25,7 @@ const {
 } = await load("goal-execution-channel");
 const { createGoalExecutionSession, goalExecutionRequestFingerprint } =
   await load("goal-execution-session");
-const { createGoalRequestBudget, openGoalRequestBudgetChannel, GoalRequestLedgerPending } = await load(
+const { createGoalRequestBudget, openGoalRequestBudgetChannel, GoalHeldRequestDenied, GoalRequestLedgerPending } = await load(
   "workflow-goal-workspace-tools",
 );
 const { openGoalAuthenticatedLocalSession } = await load(
@@ -881,6 +881,124 @@ test("known ordinary settlement pending blocks dispatch without consuming, inven
     assert.equal((await f.records()).length, 2, "no second host reservation or hidden retry");
   } finally {
     gate.resolve(); await settling.catch(() => undefined); f.budget.operate = originalOperate;
+  }
+});
+
+test("R2: a real reserve is already counted when a synchronous observer starts a hold", async t => {
+  const budget = createGoalRequestBudget(1), operate = budget.operate.bind(budget);
+  let hold, observed;
+  budget.operate = input => {
+    const pending = operate(input);
+    if (input.action === "reserve" && !hold) {
+      hold = budget.beginHold(); observed = hold.inFlight();
+    }
+    return pending;
+  };
+  const f = await budgetFixture(t, { rootBudget: budget });
+  const token = await f.channel.reserve({ id: "hold-admission-gap", commitment });
+  try {
+    assert.equal(observed, 1, "no false zero between hold passage and admission accounting");
+    await f.channel.release(token); await dispatch(f, token); await f.channel.settle(token, true);
+    assert.equal(hold.inFlight(), 0);
+  } finally {
+    hold?.deny();
+    if (f.channel.describe(token).phase !== "settled") f.unknown();
+  }
+});
+
+test("F1: final live callback cannot dispatch the SAME token twice reentrantly", async (t) => {
+  let f, token, armed = false, checks = 0, sends = 0, nestedError, outerError;
+  f = await budgetFixture(t, { live() {
+    if (armed && ++checks === 2) {
+      armed = false;
+      try { f.channel.assertDispatchCurrent(token, commitment); sends++; }
+      catch (error) { nestedError = error; }
+    }
+  } });
+  token = await f.channel.reserve({ id: "same-token-reentrant", commitment });
+  await f.channel.release(token);
+  await f.budget.assertRequestLaunchAdmissible();
+  armed = true;
+  try { f.channel.assertDispatchCurrent(token, commitment); sends++; }
+  catch (error) { outerError = error; }
+  f.unknown();
+  assert.equal(checks, 2, "reentry occurs in the final originalLive callback");
+  assert.equal(sends, 1, `outer=${outerError}; nested=${nestedError}`);
+  assert.ok(outerError || nestedError);
+});
+
+test("F2: authenticated held denial consumes B identity without poisoning released A settlement", async (t) => {
+  const held = deferred();
+  let f, watching = false;
+  f = await budgetFixture(t, { live() {
+    if (watching && f.operations.some(operation => operation.id === "original-host:denied-B")) held.resolve();
+  } });
+  const a = await f.channel.reserve({ id: "known-A", commitment });
+  await f.channel.release(a);
+  await dispatch(f, a);
+  const hold = f.budget.beginHold();
+  watching = true;
+  const answer = f.channel.reserve({ id: "denied-B", commitment }).then(value => ({ value }), error => ({ error }));
+  try {
+    await held.promise;
+    assert.equal(hold.inFlight(), 1);
+    hold.deny(); hold.release();
+    const { error, value } = await answer;
+    assert.equal(value, undefined);
+    let settlementError;
+    try { await f.channel.settle(a, true); } catch (cause) { settlementError = cause; }
+    assert.deepEqual({ typedDenial: error instanceof GoalHeldRequestDenied, aSettled: !settlementError },
+      { typedDenial: true, aSettled: true }, `B=${error}; A=${settlementError}`);
+    assert.deepEqual((await f.records()).map(record => record.id), ["original-host:known-A"]);
+    assert.equal(hold.inFlight(), 0);
+    assert.equal(await f.budget.settledRequestCount(), 1);
+    await assert.rejects(f.channel.reserve({ id: "denied-B", commitment }), /identity consumed\/no replay/);
+    await f.channel.close();
+    assert.equal(await f.budget.settledRequestCount(), 1);
+    assert.equal(f.peers.length, 2);
+    assert.ok(f.peers.every(peer => f.disconnects.includes(peer)));
+    assert.deepEqual(f.operations.map(operation => operation.action), ["reserve", "release", "reserve", "settle"]);
+  } finally {
+    watching = false; hold.deny(); await answer;
+    if (f.channel.describe(a).phase !== "settled") f.unknown();
+  }
+});
+
+test("F4: host settlement stays in flight through durable publication and final currentness", async (t) => {
+  const publication = deferred(), publish = deferred(), currentness = deferred(), current = deferred();
+  const budget = createGoalRequestBudget(1), operate = budget.operate.bind(budget);
+  budget.operate = input => {
+    if (input.action !== "settle") return operate(input);
+    let checks = 0;
+    return operate({ ...input, current: async () => {
+      if (++checks === 2) { currentness.resolve(); await current.promise; }
+      return input.current();
+    } });
+  };
+  const f = await budgetFixture(t, { rootBudget: budget });
+  const token = await f.channel.reserve({ id: "host-in-flight", commitment });
+  await f.channel.release(token); await dispatch(f, token);
+  const hold = budget.beginHold();
+  let paused = false;
+  setRunLeaseTestHooksForTests({ async onBeforeAtomicRename({ file }) {
+    if (paused || !file.startsWith(`${f.evidenceRoot}/`)) return;
+    paused = true; publication.resolve(); await publish.promise;
+  } });
+  cleanup(t, () => setRunLeaseTestHooksForTests());
+  const settling = f.channel.settle(token, true), observed = [];
+  try {
+    await publication.promise; observed.push(hold.inFlight());
+    assert.equal((await f.records())[0].phase, "released");
+    publish.resolve(); await currentness.promise; observed.push(hold.inFlight());
+    assert.equal((await f.records())[0].phase, "settled");
+    assert.equal(f.channel.describe(token).phase, "settling");
+    current.resolve(); await settling;
+    assert.deepEqual(observed, [1, 1]);
+    assert.equal(hold.inFlight(), 0);
+    assert.equal(await budget.settledRequestCount(), 1);
+  } finally {
+    publish.resolve(); current.resolve(); hold.release();
+    await settling.catch(() => undefined); setRunLeaseTestHooksForTests();
   }
 });
 

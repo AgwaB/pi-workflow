@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { spawnSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -9,6 +10,7 @@ const build = resolve(
 const { createGoalExecutionBudget } = await import(
 	pathToFileURL(join(build, "goal-execution-budget.js"))
 );
+const { GOAL_MAX_EVENTS } = await import(pathToFileURL(join(build, "goal-json.js")));
 const fingerprint = "a".repeat(64);
 const caps = (overrides = {}) => ({
 	requests: 10,
@@ -97,6 +99,57 @@ function fixture(overrides = {}) {
 		},
 	};
 }
+
+test("budget operation bound defaults to GOAL_MAX_EVENTS and can only be narrowed", () => {
+	for (const maximumOperations of [0, -0, -1, 1.5, Infinity, NaN, GOAL_MAX_EVENTS + 1])
+		assert.throws(() => fixture({ maximumOperations }));
+	assert.equal(fixture().budget.capacity.maximumOperations, GOAL_MAX_EVENTS);
+});
+
+test("immediate stop joins original budget creation and durably retains UNKNOWN charges", async () => {
+	const f = fixture(), b = f.budget;
+	const pending = b.reserve(b.parent, request("one"));
+	const rejected = assert.rejects(pending, /stopped/);
+	const stopping = b.stop();
+	assert.equal(b.stop(), stopping);
+	await stopping; await rejected;
+	assert.equal(f.durable.records.get("one").phase, "unknown");
+	assert.equal(f.durable.records.get("one").revision, 1);
+	assert.deepEqual(b.account(b.parent).charged, maximum());
+});
+
+test("budget lifetime operation capacity rejects before charging, preserving original completion and IDs", async () => {
+	const f = fixture({ maximumOperations: 1 }), b = f.budget;
+	const pending = b.reserve(b.parent, request("one"));
+	assert.throws(() => b.reserve(b.parent, request("two")), /operation capacity/);
+	assert.deepEqual(b.account(b.parent).charged, maximum());
+	const token = await pending;
+	await b.start(token); await b.settle(token, { kind: "known", usage: usage() });
+	assert.throws(() => b.reserve(b.parent, request("two")), /operation capacity/);
+	assert.equal(await b.reserve(b.parent, request("one")), token);
+	assert.equal(b.status(token).phase, "settled");
+	assert.deepEqual(b.capacity, { maximumOperations: 1, admittedOperations: 1 });
+	assert.equal(f.durable.records.size, 1);
+});
+
+test("R2: refused async budget assertion is observed under strict rejection handling", () => {
+	const child = spawnSync(process.execPath, ["--unhandled-rejections=strict", "--input-type=module", "-e", `
+		import assert from "node:assert/strict";
+		import { createGoalExecutionBudget } from ${JSON.stringify(pathToFileURL(join(build, "goal-execution-budget.js")).href)};
+		let creates = 0;
+		const budget = createGoalExecutionBudget({
+			owner: {}, epoch: 1, parentId: "parent", stopped: new AbortController().signal,
+			caps: {requests: 10, tokens: 100, tools: 10, jobs: 10, concurrency: 2},
+			assertLive: async () => { throw new Error("rejected async budget authority"); },
+			createExclusive: async () => { creates++; return "created"; }, update: async () => {},
+		});
+		assert.throws(() => budget.reserve(budget.parent, {operationId: "op", requestFingerprint: "a".repeat(64),
+			maximum: {requests: 1, tokens: 1, tools: 1, jobs: 1, concurrency: 1}}), /must be synchronous/);
+		await new Promise(setImmediate);
+		assert.equal(creates, 0);
+	`], { encoding: "utf8" });
+	assert.equal(child.status, 0, child.stderr || child.error?.message);
+});
 
 test("finite safe-integer caps and explicit qualified cost units only; no prices are inferred", () => {
 	for (const bad of [-1, -0, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1])
@@ -493,14 +546,78 @@ test("stop during durable create cannot reopen admission on late success", async
 			await gate.promise;
 			return durable.createExclusive(record);
 		},
+		update: durable.update,
 	});
 	const pending = budget.reserve(budget.parent, request("one"));
+	const rejected = assert.rejects(pending, /stopped/);
 	await entered.promise;
-	await budget.stop();
+	const stopping = budget.stop();
+	let stopped = false;
+	void stopping.then(() => { stopped = true; });
+	await Promise.resolve();
+	assert.equal(stopped, false, "stop must join admitted creation");
 	gate.resolve();
-	await assert.rejects(pending, /stopped/);
+	await stopping; await rejected;
+	assert.equal(durable.records.get("one").phase, "unknown");
 	assert.equal(budget.account(budget.parent).charged.tokens, 20);
 	assert.throws(() => budget.reserve(budget.parent, request("two")), /stopped/);
+});
+
+test("stop never updates a colliding or ambiguous pending budget creation", async () => {
+	for (const kind of ["collision", "rejected"]) {
+		const gate = deferred(), entered = deferred();
+		let updates = 0;
+		const f = fixture({ async createExclusive() {
+			entered.resolve(); await gate.promise;
+			if (kind === "collision") return "collision";
+			throw new Error("create may have committed");
+		}, async update() { updates++; } });
+		const pending = f.budget.reserve(f.budget.parent, request("one"));
+		const rejected = assert.rejects(pending, /durable collision|may have committed/);
+		await entered.promise;
+		const stopping = f.budget.stop();
+		gate.resolve(); await stopping; await rejected;
+		assert.equal(updates, 0, kind);
+		assert.deepEqual(f.budget.account(f.budget.parent).charged, maximum());
+		assert.throws(() => f.budget.reserve(f.budget.parent, request("two")), /stopped/);
+	}
+});
+
+test("failed budget stop publication still joins other admitted creations before rejecting", async () => {
+	const gate = deferred(), entered = deferred(), failedWrite = deferred(), durable = storage();
+	const f = fixture({ async createExclusive(record) {
+		if (record.operationId === "pending") { entered.resolve(); await gate.promise; }
+		return durable.createExclusive(record);
+	}, async update(record, previous) {
+		if (record.operationId === "owned") { failedWrite.resolve(); throw new Error("stop publication uncertain"); }
+		return durable.update(record, previous);
+	} });
+	await f.budget.reserve(f.budget.parent, request("owned"));
+	const pending = f.budget.reserve(f.budget.parent, request("pending"));
+	const refused = assert.rejects(pending, /stopped/);
+	await entered.promise;
+	const stopping = f.budget.stop(), rejected = assert.rejects(stopping, /stop publication uncertain/);
+	let completed = false;
+	void stopping.then(() => { completed = true; }, () => { completed = true; });
+	await failedWrite.promise; await new Promise(setImmediate);
+	const premature = completed;
+	gate.resolve(); await rejected; await refused;
+	assert.equal(premature, false, "one failure cannot detach another admitted creation");
+	assert.equal(durable.records.get("pending").phase, "unknown");
+	assert.equal(f.budget.account(f.budget.parent).charged.tokens, 40);
+});
+
+test("pending budget create cannot hide failed stop publication or release charges", async () => {
+	const gate = deferred(), entered = deferred();
+	const f = fixture({ async createExclusive() {
+		entered.resolve(); await gate.promise; return "created";
+	}, async update() { throw new Error("terminal publication uncertain"); } });
+	const pending = f.budget.reserve(f.budget.parent, request("one"));
+	const refused = assert.rejects(pending, /stopped/);
+	await entered.promise;
+	const rejected = assert.rejects(f.budget.stop(), /terminal publication uncertain/);
+	gate.resolve(); await refused; await rejected;
+	assert.deepEqual(f.budget.account(f.budget.parent).charged, maximum());
 });
 
 test("ambiguous boolean publication retains charges and repeated stop waits for its original write", async () => {

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { spawnSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -8,6 +9,7 @@ const build = resolve(
 );
 const { createGoalExecutionSession, goalExecutionRequestFingerprint } =
 	await import(pathToFileURL(join(build, "goal-execution-session.js")));
+const { GOAL_MAX_EVENTS } = await import(pathToFileURL(join(build, "goal-json.js")));
 const hash = (character) => character.repeat(64);
 const candidateHash = hash("a"),
 	profileHash = hash("b"),
@@ -135,6 +137,71 @@ async function offered(f) {
 	await f.session.offerApproval(identity(input));
 	return { input, capability: f.seen.prompts[0].capability };
 }
+
+test("session operation bound defaults to GOAL_MAX_EVENTS and can only be narrowed", () => {
+	for (const maximumOperations of [0, -0, -1, 1.5, Infinity, NaN, GOAL_MAX_EVENTS + 1])
+		assert.throws(() => fixture({ maximumOperations }));
+	assert.equal(fixture().session.capacity.maximumOperations, GOAL_MAX_EVENTS);
+});
+
+test("immediate stop joins the original creation and flushes durable revocation", async () => {
+	const f = fixture(), input = request();
+	const reserved = f.session.request(input, f.origin), stopping = f.session.stop();
+	assert.equal(f.session.stop(), stopping);
+	await stopping;
+	assert.equal((await reserved).phase, "revoked");
+	assert.equal(f.durable.records.get(input.operationId).phase, "revoked");
+	assert.equal(f.durable.records.get(input.operationId).revision, 1);
+	assert.equal(f.seen.captures, 0); assert.equal(f.seen.prompts.length, 0); assert.equal(f.seen.effects, 0);
+});
+
+for (const site of ["assertLive", "assertOfflineAuthority"])
+	test(`rejecting async ${site} is observed but never accepted as synchronous authority`, () => {
+		const child = spawnSync(process.execPath, ["--unhandled-rejections=strict", "--input-type=module", "-e", `
+			import assert from "node:assert/strict";
+			import { createGoalExecutionSession, goalExecutionRequestFingerprint } from ${JSON.stringify(pathToFileURL(join(build, "goal-execution-session.js")).href)};
+			const site = ${JSON.stringify(site)}, hash = "a".repeat(64);
+			let effects = 0, prompts = 0, creates = 0;
+			const options = {
+				owner: {}, ownerId: "host", epoch: 1, stopped: new AbortController().signal,
+				profiles: [{id: "offline", kind: "offline", profileHash: hash}],
+				assertLive() {}, assertOfflineAuthority() {},
+				captureSnapshot: async () => ({candidateHash: hash, profileHash: hash, snapshotHash: hash}),
+				assertSnapshotCurrent: async () => {}, presentApproval() { prompts++; },
+				driver: async () => { effects++; return {kind: "known", output: null}; },
+				createExclusive: async () => { creates++; return "created"; }, update: async () => {},
+				[site]: async () => { throw new Error("rejected async authority"); },
+			};
+			const session = createGoalExecutionSession(options);
+			const submission = {operationId: "op", profileId: "offline", expectedCandidateHash: hash};
+			const input = {...submission, requestFingerprint: goalExecutionRequestFingerprint(submission)};
+			if (site === "assertLive") {
+				assert.throws(() => session.request(input, {}), /must be synchronous/);
+				assert.equal(creates, 0);
+			} else {
+				const origin = {};
+				await session.request(input, origin);
+				const key = {operationId: input.operationId, requestFingerprint: input.requestFingerprint};
+				session.acknowledgeSubmission(origin, key);
+				assert.equal((await session.advance(key)).phase, "unknown");
+			}
+			await new Promise(setImmediate);
+			assert.equal(effects, 0); assert.equal(prompts, 0);
+		`], { encoding: "utf8" });
+		assert.equal(child.status, 0, child.stderr || child.error?.message);
+	});
+
+test("session lifetime capacity rejects new IDs without fencing or evicting originals", async () => {
+	const f = fixture({ maximumOperations: 1 }), first = request("first"), next = request("next");
+	const reserved = f.session.request(first, f.origin);
+	assert.throws(() => f.session.request(next, f.origin), /operation capacity/);
+	await reserved; f.session.acknowledgeSubmission(f.origin, identity(first));
+	assert.equal((await f.session.advance(identity(first))).phase, "settled");
+	assert.throws(() => f.session.request(next, f.origin), /operation capacity/);
+	assert.equal((await f.session.request(first, {})).phase, "settled");
+	assert.deepEqual(f.session.capacity, { maximumOperations: 1, admittedOperations: 1 });
+	assert.equal(f.durable.records.size, 1); assert.equal(f.seen.effects, 1);
+});
 
 test("original coordinator identity cannot be replaced or reopened after stop", async () => {
 	const f = fixture();
@@ -517,15 +584,68 @@ test("stop during durable reservation does not release a late reservation or cap
 			await gate.promise;
 			return durable.createExclusive(record);
 		},
+		update: durable.update,
 	});
 	const input = request(),
 		reserved = f.session.request(input, f.origin);
 	await entered.promise;
-	await f.session.stop();
-	gate.resolve();
+	const stopping = f.session.stop();
+	let stopped = false;
+	void stopping.then(() => { stopped = true; });
+	await Promise.resolve();
+	assert.equal(stopped, false, "stop must join admitted creation");
+	gate.resolve(); await stopping;
+	assert.equal(durable.records.get(input.operationId).phase, "revoked");
 	assert.equal((await reserved).phase, "revoked");
 	assert.equal((await f.session.advance(identity(input))).phase, "revoked");
 	assert.equal(f.seen.captures, 0);
+});
+
+test("pending-create stop publication failure stays UNKNOWN, not definite revocation", async () => {
+	const gate = deferred(), entered = deferred();
+	const f = fixture({ async createExclusive() {
+		entered.resolve(); await gate.promise; return "created";
+	}, async update() { throw new Error("terminal publication uncertain"); } });
+	const input = request(), pending = f.session.request(input, f.origin);
+	await entered.promise;
+	const rejected = assert.rejects(f.session.stop(), /terminal publication uncertain/);
+	gate.resolve(); await pending; await rejected;
+	assert.equal(f.session.status(identity(input)).phase, "unknown");
+	assert.equal(f.seen.captures, 0); assert.equal(f.seen.effects, 0);
+});
+
+test("failed stop publication still joins every other admitted creation before rejecting", async () => {
+	const gate = deferred(), entered = deferred(), failedWrite = deferred(), durable = storage();
+	const f = fixture({ async createExclusive(record) {
+		if (record.operationId === "pending") { entered.resolve(); await gate.promise; }
+		return durable.createExclusive(record);
+	}, async update(record, previous) {
+		if (record.operationId === "owned") { failedWrite.resolve(); throw new Error("stop publication uncertain"); }
+		return durable.update(record, previous);
+	} });
+	await f.session.request(request("owned"), f.origin);
+	const pending = f.session.request(request("pending"), f.origin);
+	await entered.promise;
+	const stopping = f.session.stop(), rejected = assert.rejects(stopping, /stop publication uncertain/);
+	let completed = false;
+	void stopping.then(() => { completed = true; }, () => { completed = true; });
+	await failedWrite.promise; await new Promise(setImmediate);
+	const premature = completed;
+	gate.resolve(); await rejected; await pending;
+	assert.equal(premature, false, "one failure cannot detach another admitted creation");
+	assert.equal(durable.records.get("pending").phase, "revoked");
+	assert.equal(f.seen.effects, 0);
+});
+
+test("stop flush does not join a suspended trusted UI presentation", async () => {
+	const gate = deferred(), entered = deferred();
+	const f = fixture({ presentApproval() { entered.resolve(); return gate.promise; } });
+	const input = await waiting(f);
+	const offering = f.session.offerApproval(identity(input));
+	await entered.promise; await f.session.stop();
+	assert.equal(f.durable.records.get(input.operationId).phase, "revoked");
+	assert.equal(f.seen.effects, 0);
+	gate.resolve(); assert.equal((await offering).phase, "revoked");
 });
 
 test("paid launch rechecks synchronous revocation after the last snapshot-await continuation", async () => {
@@ -566,8 +686,8 @@ test("cancellation never masks a colliding or ambiguously failed durable reserva
 		});
 		const input = request(), reserved = f.session.request(input, f.origin);
 		await entered.promise;
-		await f.session.stop();
-		gate.resolve();
+		const stopping = f.session.stop();
+		gate.resolve(); await stopping;
 		assert.equal((await reserved).phase, "unknown", kind);
 		assert.equal((await f.session.advance(identity(input))).phase, "unknown");
 		assert.equal(f.seen.effects, 0);
@@ -594,6 +714,8 @@ test("launched driver observes stop; uncertain completion stays UNKNOWN and neve
 	await entered.promise;
 	f.stop.abort();
 	assert.equal(signal.aborted, true);
+	await f.session.stop();
+	assert.equal(f.durable.records.get(input.operationId).phase, "unknown");
 	released.resolve();
 	assert.equal((await effect).phase, "unknown");
 	assert.equal((await f.session.advance(key)).phase, "unknown");

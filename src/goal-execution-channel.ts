@@ -14,7 +14,11 @@ import {
 } from "./goal-execution-session.js";
 import { bool, digest, goalJson, id, obj, one, parse } from "./goal-json.js";
 import { outsideRunLeaseContext } from "./store.js";
-import { GoalRequestLedgerPending, type createGoalRequestBudget } from "./workflow-goal-workspace-tools.js";
+import {
+	GoalHeldRequestDenied,
+	GoalRequestLedgerPending,
+	type createGoalRequestBudget,
+} from "./workflow-goal-workspace-tools.js";
 
 type RootBudget = ReturnType<typeof createGoalRequestBudget>;
 type Json = Record<string, unknown>;
@@ -332,6 +336,7 @@ export type GoalExecutionRequestPhase =
 	| "dispatched"
 	| "settling"
 	| "settled"
+	| "denied"
 	| "unknown";
 export interface GoalExecutionRequestDescription {
 	readonly id: string;
@@ -515,8 +520,18 @@ export async function openGoalExecutionRequestBudgetChannel(
 					pending.wire = data;
 					// Settlement publication is deferred to the ACTUAL ACK below. This
 					// needs no native witness or nativeSettlementChannel impersonation.
-					if (pending.action !== "settle")
-						await operateOriginal(entry, pending.action, peer);
+					if (pending.action !== "settle") {
+						try {
+							await operateOriginal(entry, pending.action, peer);
+						} catch (error) {
+							// Only this typed root refusal proves no admission/charge.
+							if (pending.action !== "reserve" || !(error instanceof GoalHeldRequestDenied))
+								throw error;
+							entry.phase = "denied";
+							pending.result = { status: "denied", reason: "held" };
+							return pending.result;
+						}
+					}
 					life.live();
 					pending.result = { status: "acknowledged" };
 					return pending.result;
@@ -534,9 +549,12 @@ export async function openGoalExecutionRequestBudgetChannel(
 					if (
 						entry.peer !== peer ||
 						pending.wire !== data ||
-						pending.result !== result ||
-						result.status !== "acknowledged"
+						pending.result !== result
 					)
+						throw new Error("Goal host request original ACK required");
+					if (pending.action === "reserve" && entry.phase === "denied" &&
+						result.status === "denied" && result.reason === "held") return result;
+					if (result.status !== "acknowledged")
 						throw new Error("Goal host request original ACK required");
 					if (pending.action === "settle")
 						await operateOriginal(entry, "settle", peer, pending.known);
@@ -549,7 +567,7 @@ export async function openGoalExecutionRequestBudgetChannel(
 			},
 			onDisconnect(peer) {
 				for (const entry of entries.values()) {
-					if (entry.peer === peer && entry.phase !== "settled") {
+					if (entry.peer === peer && entry.phase !== "settled" && entry.phase !== "denied") {
 						entry.phase = "unknown";
 						life.fence();
 					}
@@ -580,9 +598,16 @@ export async function openGoalExecutionRequestBudgetChannel(
 				life.signal,
 			);
 			life.live();
+			if (action === "reserve" && entry.phase === "denied" &&
+				result.status === "denied" && result.reason === "held") {
+				// The original result/ACK/settled denial consumes this ID only.
+				await client.close();
+				throw new GoalHeldRequestDenied();
+			}
 			if (result.status !== "acknowledged")
 				throw new Error("Goal host request acknowledgement UNKNOWN");
 		} catch (cause) {
+			if (entry.phase === "denied" && cause instanceof GoalHeldRequestDenied) throw cause;
 			fence(entry);
 			throw new Error(
 				"Goal host request UNKNOWN/no retry; original charge retained",
@@ -644,7 +669,7 @@ export async function openGoalExecutionRequestBudgetChannel(
 				entry.phase = "reserved";
 				return token;
 			} catch (error) {
-				fence(entry);
+				if (entry.phase !== "denied" || !(error instanceof GoalHeldRequestDenied)) fence(entry);
 				throw error;
 			}
 		},
@@ -691,7 +716,10 @@ export async function openGoalExecutionRequestBudgetChannel(
 				)
 					throw new Error("Goal host request dispatch phase/commitment mismatch");
 				assertStableRoot(life.live);
-				// No further callback/await after the root's final queue/currentness check.
+				// The final live callback may reenter this same token. Consume only
+				// after rechecking, with no further callback or await.
+				if (entry.phase !== "released" || entry.pending)
+					throw new Error("Goal host request dispatch phase changed during final live check");
 				entry.phase = "dispatched";
 			} catch (error) {
 				if (!(error instanceof GoalRequestLedgerPending)) fence(entry);

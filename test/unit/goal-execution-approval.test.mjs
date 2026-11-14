@@ -71,6 +71,26 @@ test('paid display escapes bidi and invisible controls without hiding the exact 
   }
 });
 
+test('supplementary and remaining Unicode format controls remain visible exact metadata', () => {
+  const input = view(); input.profiles[0].model = 'model\u180e\u{e0061}';
+  input.profiles[0].wireEffort = 'reasoning.effort=low\u{e0061}';
+  const text = formatGoalPaidExecutionApproval(input, 160);
+  for (const character of ['\u180e', '\u{e0061}']) assert(!text.includes(character), 'no remaining raw format control');
+  assert(text.includes('model\\u180e\\u{e0061}'), 'exact code-point-aware model identifier');
+  assert(text.includes('reasoning.effort=low\\u{e0061}'), 'exact qualified wire setting');
+});
+
+test('R2: literal escape text cannot impersonate exact control or supplementary metadata', () => {
+  for (const [character, escaped] of [['\u034f', '\\u034f'], ['\u{e0061}', '\\u{e0061}'], ['\n', '\\u000a']]) {
+    const actual = view(), literal = view();
+    actual.goalName = `name${character}`; literal.goalName = `name${escaped}`;
+    const a = formatGoalPaidExecutionApproval(actual, 160), b = formatGoalPaidExecutionApproval(literal, 160);
+    assert.notEqual(a, b, 'readable identities must be unambiguous');
+    assert(a.includes(`name${escaped}`));
+    assert(b.includes(`name\\${escaped}`), 'literal backslashes must themselves be escaped');
+  }
+});
+
 test('paid display rejects inconsistent parent/trial/agent accounting and unqualified profiles', () => {
   const mutations = [
     input => { input.caps.remainingGoalRequests = 17; }, input => { input.caps.trials = 4; },

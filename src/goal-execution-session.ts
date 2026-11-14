@@ -9,6 +9,7 @@ import {
 	parse,
 	parseGoalJsonTextWithCanonical,
 	goalJson,
+	GOAL_MAX_EVENTS,
 } from "./goal-json.js";
 
 export type GoalExecutionPhase =
@@ -82,7 +83,22 @@ export type GoalExecutionData =
 export type GoalExecutionDriverOutcome =
 	| { readonly kind: "known"; readonly output: unknown }
 	| { readonly kind: "unknown" };
+/** Lifetime admission, not concurrency. IDs are never evicted to create room.
+ * Host qualification must reconcile the complete plan, not omit experiments. */
+export interface GoalExecutionOperationCapacity {
+	readonly maximumOperations: number;
+	readonly admittedOperations: number;
+}
+export interface GoalExecutionExclusiveCreate<Record> {
+	(record: Record): Promise<"created" | "collision">;
+	readonly capacity?: GoalExecutionOperationCapacity;
+	/** Storage may bind an initially empty namespace exclusively to this host.
+	 * The returned private port is not serialized or exposed to actors. */
+	readonly bindOriginal?: (owner: GoalExecutionHostReference) => GoalExecutionExclusiveCreate<Record>;
+}
 export interface GoalExecutionSessionOptions {
+	/** 1..GOAL_MAX_EVENTS; a storage bound may only narrow it. */
+	readonly maximumOperations?: number;
 	readonly ownerId: string;
 	readonly owner: GoalExecutionHostReference;
 	readonly epoch: number;
@@ -125,9 +141,7 @@ export interface GoalExecutionSessionOptions {
 		}>,
 	) => Promise<GoalExecutionDriverOutcome>;
 	/** Durable exclusive create; existing evidence is UNKNOWN, never recovered authority. */
-	readonly createExclusive: (
-		record: GoalExecutionRecord,
-	) => Promise<"created" | "collision">;
+	readonly createExclusive: GoalExecutionExclusiveCreate<GoalExecutionRecord>;
 	/** Durable CAS against the last revision. An ambiguous publication must reject. */
 	readonly update: (
 		record: GoalExecutionRecord,
@@ -135,6 +149,7 @@ export interface GoalExecutionSessionOptions {
 	) => Promise<void>;
 }
 export interface GoalExecutionSession {
+	readonly capacity: GoalExecutionOperationCapacity;
 	/** Fast durable reservation only. origin must be the original authenticated peer object. */
 	request(
 		input: GoalExecutionRequest,
@@ -238,10 +253,14 @@ export function createGoalExecutionSession(
 		assertOfflineAuthority,
 		presentApproval,
 		driver,
-		createExclusive,
+		createExclusive: suppliedCreate,
 		update,
 		stopped,
 	} = options;
+	const requestedMaximum = options.maximumOperations ?? GOAL_MAX_EVENTS;
+	nat(requestedMaximum);
+	if (requestedMaximum < 1 || requestedMaximum > GOAL_MAX_EVENTS)
+		throw new Error("Goal execution invalid maximumOperations");
 	const { ownerId } = parse<{ ownerId: string; epoch: number }>(
 		{ ownerId: options.ownerId, epoch },
 		obj({ ownerId: id, epoch: nat }),
@@ -261,6 +280,17 @@ export function createGoalExecutionSession(
 		throw new Error(
 			"Goal execution original coordinator already registered; cannot reopen",
 		);
+	const bindOriginal = suppliedCreate.bindOriginal;
+	const createExclusive = bindOriginal === undefined ? suppliedCreate : bindOriginal(owner);
+	if (typeof createExclusive !== "function") {
+		void Promise.resolve(createExclusive).catch(() => undefined);
+		throw new Error("Goal execution original storage binding must be synchronous");
+	}
+	const storageCapacity = createExclusive.capacity;
+	const maximumOperations = Math.min(requestedMaximum, storageCapacity?.maximumOperations ?? GOAL_MAX_EVENTS);
+	nat(maximumOperations);
+	if (maximumOperations < 1)
+		throw new Error("Goal execution invalid storage operation capacity");
 	original.add(originalKey);
 	originalCoordinators.set(owner, original);
 	const operations = new Map<string, Operation>();
@@ -321,8 +351,10 @@ export function createGoalExecutionSession(
 			throw new Error("Goal execution session stopped/UNKNOWN");
 		try {
 			const result: unknown = assertLive(owner, epoch);
-			if (result !== undefined)
+			if (result !== undefined) {
+				void Promise.resolve(result).catch(() => undefined); // Observe, never accept async authority.
 				throw new Error("Goal execution assertLive must be synchronous");
+			}
 		} catch (error) {
 			fence(undefined, "owner-not-current");
 			throw error;
@@ -393,14 +425,18 @@ export function createGoalExecutionSession(
 			operation.snapshot,
 			operation.profile,
 		);
-		if (result !== undefined)
-			throw new Error(
-				"Goal execution offline authority check must be synchronous",
-			);
+		if (result !== undefined) {
+			void Promise.resolve(result).catch(() => undefined); // Observe, never accept async authority.
+			throw new Error("Goal execution offline authority check must be synchronous");
+		}
 		live();
 	};
 
 	const api: GoalExecutionSession = {
+		capacity: Object.freeze({
+			maximumOperations,
+			get admittedOperations() { return operations.size; },
+		}),
 		request(input, origin) {
 			const request = parse<GoalExecutionRequest>(input, requestCheck);
 			const expected = goalExecutionRequestFingerprint({
@@ -423,6 +459,9 @@ export function createGoalExecutionSession(
 			live();
 			const profile = profileMap.get(request.profileId);
 			if (!profile) throw new Error("Goal execution uninstalled profile");
+			if (operations.size >= maximumOperations ||
+				(storageCapacity && storageCapacity.admittedOperations >= storageCapacity.maximumOperations))
+				throw new Error("Goal execution operation capacity exhausted");
 			const operation: Operation = {
 				request,
 				profile,
@@ -679,13 +718,24 @@ export function createGoalExecutionSession(
 			const writes: Promise<void>[] = [];
 			for (const operation of operations.values()) {
 				invalidate(operation);
-				if (terminal(operation.phase)) continue;
-				operation.phase = operation.launched ? "unknown" : "revoked";
-				operation.reason = operation.launched ? "stopped-after-launch" : "stopped";
-				if (operation.owned && !operation.publicationFailed)
-					writes.push(publish(operation));
+				if (!terminal(operation.phase)) {
+					operation.phase = operation.launched ? "unknown" : "revoked";
+					operation.reason = operation.launched ? "stopped-after-launch" : "stopped";
+				} else if (operation.phase !== "unknown") continue;
+				if (operation.publicationFailed) continue;
+				if (operation.owned) writes.push(publish(operation));
+				else {
+					// Join only the original create, never capture/UI/driver work.
+					// A failed/colliding create grants no mutation custody.
+					writes.push(operation.tail.then(() => {
+						if (operation.owned && !operation.publicationFailed) return publish(operation);
+					}, () => undefined));
+				}
 			}
-			stopping = Promise.all(writes).then(() => undefined);
+			stopping = Promise.allSettled(writes).then(results => {
+				const failure = results.find(result => result.status === "rejected");
+				if (failure?.status === "rejected") throw failure.reason;
+			});
 			cancellation.abort();
 			return stopping;
 		},
