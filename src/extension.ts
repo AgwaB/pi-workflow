@@ -4601,10 +4601,10 @@ async function handleWorkflowGoalCommand(
 		await handleWorkflowCommand(suffix, ctx, api, goalProduct);
 		return;
 	}
-	if (suffix && suffix !== "create" && !suffix.startsWith("create "))
-		throw new Error("Unknown /workflow goal action. Use /workflow goal help.");
-	const createArgs = suffix.startsWith("create ") ? suffix.slice("create ".length).trim() : "";
-	const manual = /^--manual(?:\s|$)/.test(createArgs);
+	// Known commands above retain their grammar; otherwise the suffix is the person's request.
+	const createArgs = suffix === "create" ? "" :
+		suffix.startsWith("create ") ? suffix.slice("create ".length).trim() : suffix;
+	const manual = suffix.startsWith("create ") && /^--manual(?:\s|$)/.test(createArgs);
 	if (!manual) {
 		// The session model reads the conversation and the project, drafts the
 		// Goal and asks the person to confirm it in one dialog.

@@ -3,7 +3,8 @@ import { test } from "node:test";
 import { workflowArgumentCompletions } from "../../.tmp/unit/extension.js";
 
 test("/workflow goal starts from the conversation without a subcommand menu stealing Enter", () => {
-  for (const typed of ["goal", "goal ", "goal   "])
+  for (const typed of ["goal", "goal ", "goal   ", "goal 테스트가 통과하도록 CSV 파서를 고쳐줘",
+    "goal fix parsing of a CSV file", "goal runbook.md의 예제를 고쳐줘"])
     assert.equal(workflowArgumentCompletions(typed, [{ name: "csv-parser" }]), undefined,
       `${JSON.stringify(typed)} must submit directly, not select from twelve commands`);
 });

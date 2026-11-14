@@ -128,9 +128,11 @@ child workflows, verifies every criterion and replans within the confirmed scope
 without further approvals. Local fixture tests are not evidence that a specific
 installed package or provider behaves the same way.
 
-**Asking for a Goal in plain words.** Ask Pi for a Goal in the conversation (or
-type `/workflow goal create <what you want>`, which gives the same request to the
-session model). The model reads the conversation and the project, chooses the
+**Asking for a Goal in plain words.** Type `/workflow goal <what you want>`, for
+example `/workflow goal Fix the CSV parser until its tests pass`. No `create`,
+saved definition or command-menu selection is needed. You can also ask Pi for a
+Goal in the conversation without a command. The model reads the request,
+conversation and project, chooses the
 checks, the exact files the Goal may change or create (a Goal changes exact
 files, not directories) and the limits, asks one short question only when
 something essential is missing, and calls `workflow_goal_draft`. The tool
@@ -148,7 +150,11 @@ Pi must not remove that cap without your agreement.
 The model cannot answer the dialog; outside
 the interactive TUI the tool only saves the draft. Preparing a Goal uses
 ordinary model requests in the conversation, not the Goal's own limits.
+`/workflow goal create [objective]` remains an alias, and
 `/workflow goal create --manual [objective]` keeps the step-by-step questions.
+Existing management commands (`run`, `status`, `pause`, and so on) keep their
+meaning. If a request begins with one of those command words, quote the whole
+request, for example `/workflow goal "run npm test and fix the failures"`.
 
 **Pausing, stopping and continuing in plain words.** Ask Pi to pause, stop,
 continue or review a Goal; the model calls `workflow_goal_control`, which asks
@@ -223,8 +229,8 @@ rather than refreshed, resumed, stopped or cleaned, and `.pi/goals` stores are n
 read by the Goal commands.
 
 ```text
+/workflow goal <what you want>
 /workflow goal help
-/workflow goal create <objective>
 /workflow goal run <saved-workflow-ref> "<new target>"
 /workflow goal status [runId|goal_engine_ID]
 /workflow goal list
@@ -767,7 +773,7 @@ consent.
 
 | Guarded interface | Current boundary |
 |---|---|
-| `/workflow goal create <objective>` | Author/save/profile flow; execution is an explicit choice with scoped consent. |
+| `/workflow goal <what you want>` | The session model drafts from the request and project; execution still requires human scoped consent. `create` remains an alias. |
 | `/workflow goal run <ref> "<target>"` | Launches a saved definition as a new named workflow run, not a replacement identity for an interrupted Goal. |
 | `/workflow goal pause\|cancel <runId\|goal_engine_ID>` | `pause` first lets the model requests in flight settle (see "Pause and cancel"), `cancel` does not; both then stop the enclosing ordinary workflow run through its original live interactive host. A stop acknowledgement is not proof that descendants and effects have drained; ordinary cancellation is not a separate irreversible lifecycle. The generic `/workflow stop <runId>` remains an emergency stop from any session; it only stops work and never resumes, applies or recovers anything. |
 | `/workflow goal resume <runId\|goal_engine_ID>` | Requires original live interactive admission/profile and settled recoverable work. It does not provide cold recovery or permission to replay UNKNOWN effects. |
