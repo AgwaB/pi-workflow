@@ -1298,12 +1298,17 @@ async function observeGitOrigin(
 	if (!/^[a-f0-9]{40,64}$/u.test(headOid))
 		throw new Error("Goal Git HEAD object ID is unsupported");
 	const index = await inspectGitIndex(originRoot);
+	const pathspecs = scope.map((path) => `:(literal)${path}`);
+	const [headEntries, indexEntries] = await Promise.all([
+		gitManifestEntries(originRoot, ["ls-tree", "-z", headOid, "--", ...pathspecs], scope),
+		gitManifestEntries(originRoot, ["ls-files", "--stage", "-z", "--", ...pathspecs], scope),
+	]);
 	const files = [];
 	for (const path of scope) {
 		files.push({
 			path,
-			head: await readGitHeadFile(originRoot, headOid, path, artifactRoot),
-			index: await readGitIndexFile(originRoot, path, artifactRoot),
+			head: await readGitHeadFile(originRoot, path, headEntries.get(path)!, artifactRoot),
+			index: await readGitIndexFile(originRoot, path, indexEntries.get(path)!, artifactRoot),
 			worktree: await observeManifestFile(originRoot, path, artifactRoot, "worktree"),
 		});
 	}
@@ -2448,21 +2453,31 @@ async function assertExactWorkspaceCensus(
 	}
 }
 
+async function gitManifestEntries(
+	root: string,
+	args: string[],
+	scope: string[],
+): Promise<Map<string, string[]>> {
+	const entries = new Map(scope.map((path) => [path, [] as string[]]));
+	if (!scope.length) return entries;
+	const output = await gitBuffer(root, args);
+	for (const entry of output.toString("utf8").split("\0").filter(Boolean)) {
+		const separator = entry.indexOf("\t");
+		const path = separator < 0 ? undefined : entry.slice(separator + 1);
+		const rows = path === undefined ? undefined : entries.get(path);
+		if (!rows) throw new Error("Goal Git manifest path type is unsupported or outside admitted scope");
+		rows.push(entry);
+	}
+	return entries;
+}
+
 async function readGitHeadFile(
 	root: string,
-	headOid: string,
 	path: string,
+	entries: string[],
 	artifactRoot?: string,
 ): Promise<GoalFileValue | null> {
-	const output = await gitBuffer(root, [
-		"ls-tree",
-		"-z",
-		headOid,
-		"--",
-		`:(literal)${path}`,
-	]);
-	if (output.length === 0) return null;
-	const entries = output.toString("utf8").split("\0").filter(Boolean);
+	if (!entries.length) return null;
 	if (entries.length !== 1)
 		throw new Error(`Goal Git HEAD path is ambiguous: ${path}`);
 	const match = /^(100644|100755) blob ([a-f0-9]{40,64})\t(.+)$/u.exec(
@@ -2476,17 +2491,10 @@ async function readGitHeadFile(
 async function readGitIndexFile(
 	root: string,
 	path: string,
+	entries: string[],
 	artifactRoot?: string,
 ): Promise<GoalFileValue | null> {
-	const output = await gitBuffer(root, [
-		"ls-files",
-		"--stage",
-		"-z",
-		"--",
-		`:(literal)${path}`,
-	]);
-	if (output.length === 0) return null;
-	const entries = output.toString("utf8").split("\0").filter(Boolean);
+	if (!entries.length) return null;
 	if (entries.length !== 1)
 		throw new Error(`Goal Git index path is unmerged/ambiguous: ${path}`);
 	const match = /^(100644|100755) ([a-f0-9]{40,64}) 0\t(.+)$/u.exec(entries[0]);
