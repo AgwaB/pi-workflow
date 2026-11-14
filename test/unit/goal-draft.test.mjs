@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -229,6 +229,33 @@ test("the draft tool saves the draft and asks once: Run, Change something or Can
   assert.match(text(changed), /^The user wants changes before running it: "use npm test instead"\. Revise the draft and call workflow_goal_draft again/);
   const revised = JSON.parse(await readFile(join(cwd, ".pi", "workflows", "fix-csv.json"), "utf8"));
   assert.equal(revised.goal.criteria[0].verifier.config.condition.statement, "Looks right to me");
+});
+
+test("a read-only protected file reaches human consent unchanged and cancellation starts no Goal", async t => {
+  const cwd = await project(t);
+  await mkdir(join(cwd, "sealed"));
+  const file = join(cwd, "sealed", "BUNDLE.json"), bytes = '{"consumed":true}\n';
+  await writeFile(file, bytes);
+  await chmod(file, 0o444);
+  const { tools, handlers } = surface();
+  for (const fn of handlers.get("session_start") ?? []) await fn({}, tuiContext(cwd, {}));
+  t.after(async () => { for (const fn of handlers.get("session_shutdown") ?? []) await fn({}, tuiContext(cwd, {})); });
+  const dialogs = [];
+  const result = await tools.get("workflow_goal_draft").execute("call", { ...draft, name: "sealed-csv",
+    checks: [commandCheck], protect: ["sealed/BUNDLE.json"] }, new AbortController().signal, undefined, tuiContext(cwd, {
+    async select(title, options) { dialogs.push({ title, options }); return title.startsWith("Run this Goal?") ? "Cancel" : options[0]; },
+    input: async () => { throw new Error("no fixed questions"); },
+  }));
+  const consent = dialogs.find(dialog => dialog.title.startsWith("Run this Goal?\n"));
+  assert.ok(consent, text(result));
+  assert.deepEqual(consent.options, ["Run this Goal", "Change something", "Cancel"]);
+  assert.match(consent.title, /sealed\/BUNDLE\.json/);
+  assert.match(text(result), /^The user cancelled\. Nothing was started\./);
+  assert.equal(await readFile(file, "utf8"), bytes);
+  assert.equal((await stat(file)).mode & 0o7777, 0o444);
+  const saved = JSON.parse(await readFile(join(cwd, ".pi", "workflows", "sealed-csv.json"), "utf8"));
+  assert.ok(saved.goal.authority.protectedPaths.includes("sealed/BUNDLE.json"));
+  assert.deepEqual((await readdir(join(cwd, ".pi", "workflows"))).filter(name => name.startsWith("workflow_")), []);
 });
 
 test("the draft tool never overwrites a definition it did not write and never runs without the screen", async t => {
