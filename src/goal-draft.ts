@@ -151,7 +151,7 @@ function commandCwd(value: unknown, where: string): string | undefined {
 	return safeRelativePath(value, `${where} cwd`);
 }
 
-function verifierFor(check: GoalDraftCheck, index: number): Verifier {
+function verifierFor(check: GoalDraftCheck, index: number, coding: boolean): Verifier {
 	const where = `check ${index + 1}`;
 	if (check.kind === "command") {
 		if (!Array.isArray(check.command) || !check.command.length ||
@@ -175,13 +175,14 @@ function verifierFor(check: GoalDraftCheck, index: number): Verifier {
 		const statement = check.statement.trim();
 		return check.kind === "rubric"
 			? { kind: "model-rubric", producerId: "json-control-rubric-v1", target: "artifact",
-				subject: { resultSlot: "result", artifact: "control", path: "$.result" },
+				subject: { resultSlot: "result", artifact: "control", path: coding ? "$.candidate" : "$.result" },
 				config: { rubric: { statement }, minScore: 1 } }
 			: { kind: "human", producerId: "human-acceptance-v1", target: "artifact",
-				subject: { resultSlot: "result", artifact: "control", path: "$.result" },
+				subject: { resultSlot: "result", artifact: "control", path: coding ? "$.candidate" : "$.result" },
 				config: { condition: { statement } } };
 	}
 	if (check.kind === "exact") {
+		if (coding) throw new GoalDraftError("Exact JSON checks compare a returned JSON value, not coding files. Preserve the expected value and use a command check that compares it.");
 		if (!Object.hasOwn(check, "expected"))
 			throw new GoalDraftError(`${where} needs "expected": the exact JSON value the result must equal.`);
 		return { kind: "deterministic", producerId: "json-exact-value-v1", target: "artifact",
@@ -214,11 +215,11 @@ export function goalDefinitionFromDraft(value: unknown, pathKind: (path: string)
 	if (!Array.isArray(draft.checks) || !draft.checks.length)
 		throw new GoalDraftError("checks must list at least one way to know the Goal is done.");
 	if (draft.checks.length > MAX_CHECKS) throw new GoalDraftError(`checks can list at most ${MAX_CHECKS} checks.`);
+	const changes = pathList(draft.changes, "changes");
 	const checks = draft.checks.map((check, index) => {
 		if (!isRecord(check)) throw new GoalDraftError(`check ${index + 1} must be an object with a kind.`);
-		return verifierFor(check as unknown as GoalDraftCheck, index);
+		return verifierFor(check as unknown as GoalDraftCheck, index, changes.length > 0);
 	});
-	const changes = pathList(draft.changes, "changes");
 	const protect = pathList(draft.protect, "protect");
 	for (const [list, what] of [[changes, "changes"], [protect, "protect"]] as const) {
 		const notFiles = list.filter((path) => !["file", "missing"].includes(pathKind(path)));
