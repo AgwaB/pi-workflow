@@ -197,7 +197,9 @@ export type GoalWorkflowEffect =
 	| "candidate-write"
 	| "verify"
 	| "origin-apply"
-	| "workflow-create";
+	| "workflow-create"
+	| "execute-offline"
+	| "request-benchmark";
 
 /** Authenticated host receipts retained while a live admitted Goal source is
  * read across worker generations. Cursors remain opaque evidence, never a
@@ -245,6 +247,8 @@ export interface GoalWorkflowDefinition {
 		referencePaths?: string[];
 		protectedPaths: string[];
 		allowedEffects: GoalWorkflowEffect[];
+		/** Opt-in host execution ceilings; paid effects still need a fresh exact human grant. */
+		execution?: import("./goal-execution-policy.js").GoalExecutionAuthority;
 	};
 	nesting: { maxDepth: number };
 	/** generations: first plan plus replans (default 10). */

@@ -1,0 +1,1350 @@
+import { spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import {
+	constants,
+	closeSync,
+	fchmodSync,
+	fsyncSync,
+	fstatSync,
+	openSync,
+	readSync,
+	writeSync,
+	type BigIntStats,
+} from "node:fs";
+import {
+	chmod,
+	lstat,
+	mkdir,
+	open,
+	opendir,
+	realpath,
+	writeFile,
+} from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { types } from "node:util";
+
+const SCHEMA = "goal-docker-input-v1";
+const BACKEND = "python-docker-v1";
+const LABEL = "io.pi.goal-execution";
+const CONTROL_BYTES = 64 * 1024;
+const MAX_FILES = 10_000;
+const MAX_INPUT_BYTES = 512 * 1024 * 1024;
+const BOOTSTRAP =
+	'import runpy,sys; p=sys.argv[1]; sys.argv=[p]; sys.path.insert(0,"/input"); runpy.run_path(p,run_name="__main__")';
+const INSPECT =
+	'{"id":{{json .Id}},"name":{{json .Name}},"image":{{json .Image}},"labels":{{json .Config.Labels}},"state":{{json .State}}}';
+
+export interface GoalDockerInputFile {
+	readonly path: string;
+	readonly bytes: number;
+	readonly sha256: string;
+	readonly mode: 0o444 | 0o555;
+}
+export interface GoalDockerInputManifest {
+	readonly schema: "goal-docker-input-v1";
+	/** Strictly sorted, complete file census; only implied directories may exist. */
+	readonly files: readonly GoalDockerInputFile[];
+}
+export interface GoalDockerLimits {
+	readonly cpus: number;
+	readonly memoryBytes: number;
+	readonly pids: number;
+	/** Size of the private /tmp tmpfs, not a claim about all container writes. */
+	readonly scratchBytes: number;
+	/** Preparation/execution deadline. Independently bounded cleanup can extend return
+	 * latency; daemon failure is reported as retained/uncertain, never as termination.
+	 */
+	readonly wallMs: number;
+	readonly stdoutBytes: number;
+	readonly stderrBytes: number;
+	readonly controlTimeoutMs: number;
+}
+/** Trusted host policy, NOT an actor/tool request or a serializable capability.
+ * The broker selects every field, including roots, executable and installed image.
+ * Requires a Linux container daemon and a safe preprovisioned Python image.
+ * Portable path checks are not protection against a hostile same-UID writer or kernel.
+ */
+export interface GoalDockerJobOptions {
+	readonly dockerExecutable: string;
+	readonly daemonEndpoint: string;
+	readonly imageId: string;
+	/** Canonical, read-only materialization: directories 0555, files 0444/0555. */
+	readonly inputRoot: string;
+	readonly manifest: GoalDockerInputManifest;
+	readonly expectedManifestSha256: string;
+	readonly entryPath: string;
+	/** Canonical initially absent path under an existing host-selected parent. */
+	readonly evidenceRoot: string;
+	readonly limits: GoalDockerLimits;
+	readonly signal?: AbortSignal;
+	/** Original-owner currentness, not a callback supplied by candidate JSON.
+	 * Called at effect boundaries and periodically during execution. Must be side-effect
+	 * free; it can receive cancellation when its bounded observation expires.
+	 */
+	readonly assertCurrent: (signal: AbortSignal) => void | Promise<void>;
+}
+export interface GoalDockerCommandRequest {
+	readonly executable: string;
+	readonly argv: readonly string[];
+	readonly cwd: string;
+	readonly env: Readonly<Record<string, string>>;
+	readonly signal: AbortSignal;
+	readonly onStdout: (chunk: Buffer) => void;
+	readonly onStderr: (chunk: Buffer) => void;
+}
+export interface GoalDockerCommandResult {
+	readonly exitCode: number | null;
+	readonly signal: string | null;
+	/** Both process and pipes closed; false means local command settlement is unknown. */
+	readonly closed: boolean;
+	readonly error?: string;
+}
+/** Trusted transport injection for deterministic unit tests/host adapters only.
+ * Never select this function from actor data. It must honor cancellation, stream
+ * in order with bounded chunks, and never emit callbacks after its promise settles.
+ */
+export type GoalDockerCommandTransport = (
+	command: GoalDockerCommandRequest,
+) => Promise<GoalDockerCommandResult>;
+/** Raw CLI captures. A nonzero attach exit can mix CLI diagnostics with candidate
+ * stderr; it never establishes complete candidate streams, even if exit codes match. */
+export interface GoalDockerStreamEvidence {
+	readonly path: string;
+	readonly bytes: number;
+	readonly observedBytes: number;
+	readonly sha256: string | null;
+	readonly complete: boolean;
+	readonly overflow: boolean;
+	readonly truncated: boolean;
+	readonly failure: string | null;
+}
+export type GoalDockerJobStatus =
+	| "completed"
+	| "failed"
+	| "cancelled"
+	| "timed-out"
+	| "output-overflow"
+	| "stale";
+export interface GoalDockerJobResult {
+	readonly schema: "goal-docker-job-v1";
+	/** Completed means an observed exit with complete evidence and confirmed removal,
+	 * NOT a successful candidate verdict (inspect exitCode and oomKilled separately).
+	 */
+	readonly status: GoalDockerJobStatus;
+	readonly imageId: string;
+	readonly manifestSha256: string;
+	readonly entryPath: string;
+	readonly containerName: string;
+	readonly containerId: string | null;
+	/** Start was attempted; not independent proof the candidate process ran. */
+	readonly started: boolean;
+	readonly exitCode: number | null;
+	readonly oomKilled: boolean | null;
+	readonly durationMs: number;
+	readonly cleanup: {
+		readonly status: "not-created" | "removed" | "retained" | "uncertain";
+		readonly reason: string | null;
+	};
+	readonly settled: boolean;
+	/** Sealed files are write-once host custody, not immutable against their OS owner. */
+	readonly evidenceStatus: "sealed" | "failed";
+	readonly stdout: GoalDockerStreamEvidence;
+	readonly stderr: GoalDockerStreamEvidence;
+	readonly errors: readonly string[];
+}
+
+function record(value: unknown): Record<string, unknown> {
+	if (
+		!value ||
+		typeof value !== "object" ||
+		types.isProxy(value) ||
+		(Object.getPrototypeOf(value) !== Object.prototype &&
+			Object.getPrototypeOf(value) !== null)
+	)
+		throw new Error("Expected plain data object");
+	const fields = Object.getOwnPropertyDescriptors(value);
+	if (
+		Reflect.ownKeys(value).some((key) => typeof key !== "string") ||
+		Object.values(fields).some(
+			(field) => !field.enumerable || !("value" in field),
+		)
+	)
+		throw new Error("Expected plain data fields");
+	return value as Record<string, unknown>;
+}
+function exactKeys(
+	value: Record<string, unknown>,
+	keys: readonly string[],
+): void {
+	if (
+		Object.keys(value).length !== keys.length ||
+		keys.some((key) => !Object.hasOwn(value, key))
+	)
+		throw new Error("Unknown or missing data fields");
+}
+function integer(value: unknown, min: number, max: number): value is number {
+	return (
+		Number.isSafeInteger(value) &&
+		(value as number) >= min &&
+		(value as number) <= max
+	);
+}
+function digest(value: unknown): value is string {
+	return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+}
+function pathCheck(path: unknown): asserts path is string {
+	if (
+		typeof path !== "string" ||
+		path.length > 1024 ||
+		path.split("/").length > 16 ||
+		path
+			.split("/")
+			.some(
+				(part) =>
+					!/^[A-Za-z0-9_.-]+$/.test(part) ||
+					[".", "..", ".pi", ".gjc"].includes(part),
+			)
+	)
+		throw new Error("Invalid exact relative input path");
+}
+function manifestCopy(input: unknown): GoalDockerInputManifest {
+	const manifest = record(input);
+	exactKeys(manifest, ["schema", "files"]);
+	if (
+		manifest.schema !== SCHEMA ||
+		!Array.isArray(manifest.files) ||
+		types.isProxy(manifest.files) ||
+		manifest.files.length < 1 ||
+		manifest.files.length > MAX_FILES ||
+		Object.keys(manifest.files).length !== manifest.files.length
+	)
+		throw new Error("Invalid input manifest census");
+	let previous = "",
+		bytes = 0;
+	const files: GoalDockerInputFile[] = [];
+	for (let index = 0; index < manifest.files.length; index++) {
+		const field = Object.getOwnPropertyDescriptor(manifest.files, String(index));
+		if (!field || !("value" in field))
+			throw new Error("Invalid manifest array fields");
+		const file = record(field.value);
+		exactKeys(file, ["path", "bytes", "sha256", "mode"]);
+		pathCheck(file.path);
+		if (
+			file.path <= previous ||
+			!integer(file.bytes, 0, MAX_INPUT_BYTES) ||
+			!digest(file.sha256) ||
+			(file.mode !== 0o444 && file.mode !== 0o555)
+		)
+			throw new Error("Invalid manifest file commitment");
+		bytes += file.bytes;
+		if (bytes > MAX_INPUT_BYTES)
+			throw new Error("Input manifest exceeds byte bound");
+		files.push(
+			Object.freeze({
+				path: file.path,
+				bytes: file.bytes,
+				sha256: file.sha256,
+				mode: file.mode,
+			}),
+		);
+		previous = file.path;
+	}
+	const names = new Set(files.map((file) => file.path));
+	for (const file of files) {
+		const parts = file.path.split("/");
+		for (let i = 1; i < parts.length; i++)
+			if (names.has(parts.slice(0, i).join("/")))
+				throw new Error("Manifest file/directory conflict");
+	}
+	return Object.freeze({ schema: SCHEMA, files: Object.freeze(files) });
+}
+/** Canonical commitment to the full sorted manifest, including exact modes. Evidence only. */
+export function goalDockerInputManifestDigest(
+	manifest: GoalDockerInputManifest,
+): string {
+	return createHash("sha256")
+		.update(JSON.stringify(manifestCopy(manifest)))
+		.digest("hex");
+}
+function canonicalPath(path: unknown): asserts path is string {
+	if (
+		typeof path !== "string" ||
+		!isAbsolute(path) ||
+		resolve(path) !== path ||
+		path === sep ||
+		/[\u0000-\u001f\u007f,]/.test(path)
+	)
+		throw new Error("Expected canonical absolute host path");
+}
+function overlaps(left: string, right: string): boolean {
+	const within = (a: string, b: string) => {
+		const rel = relative(a, b);
+		return (
+			rel === "" ||
+			(!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`))
+		);
+	};
+	return within(left, right) || within(right, left);
+}
+function optionsCopy(input: GoalDockerJobOptions): GoalDockerJobOptions {
+	if (
+		process.platform === "win32" ||
+		!constants.O_NOFOLLOW ||
+		!constants.O_DIRECTORY ||
+		process.getuid === undefined
+	)
+		throw new Error("Secure Unix host file checks unavailable");
+	const options = {
+		...input,
+		limits: { ...input.limits },
+		manifest: manifestCopy(input.manifest),
+	};
+	for (const path of [
+		options.inputRoot,
+		options.evidenceRoot,
+		options.dockerExecutable,
+	])
+		canonicalPath(path);
+	if (
+		typeof options.daemonEndpoint !== "string" ||
+		!options.daemonEndpoint.startsWith("unix://")
+	)
+		throw new Error("Only an explicit local Unix daemon endpoint is allowed");
+	const socket = options.daemonEndpoint.slice(7);
+	canonicalPath(socket);
+	if (
+		typeof options.imageId !== "string" ||
+		!/^sha256:[a-f0-9]{64}$/.test(options.imageId)
+	)
+		throw new Error("An exact immutable installed image ID is required");
+	pathCheck(options.entryPath);
+	if (
+		!options.entryPath.endsWith(".py") ||
+		!options.manifest.files.some((file) => file.path === options.entryPath)
+	)
+		throw new Error("Python entry must be an exact manifest file");
+	if (
+		!digest(options.expectedManifestSha256) ||
+		goalDockerInputManifestDigest(options.manifest) !==
+			options.expectedManifestSha256
+	)
+		throw new Error("Full input manifest commitment differs");
+	if (typeof options.assertCurrent !== "function")
+		throw new Error("Original-currentness hook required");
+	if (
+		[options.evidenceRoot, options.dockerExecutable, socket].some((path) =>
+			overlaps(options.inputRoot, path),
+		)
+	)
+		throw new Error("Input snapshot overlaps host control storage");
+	const l = options.limits;
+	exactKeys(record(l), [
+		"cpus",
+		"memoryBytes",
+		"pids",
+		"scratchBytes",
+		"wallMs",
+		"stdoutBytes",
+		"stderrBytes",
+		"controlTimeoutMs",
+	]);
+	if (
+		typeof l.cpus !== "number" ||
+		!Number.isFinite(l.cpus) ||
+		l.cpus < 0.001 ||
+		l.cpus > 256 ||
+		Math.round(l.cpus * 1000) !== l.cpus * 1000 ||
+		!integer(l.memoryBytes, 16 * 1024 * 1024, 64 * 1024 ** 3) ||
+		!integer(l.pids, 1, 4096) ||
+		!integer(l.scratchBytes, 1024 * 1024, 1024 ** 3) ||
+		!integer(l.wallMs, 1, 3_600_000) ||
+		!integer(l.stdoutBytes, 1, 64 * 1024 * 1024) ||
+		!integer(l.stderrBytes, 1, 64 * 1024 * 1024) ||
+		!integer(l.controlTimeoutMs, 10, 30_000)
+	)
+		throw new Error("Finite bounded Docker limits required");
+	return Object.freeze({ ...options, limits: Object.freeze(l) });
+}
+function version(info: BigIntStats): string {
+	return [
+		info.dev,
+		info.ino,
+		info.uid,
+		info.gid,
+		info.mode,
+		info.nlink,
+		info.size,
+		info.mtimeNs,
+		info.ctimeNs,
+	].join(":");
+}
+async function physicalDirectory(path: string): Promise<BigIntStats> {
+	const info = await lstat(path, { bigint: true });
+	if (
+		!info.isDirectory() ||
+		info.isSymbolicLink() ||
+		(await realpath(path)) !== path
+	)
+		throw new Error("Host directory is not physically canonical");
+	return info;
+}
+/** Full census and descriptor hashing; never extract archives or follow input aliases. */
+async function inspectInput(
+	options: GoalDockerJobOptions,
+	check: () => void,
+): Promise<string> {
+	const expected = new Map(
+		options.manifest.files.map((file) => [file.path, file]),
+	);
+	const dirs = new Set([""]);
+	for (const file of expected.values()) {
+		const parts = file.path.split("/");
+		for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join("/"));
+	}
+	const root = await physicalDirectory(options.inputRoot);
+	const seen = new Set<string>(),
+		versions: string[] = [];
+	let census = 0;
+	async function visit(rel: string): Promise<void> {
+		check();
+		if (++census > 20_000) throw new Error("Input tree census exceeds bound");
+		const path = rel ? join(options.inputRoot, rel) : options.inputRoot;
+		const before = await lstat(path, { bigint: true });
+		if (
+			before.dev !== root.dev ||
+			before.uid !== BigInt(process.getuid!()) ||
+			before.isSymbolicLink()
+		)
+			throw new Error("Input alias, ownership, or filesystem boundary rejected");
+		if (before.isDirectory()) {
+			if (!dirs.has(rel) || (before.mode & 0o7777n) !== 0o555n)
+				throw new Error("Unexpected or writable input directory");
+			// Dirent enumeration is bounded even for a hostile oversized tree.
+			const directory = await opendir(path);
+			const children: string[] = [];
+			try {
+				for await (const child of directory) {
+					check();
+					if (children.length + census >= 20_000)
+						throw new Error("Input tree census exceeds bound");
+					children.push(child.name);
+				}
+			} finally {
+				await directory.close().catch((error: unknown) => {
+					if ((error as NodeJS.ErrnoException).code !== "ERR_DIR_CLOSED")
+						throw error;
+				});
+			}
+			for (const child of children.sort())
+				await visit(rel ? `${rel}/${child}` : child);
+		} else {
+			const file = expected.get(rel);
+			if (
+				!file ||
+				!before.isFile() ||
+				before.nlink !== 1n ||
+				before.size !== BigInt(file.bytes) ||
+				(before.mode & 0o7777n) !== BigInt(file.mode)
+			)
+				throw new Error("Input is not an exact single-link read-only file");
+			const descriptor = await open(
+				path,
+				constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+			);
+			try {
+				if (version(await descriptor.stat({ bigint: true })) !== version(before))
+					throw new Error("Input descriptor identity changed");
+				const hash = createHash("sha256"),
+					chunk = Buffer.alloc(64 * 1024);
+				let bytes = 0;
+				for (;;) {
+					check();
+					const { bytesRead } = await descriptor.read(
+						chunk,
+						0,
+						Math.min(chunk.length, file.bytes - bytes + 1),
+						bytes,
+					);
+					if (!bytesRead) break;
+					bytes += bytesRead;
+					if (bytes > file.bytes)
+						throw new Error("Input file exceeds committed bytes");
+					hash.update(chunk.subarray(0, bytesRead));
+				}
+				if (
+					bytes !== file.bytes ||
+					hash.digest("hex") !== file.sha256 ||
+					version(await descriptor.stat({ bigint: true })) !== version(before)
+				)
+					throw new Error("Input bytes or version changed");
+			} finally {
+				await descriptor.close();
+			}
+			seen.add(rel);
+		}
+		if (
+			(await realpath(path)) !== path ||
+			version(await lstat(path, { bigint: true })) !== version(before)
+		)
+			throw new Error("Input path changed during full observation");
+		versions.push(`${rel}\0${version(before)}`);
+	}
+	await visit("");
+	check();
+	if (
+		seen.size !== expected.size ||
+		version(await lstat(options.inputRoot, { bigint: true })) !== version(root)
+	)
+		throw new Error("Input full manifest census changed");
+	return createHash("sha256").update(versions.join("\n")).digest("hex");
+}
+
+/** The only production process launch: absolute trusted executable, no shell,
+ * stdin closed, environment allowlist, and a bounded pipe/exit drain after abort.
+ */
+async function spawnDocker(
+	command: GoalDockerCommandRequest,
+): Promise<GoalDockerCommandResult> {
+	if (command.signal.aborted)
+		return {
+			exitCode: null,
+			signal: null,
+			closed: true,
+			error: "Command cancelled before spawn",
+		};
+	return new Promise((resolveResult) => {
+		let done = false,
+			streamFailure = false,
+			drain: NodeJS.Timeout | undefined;
+		const child = spawn(command.executable, [...command.argv], {
+			cwd: command.cwd,
+			env: { ...command.env },
+			shell: false,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		const finish = (result: GoalDockerCommandResult) => {
+			if (done) return;
+			done = true;
+			clearTimeout(drain);
+			command.signal.removeEventListener("abort", abort);
+			child.stdout.destroy();
+			child.stderr.destroy();
+			resolveResult(result);
+		};
+		const abort = () => {
+			child.kill("SIGKILL");
+			drain ??= setTimeout(
+				() =>
+					finish({
+						exitCode: null,
+						signal: "SIGKILL",
+						closed: false,
+						error: "Docker CLI did not close after cancellation",
+					}),
+				1000,
+			);
+		};
+		child.stdout.on("data", (chunk: Buffer) => {
+			if (!done) command.onStdout(chunk);
+		});
+		child.stderr.on("data", (chunk: Buffer) => {
+			if (!done) command.onStderr(chunk);
+		});
+		const streamError = () => {
+			streamFailure = true;
+			abort();
+		};
+		child.stdout.on("error", streamError);
+		child.stderr.on("error", streamError);
+		child.once("error", () =>
+			finish({
+				exitCode: null,
+				signal: null,
+				closed: false,
+				error: "Docker CLI spawn failed",
+			}),
+		);
+		child.once(
+			"close",
+			(exitCode: number | null, signal: NodeJS.Signals | null) =>
+				finish({
+					exitCode,
+					signal,
+					closed: true,
+					...(streamFailure ? { error: "Docker CLI output stream failed" } : {}),
+				}),
+		);
+		command.signal.addEventListener("abort", abort, { once: true });
+		if (command.signal.aborted) abort();
+	});
+}
+
+interface Capture {
+	add(chunk: Buffer): void;
+	seal(complete: boolean): Promise<GoalDockerStreamEvidence>;
+	close(): void;
+}
+function capture(
+	path: string,
+	maximum: number,
+	interrupt: (status: GoalDockerJobStatus, reason: string) => void,
+): Capture {
+	const fd = openSync(
+		path,
+		constants.O_RDWR |
+			constants.O_CREAT |
+			constants.O_EXCL |
+			constants.O_NOFOLLOW,
+		0o600,
+	);
+	const identity = fstatSync(fd, { bigint: true });
+	let bytes = 0,
+		observed = 0,
+		overflow = false,
+		failure: string | null = null,
+		closed = false;
+	const writtenHash = createHash("sha256");
+	const assertNamed = async () => {
+		const named = await lstat(path, { bigint: true });
+		if (
+			!named.isFile() ||
+			named.nlink !== 1n ||
+			named.dev !== identity.dev ||
+			named.ino !== identity.ino ||
+			named.uid !== identity.uid ||
+			named.size !== BigInt(bytes) ||
+			(await realpath(path)) !== path
+		)
+			throw new Error("Evidence pathname identity changed");
+	};
+	return {
+		add(chunk) {
+			observed = Math.min(Number.MAX_SAFE_INTEGER, observed + chunk.length);
+			if (closed || failure) return;
+			const take = Math.min(chunk.length, maximum - bytes);
+			try {
+				let offset = 0;
+				while (offset < take) {
+					const count = writeSync(fd, chunk, offset, take - offset, null);
+					if (!count) throw new Error("No evidence write progress");
+					writtenHash.update(chunk.subarray(offset, offset + count));
+					offset += count;
+					bytes += count;
+				}
+			} catch {
+				failure = "Evidence write failed";
+				interrupt("failed", failure);
+			}
+			if (take < chunk.length) {
+				overflow = true;
+				interrupt(
+					"output-overflow",
+					"Attached output exceeds retained stream bound",
+				);
+			}
+		},
+		async seal(complete) {
+			let sha256: string | null = null;
+			try {
+				await assertNamed();
+				const held = fstatSync(fd, { bigint: true });
+				if (
+					!held.isFile() ||
+					held.nlink !== 1n ||
+					held.dev !== identity.dev ||
+					held.ino !== identity.ino ||
+					held.size !== BigInt(bytes)
+				)
+					throw new Error("Evidence identity changed");
+				const hash = createHash("sha256"),
+					chunk = Buffer.alloc(64 * 1024);
+				let offset = 0;
+				while (offset < bytes) {
+					const count = readSync(
+						fd,
+						chunk,
+						0,
+						Math.min(chunk.length, bytes - offset),
+						offset,
+					);
+					if (!count) throw new Error("Evidence read failed");
+					hash.update(chunk.subarray(0, count));
+					offset += count;
+				}
+				const observedHash = hash.digest("hex");
+				if (observedHash !== writtenHash.copy().digest("hex"))
+					throw new Error("Evidence content changed");
+				fchmodSync(fd, 0o400);
+				fsyncSync(fd);
+				await assertNamed();
+				sha256 = observedHash;
+			} catch {
+				failure = "Evidence finalization failed";
+				interrupt("failed", failure);
+			}
+			return Object.freeze({
+				path,
+				bytes,
+				observedBytes: observed,
+				sha256,
+				complete: complete && !overflow && !failure,
+				overflow,
+				truncated: !complete || overflow || !!failure,
+				failure,
+			});
+		},
+		close() {
+			if (!closed) {
+				closed = true;
+				closeSync(fd);
+			}
+		},
+	};
+}
+interface ContainerObservation {
+	id: string;
+	state: {
+		Status: string;
+		Running: boolean;
+		Dead: boolean;
+		ExitCode: number;
+		OOMKilled: boolean;
+		Error: string;
+	};
+}
+interface CommandOutcome extends GoalDockerCommandResult {
+	stdout: string;
+	stderr: string;
+	cancelled: boolean;
+	overflow: boolean;
+}
+
+/** Offline authority only. No registration, credentials, provider transport, pull,
+ * build, arbitrary command, image entrypoint, writable bind, or effect protocol.
+ * Validation/storage-setup failures reject before Docker is touched. Operational
+ * failures return explicit partial evidence and cleanup state; a failed publication
+ * must not be admitted to a host read catalog.
+ */
+export async function runGoalDockerJob(
+	input: GoalDockerJobOptions,
+	transport: GoalDockerCommandTransport = spawnDocker,
+): Promise<GoalDockerJobResult> {
+	const options = optionsCopy(input),
+		start = performance.now(),
+		deadline = start + options.limits.wallMs;
+	const preparationCheck = () => {
+		options.signal?.throwIfAborted();
+		if (performance.now() >= deadline)
+			throw new Error("Docker job preparation exceeded wall limit");
+	};
+	preparationCheck();
+	const inputVersion = await inspectInput(options, preparationCheck);
+	const parent = dirname(options.evidenceRoot),
+		parentInfo = await physicalDirectory(parent);
+	preparationCheck();
+	// Dedicated absent root: never overwrite or recursively clean caller storage.
+	await mkdir(options.evidenceRoot, { mode: 0o700 });
+	const evidenceInfo = await physicalDirectory(options.evidenceRoot);
+	if (
+		evidenceInfo.uid !== BigInt(process.getuid!()) ||
+		(evidenceInfo.mode & 0o7777n) !== 0o700n
+	)
+		throw new Error("Evidence root is not exclusive owner storage");
+	const config = join(options.evidenceRoot, "docker-config");
+	await mkdir(config, { mode: 0o700 });
+	await writeFile(join(config, "config.json"), "{}\n", {
+		flag: "wx",
+		mode: 0o400,
+	});
+	const configInfo = await physicalDirectory(config);
+	const assertEvidence = async () => {
+		for (const [path, expected] of [
+			[parent, parentInfo],
+			[options.evidenceRoot, evidenceInfo],
+			[config, configInfo],
+		] as const) {
+			const observed = await physicalDirectory(path);
+			if (
+				observed.dev !== expected.dev ||
+				observed.ino !== expected.ino ||
+				observed.uid !== expected.uid ||
+				observed.mode !== expected.mode
+			)
+				throw new Error(
+					"Evidence or private Docker config directory identity changed",
+				);
+		}
+	};
+	const nonce = randomBytes(24).toString("hex"),
+		name = `pi-goal-${nonce}`;
+	const env = Object.freeze({
+		PATH: "/usr/bin:/bin",
+		HOME: config,
+		DOCKER_CONFIG: config,
+		LANG: "C",
+		LC_ALL: "C",
+	});
+	const controller = new AbortController();
+	const errors: string[] = [];
+	let interrupted: GoalDockerJobStatus | null = null;
+	const interrupt = (status: GoalDockerJobStatus, reason: string) => {
+		if (interrupted === null) interrupted = status;
+		if (!errors.includes(reason)) errors.push(reason);
+		controller.abort();
+	};
+	const abort = () =>
+		interrupt("cancelled", "Original owner cancelled Docker job");
+	options.signal?.addEventListener("abort", abort, { once: true });
+	if (options.signal?.aborted) abort();
+	const timer = setTimeout(
+		() => interrupt("timed-out", "Docker job wall limit expired"),
+		Math.max(1, deadline - performance.now()),
+	);
+	let stdout: Capture | undefined, stderr: Capture | undefined;
+	let created = false,
+		id: string | null = null,
+		started = false,
+		attachmentComplete = false;
+	let exitCode: number | null = null,
+		oomKilled: boolean | null = null,
+		localUncertain = false;
+	let cleanup: GoalDockerJobResult["cleanup"] = {
+		status: "not-created",
+		reason: null,
+	};
+
+	async function invoke(
+		argv: readonly string[],
+		cleanupCommand = false,
+		attached = false,
+	): Promise<CommandOutcome> {
+		await assertEvidence();
+		const commandAbort = new AbortController();
+		const onAbort = () => commandAbort.abort();
+		if (!cleanupCommand) {
+			controller.signal.addEventListener("abort", onAbort, { once: true });
+			if (controller.signal.aborted) commandAbort.abort();
+		}
+		const timeout = attached
+			? undefined
+			: setTimeout(() => commandAbort.abort(), options.limits.controlTimeoutMs);
+		const out: Buffer[] = [],
+			err: Buffer[] = [];
+		let outputBytes = 0,
+			overflow = false,
+			accepting = true;
+		const receive = (stream: "stdout" | "stderr", chunk: Buffer) => {
+			if (!accepting) return;
+			if (attached) {
+				(stream === "stdout" ? stdout : stderr)!.add(chunk);
+				return;
+			}
+			const remaining = Math.max(0, CONTROL_BYTES - outputBytes),
+				take = Math.min(chunk.length, remaining);
+			if (take > 0)
+				(stream === "stdout" ? out : err).push(
+					Buffer.from(chunk.subarray(0, take)),
+				);
+			outputBytes += take;
+			if (take < chunk.length) {
+				overflow = true;
+				commandAbort.abort();
+			}
+		};
+		let emergency: NodeJS.Timeout | undefined;
+		let emergencyResolve!: (result: GoalDockerCommandResult) => void;
+		const emergencyResult = new Promise<GoalDockerCommandResult>((settle) => {
+			emergencyResolve = settle;
+		});
+		const onCommandAbort = () => {
+			emergency ??= setTimeout(
+				() =>
+					emergencyResolve({
+						exitCode: null,
+						signal: null,
+						closed: false,
+						error: "Transport cancellation did not settle",
+					}),
+				1500,
+			);
+		};
+		commandAbort.signal.addEventListener("abort", onCommandAbort, { once: true });
+		if (commandAbort.signal.aborted) onCommandAbort();
+		try {
+			const pending = Promise.resolve().then(() =>
+				transport(
+					Object.freeze({
+						executable: options.dockerExecutable,
+						argv: Object.freeze([
+							"--config",
+							config,
+							"--host",
+							options.daemonEndpoint,
+							...argv,
+						]),
+						cwd: config,
+						env,
+						signal: commandAbort.signal,
+						onStdout: (chunk: Buffer) => receive("stdout", chunk),
+						onStderr: (chunk: Buffer) => receive("stderr", chunk),
+					}),
+				),
+			);
+			const result = await Promise.race([pending, emergencyResult]);
+			if (!result.closed) localUncertain = true;
+			return {
+				...result,
+				stdout: Buffer.concat(out).toString("utf8"),
+				stderr: Buffer.concat(err).toString("utf8"),
+				cancelled: commandAbort.signal.aborted,
+				overflow,
+			};
+		} catch {
+			localUncertain = true;
+			return {
+				exitCode: null,
+				signal: null,
+				closed: false,
+				error: "Trusted command transport failed",
+				stdout: "",
+				stderr: "",
+				cancelled: commandAbort.signal.aborted,
+				overflow,
+			};
+		} finally {
+			accepting = false;
+			clearTimeout(timeout);
+			clearTimeout(emergency);
+			controller.signal.removeEventListener("abort", onAbort);
+			commandAbort.signal.removeEventListener("abort", onCommandAbort);
+		}
+	}
+	const commandOkay = (result: CommandOutcome) =>
+		result.closed &&
+		!result.error &&
+		!result.cancelled &&
+		!result.overflow &&
+		result.signal === null;
+	async function observe(
+		target: string,
+		duringCleanup = false,
+	): Promise<ContainerObservation | null> {
+		const response = await invoke(
+			["container", "inspect", "--format", INSPECT, target],
+			duringCleanup,
+		);
+		if (
+			commandOkay(response) &&
+			response.exitCode === 1 &&
+			(response.stdout === "" || response.stdout === "\n") &&
+			(response.stderr.trim() === `Error: No such container: ${target}` ||
+				response.stderr.trim() === `Error response from daemon: No such container: ${target}`)
+		)
+			return null;
+		if (!commandOkay(response) || response.exitCode !== 0)
+			throw new Error("Container inspection failed; absence is not established");
+		let data: Record<string, unknown>;
+		try {
+			data = record(JSON.parse(response.stdout));
+		} catch {
+			throw new Error("Invalid container inspection response");
+		}
+		const labels = record(data.labels),
+			state = record(data.state);
+		if (
+			!digest(data.id) ||
+			(id !== null && data.id !== id) ||
+			data.name !== `/${name}` ||
+			data.image !== options.imageId ||
+			labels[`${LABEL}.backend`] !== BACKEND ||
+			labels[`${LABEL}.nonce`] !== nonce
+		)
+			throw new Error(
+				"Container ownership mismatch; no foreign cleanup permitted",
+			);
+		if (
+			typeof state.Status !== "string" ||
+			typeof state.Running !== "boolean" ||
+			typeof state.Dead !== "boolean" ||
+			!integer(state.ExitCode, 0, 255) ||
+			typeof state.OOMKilled !== "boolean" ||
+			typeof state.Error !== "string"
+		)
+			throw new Error("Invalid container state response");
+		return {
+			id: data.id,
+			state: {
+				Status: state.Status,
+				Running: state.Running,
+				Dead: state.Dead,
+				ExitCode: state.ExitCode,
+				OOMKilled: state.OOMKilled,
+				Error: state.Error,
+			},
+		};
+	}
+	async function current(): Promise<void> {
+		if (controller.signal.aborted) throw new Error("Docker job interrupted");
+		const guardAbort = new AbortController();
+		let rejectGuard!: (reason: Error) => void;
+		const stopped = new Promise<never>((_, reject) => {
+			rejectGuard = reject;
+		});
+		const stop = () => {
+			guardAbort.abort();
+			rejectGuard(new Error("Currentness check interrupted"));
+		};
+		controller.signal.addEventListener("abort", stop, { once: true });
+		const cap = setTimeout(() => {
+			interrupt("stale", "Original-currentness observation exceeded bound");
+			stop();
+		}, options.limits.controlTimeoutMs);
+		try {
+			await Promise.race([
+				Promise.resolve().then(() => options.assertCurrent(guardAbort.signal)),
+				stopped,
+			]);
+			if (controller.signal.aborted) throw new Error("Docker job interrupted");
+		} catch {
+			interrupt("stale", "Original-currentness observation failed");
+			throw new Error("Original-currentness observation failed");
+		} finally {
+			clearTimeout(cap);
+			controller.signal.removeEventListener("abort", stop);
+			guardAbort.abort();
+		}
+	}
+	async function clean(): Promise<void> {
+		if (!created) return;
+		cleanup = {
+			status: "uncertain",
+			reason: "Container creation or removal is not yet confirmed",
+		};
+		try {
+			let observed = await observe(id ?? name, true);
+			if (!observed) {
+				// A create request whose reply was lost can still finish later at the daemon.
+				cleanup = {
+					status: "uncertain",
+					reason:
+						"Issued create has no confirmed identity; late creation cannot be excluded",
+				};
+				return;
+			}
+			id ??= observed.id;
+			if (observed.state.Running) {
+				// Exact ownership was just revalidated. No name/prefix/global cleanup.
+				const stopped = await invoke(
+					interrupted
+						? ["container", "kill", "--signal", "KILL", id]
+						: ["container", "stop", "--time", "1", id],
+					true,
+				);
+				if (!commandOkay(stopped) || stopped.exitCode !== 0)
+					throw new Error("Owned container termination failed");
+			}
+			// Revalidate separately immediately before non-forced removal.
+			observed = await observe(id, true);
+			if (
+				!observed ||
+				observed.state.Running ||
+				observed.state.Dead ||
+				!["created", "exited"].includes(observed.state.Status)
+			)
+				throw new Error("Owned container is not confirmed removable");
+			const removed = await invoke(["container", "rm", id], true);
+			if (!commandOkay(removed) || removed.exitCode !== 0)
+				throw new Error("Owned container removal failed");
+			if ((await observe(id, true)) !== null)
+				throw new Error("Container remains after removal response");
+			cleanup = { status: "removed", reason: null };
+		} catch (error) {
+			const reason =
+				error instanceof Error ? error.message : "Container cleanup failed";
+			cleanup = { status: "retained", reason };
+			errors.push(reason);
+		}
+	}
+	try {
+		stdout = capture(
+			join(options.evidenceRoot, "stdout.bin"),
+			options.limits.stdoutBytes,
+			interrupt,
+		);
+		stderr = capture(
+			join(options.evidenceRoot, "stderr.bin"),
+			options.limits.stderrBytes,
+			interrupt,
+		);
+		await current();
+		await assertEvidence();
+		if (
+			(await inspectInput(options, () => {
+				if (controller.signal.aborted) throw new Error("Interrupted");
+			})) !== inputVersion
+		)
+			throw new Error("Immutable input snapshot identity changed");
+		await current();
+		// Image VOLUME declarations would otherwise create implicit writable volumes.
+		// Inspect never fetches an image; create also explicitly forbids pulling.
+		const image = await invoke([
+			"image",
+			"inspect",
+			"--format",
+			'{"id":{{json .Id}},"os":{{json .Os}},"volumes":{{json (index .Config "Volumes")}}}',
+			options.imageId,
+		]);
+		if (!commandOkay(image) || image.exitCode !== 0)
+			throw new Error(
+				"Installed image or local daemon unavailable; no fallback attempted",
+			);
+		const imageData = record(JSON.parse(image.stdout));
+		if (
+			imageData.id !== options.imageId ||
+			imageData.os !== "linux" ||
+			(imageData.volumes !== null &&
+				Object.keys(record(imageData.volumes)).length !== 0)
+		)
+			throw new Error(
+				"Installed image identity, Linux OS, or implicit-volume policy rejected",
+			);
+		await current();
+		const l = options.limits;
+		const args = [
+			"container",
+			"create",
+			"--pull=never",
+			"--name",
+			name,
+			"--label",
+			`${LABEL}.backend=${BACKEND}`,
+			"--label",
+			`${LABEL}.nonce=${nonce}`,
+			"--network=none",
+			"--read-only",
+			"--user",
+			"65534:65534",
+			"--cap-drop=ALL",
+			"--security-opt",
+			"no-new-privileges",
+			"--init",
+			"--cpus",
+			String(l.cpus),
+			"--memory",
+			String(l.memoryBytes),
+			"--memory-swap",
+			String(l.memoryBytes),
+			"--pids-limit",
+			String(l.pids),
+			"--ipc=none",
+			"--cgroupns=private",
+			"--restart=no",
+			"--log-driver=none",
+			"--no-healthcheck",
+			"--stop-timeout=1",
+			"--tmpfs",
+			`/tmp:rw,noexec,nosuid,nodev,size=${l.scratchBytes},nr_inodes=4096,mode=1777`,
+			"--mount",
+			`type=bind,src=${options.inputRoot},dst=/input,readonly,bind-recursive=disabled,bind-propagation=rprivate`,
+			"--workdir",
+			"/input",
+			"--env",
+			"PATH=/usr/local/bin:/usr/bin:/bin",
+			"--env",
+			"HOME=/tmp",
+			"--env",
+			"TMPDIR=/tmp",
+			"--entrypoint",
+			"python3",
+			options.imageId,
+			"-I",
+			"-B",
+			"-c",
+			BOOTSTRAP,
+			`/input/${options.entryPath}`,
+		];
+		if (controller.signal.aborted) throw new Error("Interrupted before create");
+		created = true; // An issued request is uncertain even if the CLI loses its reply.
+		const creation = await invoke(args);
+		if (/^[a-f0-9]{64}\n?$/.test(creation.stdout)) id = creation.stdout.trim();
+		if (!commandOkay(creation) || creation.exitCode !== 0 || id === null)
+			throw new Error(
+				"Docker create failed or returned no exact ID; no fallback attempted",
+			);
+		const beforeStart = await observe(id);
+		if (
+			!beforeStart ||
+			beforeStart.state.Running ||
+			beforeStart.state.Status !== "created"
+		)
+			throw new Error("New owned container is not in created state");
+		if (
+			(await inspectInput(options, () => {
+				if (controller.signal.aborted) throw new Error("Interrupted");
+			})) !== inputVersion
+		)
+			throw new Error("Immutable input snapshot identity changed before start");
+		await current();
+		if (controller.signal.aborted) throw new Error("Interrupted before start");
+		started = true;
+		let monitorDone = false,
+			monitorTimer: NodeJS.Timeout | undefined;
+		let wakeMonitor: (() => void) | undefined;
+		const monitor = (async () => {
+			while (!monitorDone && !controller.signal.aborted) {
+				await new Promise<void>((resolveDelay) => {
+					wakeMonitor = resolveDelay;
+					monitorTimer = setTimeout(resolveDelay, 250);
+				});
+				if (monitorDone || controller.signal.aborted) break;
+				try {
+					await current();
+				} catch {
+					break;
+				}
+			}
+		})();
+		let attachment: CommandOutcome;
+		try {
+			attachment = await invoke(
+				["container", "start", "--attach", id],
+				false,
+				true,
+			);
+		} finally {
+			monitorDone = true;
+			clearTimeout(monitorTimer);
+			wakeMonitor?.();
+			await monitor;
+		}
+		if (controller.signal.aborted) throw new Error("Attached job interrupted");
+		const after = await observe(id);
+		if (
+			!after ||
+			after.state.Running ||
+			after.state.Dead ||
+			after.state.Status !== "exited" ||
+			after.state.Error !== ""
+		)
+			throw new Error("Container exit was not cleanly observed");
+		exitCode = after.state.ExitCode;
+		oomKilled = after.state.OOMKilled;
+		// A CLI operational error and a candidate failure can share the same code.
+		// Conservatively certify streams only after affirmative CLI success AND
+		// an independently observed zero container exit. Nonzero exits remain
+		// observed facts, with sealed but explicitly unqualified partial captures.
+		attachmentComplete =
+			commandOkay(attachment) && attachment.exitCode === 0 && exitCode === 0;
+		if (!attachmentComplete)
+			throw new Error(
+				"Attached streams or Docker start failed; exit alone is insufficient",
+			);
+		await current();
+		if (
+			(await inspectInput(options, () => {
+				if (controller.signal.aborted) throw new Error("Interrupted");
+			})) !== inputVersion
+		)
+			throw new Error("Immutable input snapshot identity changed after execution");
+	} catch (error) {
+		if (!controller.signal.aborted)
+			interrupt(
+				"failed",
+				error instanceof Error ? error.message : "Docker job failed",
+			);
+	} finally {
+		clearTimeout(timer);
+		options.signal?.removeEventListener("abort", abort);
+		await clean();
+	}
+	let publicationFailed = false;
+	try {
+		await assertEvidence();
+	} catch {
+		publicationFailed = true;
+		interrupt("failed", "Evidence directory custody failed");
+	}
+	const unavailable = (path: string): GoalDockerStreamEvidence =>
+		Object.freeze({
+			path,
+			bytes: 0,
+			observedBytes: 0,
+			sha256: null,
+			complete: false,
+			overflow: false,
+			truncated: true,
+			failure: "Evidence file was not created",
+		});
+	const complete =
+		attachmentComplete && interrupted === null && !publicationFailed;
+	const stdoutEvidence = stdout
+		? await stdout.seal(complete)
+		: unavailable(join(options.evidenceRoot, "stdout.bin"));
+	const stderrEvidence = stderr
+		? await stderr.seal(complete)
+		: unavailable(join(options.evidenceRoot, "stderr.bin"));
+	if (stdoutEvidence.failure || stderrEvidence.failure) {
+		publicationFailed = true;
+		interrupt("failed", "Attached output evidence publication failed");
+	}
+	for (const stream of [stdout, stderr]) {
+		try {
+			stream?.close();
+		} catch {
+			publicationFailed = true;
+			interrupt("failed", "Evidence descriptor close failed");
+		}
+	}
+	const settled =
+		!localUncertain &&
+		(cleanup.status === "removed" || cleanup.status === "not-created");
+	const result = (): GoalDockerJobResult =>
+		Object.freeze({
+			schema: "goal-docker-job-v1",
+			status: interrupted ?? (settled ? "completed" : "failed"),
+			imageId: options.imageId,
+			manifestSha256: options.expectedManifestSha256,
+			entryPath: options.entryPath,
+			containerName: name,
+			containerId: id,
+			started,
+			exitCode,
+			oomKilled,
+			durationMs: Math.ceil(performance.now() - start),
+			cleanup: Object.freeze(cleanup),
+			settled,
+			evidenceStatus: publicationFailed ? "failed" : "sealed",
+			stdout: stdoutEvidence,
+			stderr: stderrEvidence,
+			errors: Object.freeze([...errors]),
+		});
+	if (publicationFailed) return result();
+	try {
+		await assertEvidence();
+		const receipt = await open(
+			join(options.evidenceRoot, "receipt.json"),
+			constants.O_WRONLY |
+				constants.O_CREAT |
+				constants.O_EXCL |
+				constants.O_NOFOLLOW,
+			0o600,
+		);
+		try {
+			await assertEvidence();
+			// Seal directories before writing the final receipt through its held descriptor.
+			await chmod(config, 0o500);
+			await chmod(options.evidenceRoot, 0o500);
+			const final = result();
+			await receipt.writeFile(JSON.stringify(final));
+			await receipt.chmod(0o400);
+			await receipt.sync();
+			return final;
+		} finally {
+			await receipt.close();
+		}
+	} catch {
+		publicationFailed = true;
+		interrupt("failed", "Evidence receipt or directory sealing failed");
+		return result();
+	}
+}

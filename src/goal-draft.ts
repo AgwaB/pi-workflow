@@ -4,8 +4,9 @@
  * it into a Goal definition. The draft has no authority: a Goal still starts
  * only when the person picks "Run this Goal" in the consent dialog.
  */
-import type { GoalWorkflowSpec } from "./types.js";
+import type { GoalWorkflowEffect, GoalWorkflowSpec } from "./types.js";
 import { parseGoalWorkflowSpec } from "./goal-workflow-schema.js";
+import { GOAL_EXECUTION_TOOL_PARAMETERS, parseGoalExecutionAuthority, type GoalExecutionAuthority } from "./goal-execution-policy.js";
 
 export const GOAL_DRAFT_TOOL = "workflow_goal_draft" as const;
 export const GOAL_CONTROL_TOOL = "workflow_goal_control" as const;
@@ -73,6 +74,7 @@ export const GOAL_DRAFT_TOOL_PARAMETERS = {
 			items: { type: "string" },
 			description: "Exact files the Goal must never change (for example the tests a check runs). Files a command check names are protected automatically.",
 		},
+		execution: GOAL_EXECUTION_TOOL_PARAMETERS,
 		applyToFiles: {
 			type: "boolean",
 			description: "Copy the checked changes into the user's files when the Goal succeeds. Default: true when changes are allowed.",
@@ -102,6 +104,7 @@ export interface GoalDraft {
 	changes?: string[];
 	references?: string[];
 	protect?: string[];
+	execution?: GoalExecutionAuthority;
 	applyToFiles?: boolean;
 	maxTries?: number;
 	maxRequests?: number;
@@ -260,11 +263,18 @@ export function goalDefinitionFromDraft(value: unknown, pathKind: (path: string)
 	if (draft.applyToFiles !== undefined && typeof draft.applyToFiles !== "boolean")
 		throw new GoalDraftError("applyToFiles must be true or false.");
 	const apply = changes.length > 0 && draft.applyToFiles !== false;
-	const effects = !changes.length
-		? ["read", "verify", "workflow-create"] as const
+	const effects: GoalWorkflowEffect[] = !changes.length
+		? ["read", "verify", "workflow-create"]
 		: apply
-			? ["read", "candidate-write", "verify", "origin-apply", "workflow-create"] as const
-			: ["read", "candidate-write", "verify", "workflow-create"] as const;
+			? ["read", "candidate-write", "verify", "origin-apply", "workflow-create"]
+			: ["read", "candidate-write", "verify", "workflow-create"];
+	let execution: GoalExecutionAuthority | undefined;
+	if (draft.execution !== undefined) {
+		try { execution = parseGoalExecutionAuthority(draft.execution, changes); }
+		catch (error) { throw new GoalDraftError(error instanceof Error ? error.message : "Invalid execution authority."); }
+		if (!changes.length) throw new GoalDraftError("Execution requires exact admitted plan, runner and test candidate files.");
+		effects.push("execute-offline", "request-benchmark");
+	}
 	const generations = positiveInteger(draft.maxTries, "maxTries", 100) ?? GOAL_DRAFT_DEFAULTS.generations;
 	const requests = positiveInteger(draft.maxRequests, "maxRequests") ?? GOAL_DRAFT_DEFAULTS.requests;
 	if (draft.maxCostUsd !== undefined) {
@@ -281,7 +291,8 @@ export function goalDefinitionFromDraft(value: unknown, pathKind: (path: string)
 			objective: draft.objective.trim(),
 			criteria: checks.map((verifier, index) => ({ id: index === 0 ? "done" : `done-${index + 1}`, verifier })),
 			authority: { allowedPaths: changes, ...(draft.references !== undefined ? { referencePaths: references } : {}),
-				protectedPaths: protect, allowedEffects: [...effects] },
+				protectedPaths: protect, allowedEffects: [...effects],
+				...(execution ? { execution } : {}) },
 			nesting: { maxDepth: 3 },
 			limits: { requests, generations },
 		},

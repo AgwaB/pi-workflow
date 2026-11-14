@@ -4521,6 +4521,8 @@ function previewWorkflowGoalProfileExceptionForState(
  */
 export async function assertGoalScopeObservableBeforeConsent(cwd: string, definition: GoalWorkflowSpec): Promise<GoalReferenceManifest | undefined> {
   const authority = definition.goal.authority;
+  if (authority.execution)
+    throw new Error("Goal execution host integration is not available; no execution consent or run can be issued");
   const repository = await lstat(join(cwd, ".git")).then(() => "git" as const, (error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
     return "nonGit" as const;
@@ -7202,6 +7204,8 @@ export async function prepareWorkflowGoalPolicy(input: PolicyPreparation): Promi
   const policy = input.policy.goal;
   if (!policy || input.policy.kind !== "goal" || workflowDefinitionFingerprint(policy.definition) !== policy.definitionFingerprint)
     throw new Error("Goal policy definition binding changed");
+  if (policy.definition.goal.authority.execution)
+    throw new Error("Goal execution host integration is not available; no execution admission can be issued");
   await input.assertCurrent();
   const derived = derivedGoalInputs.get(input);
   if (derived) {
@@ -7217,6 +7221,8 @@ export async function prepareWorkflowGoalPolicy(input: PolicyPreparation): Promi
     const definition = parseGoalWorkflowSpec(policy.definition);
     if (definition.goal.authority.referencePaths?.length)
       throw new Error("Goal derived references are unsupported before consent");
+    if (definition.goal.authority.execution)
+      throw new Error("Goal derived execution is unsupported before consent");
     const profile = freezeData({ ...root.preview.profile, templateFingerprint: policy.definitionFingerprint });
     const prepared = Object.freeze({ [policyAdmissionBrand]: true as const });
     preparedPolicies.set(prepared, { runtime: input.host.runtime, binding: policyPreparationBinding(input),
@@ -7420,6 +7426,8 @@ export async function prepareWorkflowGoalPolicy(input: PolicyPreparation): Promi
           throw new Error(
             `${boundary}: reference-bearing derived Goals are unsupported`,
           );
+        if (childAuthority.execution)
+          throw new Error(`${boundary}: execution-bearing derived Goals are unsupported`);
         if (
           childAuthority.allowedPaths.some(path => !parentAuthority.allowedPaths.includes(path)))
           throw new Error(`${boundary}: allowedPaths widen the immutable parent scope`);
@@ -7512,6 +7520,8 @@ export async function prepareWorkflowGoalPolicy(input: PolicyPreparation): Promi
           throw new Error(
             `${boundary}: reference-bearing derived Goals are unsupported`,
           );
+        if (childAuthority.execution)
+          throw new Error(`${boundary}: execution-bearing derived Goals are unsupported`);
         if (rootRemainingDepth - 1 < 1)
           throw new Error(`${boundary}: maxDepth exhausted`);
         // The original workspace grants exact manifest paths, not directory prefixes.

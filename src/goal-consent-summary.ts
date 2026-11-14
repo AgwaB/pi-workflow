@@ -4,6 +4,7 @@
  * to. Long summaries scroll in the same dialog; authority is never omitted.
  */
 import { sliceByColumn, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { parseGoalExecutionAuthority, type GoalExecutionAuthority } from "./goal-execution-policy.js";
 
 const LINE_WIDTH = 160;
 const MIN_WIDTH = 60;
@@ -68,6 +69,8 @@ const EFFECT_LABELS: Record<string, string> = {
 	verify: "verify",
 	"origin-apply": "apply verified changes to your working tree",
 	"workflow-create": "run declared child workflows",
+	"execute-offline": "run fixed offline Python jobs in a restricted container",
+	"request-benchmark": "ask you for a separate exact paid-trial approval",
 };
 
 /** Plain-language effects; running child workflows is listed only when some are declared. */
@@ -166,6 +169,11 @@ function executionConsent(preview: unknown): string {
 	const protectedPaths = Array.isArray(authority.protectedPaths) ? authority.protectedPaths.map(String) : [];
 	const effects = Array.isArray(authority.allowedEffects) ? authority.allowedEffects.map(String) : [];
 	const writes = effects.includes("candidate-write");
+	let execution: GoalExecutionAuthority | undefined;
+	if (Object.hasOwn(authority, "execution")) {
+		try { execution = parseGoalExecutionAuthority(authority.execution, allowed); }
+		catch { return "This Goal's execution authority could not be summarized. Cancel and check the definition."; }
+	}
 	const references = Array.isArray(authority.referencePaths)
 		? authority.referencePaths.map(String)
 		: [];
@@ -180,6 +188,16 @@ function executionConsent(preview: unknown): string {
 	if (protectedPaths.length) lines.push("  What it never changes", ...pathLines(protectedPaths, "Nothing listed"),
 			...bullet("Protection alone does not permit reading content."),
 		);
+	if (execution) {
+		const limit = execution.limits;
+		lines.push("", "  Restricted execution",
+			...bullet(`Installed image: ${execution.imageId}`),
+			...bullet(`Plan: ${execution.planPath}; Python runner: ${execution.runnerPath}; offline check: ${execution.offlineTestPath}.`),
+			...bullet("Copied, consent-bound inputs only. No host shell, host credentials or Docker socket in the container; no container network. No image pull."),
+			...bullet(`Up to ${limit.jobs} jobs, ${timeLimit(limit.jobTimeoutMs)} each; ${limit.memoryMiB} MiB memory, ${limit.pids} processes, ${limit.scratchMiB} MiB temporary space; input ${limit.inputBytes} bytes, output ${limit.outputBytes} bytes.`),
+			...bullet(`Campaign ceilings: ${limit.campaignRequests} requests, ${limit.outputTokensPerRequest} output tokens per request, concurrency ${limit.campaignConcurrency}, ${limit.trials} trials. These do not increase the whole Goal's limits.`),
+			...bullet("This is NOT approval to spend on trials. Before any paid request, Pi must freeze and show the exact experiment, models, settings, inputs, request/token counts and estimated cost risk, then wait for your separate decision. Changed inputs or pause/cancel revoke that decision."));
+	}
 	lines.push("", "  When it succeeds");
 	if (!writes) lines.push(...bullet("Nothing is written; it only reads and checks."));
 	else if (effects.includes("origin-apply"))
@@ -199,7 +217,9 @@ function executionConsent(preview: unknown): string {
 	if (defaults.fast === "on") lines.push(...bullet("Fast: every request asks for priority processing (costs more).", 2));
 	const exclusions = Array.isArray(preview.exclusions) ? preview.exclusions.map(String) : [];
 	if (exclusions.includes("deployment") || exclusions.includes("credentials"))
-		lines.push(...bullet("Publishing, deployment and credential access are not authorised. Only command checks run in a sandbox."));
+		lines.push(...bullet(execution
+			? "Publishing and deployment are not authorised. Workers never receive credentials. Only the original host may access a qualified paid transport's credentials, after your separate exact approval."
+			: "Publishing, deployment and credential access are not authorised. Only command checks run in a sandbox."));
 	lines.push("", "  Models", ...modelLines(preview.profile));
 	if (isRecord(preview.recovery)) {
 		const recovery = preview.recovery;
@@ -211,7 +231,9 @@ function executionConsent(preview: unknown): string {
 				: text(recovery.candidateNotCarried) ? `Starts from your current files (${oneLine(text(recovery.candidateNotCarried))}).`
 					: "Starts from your current files.", 2));
 	}
-	lines.push("", ...para("Once started, it keeps working without asking again until the checks pass or a limit is reached.", "  ", 2));
+	lines.push("", ...para(execution
+		? "It keeps working within these limits, but stops for your separate exact approval before any paid trial. You can pause or cancel."
+		: "Once started, it keeps working without asking again until the checks pass or a limit is reached.", "  ", 2));
 	return lines.join("\n");
 }
 
