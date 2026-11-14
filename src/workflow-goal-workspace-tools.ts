@@ -1508,6 +1508,11 @@ async function exchange(channel: GoalCandidateToolChannel, data: object, signal?
   return await exchangeGoalAuthenticatedLocalChannel(channel, data as Record<string, unknown>, signal) as Result;
 }
 
+/** Preparation is not current yet; no physical dispatch or token consumption occurred. */
+export class GoalRequestLedgerPending extends Error {
+  constructor() { super("Goal request ledger update pending; dispatch is not current"); }
+}
+
 /** Live root custody owns this ledger. Disk records are evidence, never a resume issuer. */
 export function createGoalRequestBudget(limit: number | undefined) {
   if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) throw new Error("Invalid Goal request cap");
@@ -1515,7 +1520,13 @@ export function createGoalRequestBudget(limit: number | undefined) {
     owned: boolean; phase: "reserved" | "released" | "settling" | "settled" | "unknown";
     nativeReadWitness?: GoalNativeReadWitness; nativeSettlementChannel?: symbol }>();
   const disconnected = new WeakSet<GoalAuthenticatedLocalPeer>();
-  let poisoned = false, queue: Promise<void> = Promise.resolve(), queueGeneration = 0;
+  let poisoned = false, queue: Promise<void> = Promise.resolve(), queueGeneration = 0, settledGeneration = 0;
+  const trackOperation = (operation: Promise<void>) => {
+    const generation = ++queueGeneration;
+    queue = operation;
+    const settled = () => { settledGeneration = generation; };
+    void operation.then(settled, settled);
+  };
   // Graceful pause: while held, a new reservation gets no answer (the requester
   // waits instead of failing) until the hold ends or its channel stops.
   let hold: { active: boolean; denied: boolean; waiting: Set<{ since: number }> } | undefined;
@@ -1561,6 +1572,12 @@ export function createGoalRequestBudget(limit: number | undefined) {
       assertLive();
       if (poisoned) throw new Error("Goal request outcome UNKNOWN");
       assertLive();
+    },
+    /** Final host-effect guard, AFTER its async barrier and directly before send. */
+    assertStableLaunchCurrent(assertLive: () => void = () => undefined): void {
+      assertLive();
+      if (poisoned) throw new Error("Goal request outcome UNKNOWN");
+      if (settledGeneration !== queueGeneration) throw new GoalRequestLedgerPending();
     },
     async assertRequestLaunchAdmissible(assertLive: () => void = () => undefined): Promise<void> {
       // Operations can enter the serialized ledger while an older generation is
@@ -1616,7 +1633,7 @@ export function createGoalRequestBudget(limit: number | undefined) {
             commitment: record.commitment, authority: record.authority, phase: "unknown" });
         }
       });
-      queueGeneration += 1; queue = operation; void operation.catch(() => undefined);
+      trackOperation(operation);
       return operation;
     },
     async operate(input: { id: string; commitment: string; action: string; evidenceRoot: string;
@@ -1711,9 +1728,7 @@ export function createGoalRequestBudget(limit: number | undefined) {
         if (record.phase === "unknown")
           return poison(new Error("Goal request outcome UNKNOWN"), false);
       });
-      queueGeneration += 1;
-      queue = operation;
-      void operation.catch(() => undefined);
+      trackOperation(operation);
       // A reservation refused before it was recorded stops counting as in flight.
       void operation.finally(() => { if (admitted) { admitted = false; admitting--; } }).catch(() => undefined);
       return operation;
@@ -1769,9 +1784,7 @@ export function createGoalRequestBudget(limit: number | undefined) {
           return poison(new Error("Goal request connection lost during settlement publication"), true);
         record.phase = "settled";
       });
-      queueGeneration += 1;
-      queue = operation;
-      void operation.catch(() => undefined);
+      trackOperation(operation);
       return operation;
     },
   };
