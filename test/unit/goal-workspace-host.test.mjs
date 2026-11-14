@@ -2613,7 +2613,7 @@ test("native model-input witness matches original single, batched, and absent AC
     batches.push({ id, params: nextBatchParams, result });
     if (result.details.status === "ok") break;
     assert.equal(result.details.status, "partial");
-    assert.ok(["page-limit", "aggregate-limit"].includes(result.details.stopReason));
+    assert.ok(["page-limit", "aggregate-limit", "time-budget"].includes(result.details.stopReason));
     nextBatchParams = { path: "batch.txt", cursor: result.details.nextCursor, maxPages: 32 };
   }
   const absent = await fixture.read.execute("native-absent", absentParams);
@@ -2846,7 +2846,7 @@ test("native request wrapper denies unmatched reads pre-provider and allows ACKe
   const partial = await source.read.execute("native-partial-progress", params);
   assert.equal(partial.details.status, "partial");
   assert.equal(partial.details.eof, false);
-  assert.ok(["page-limit", "aggregate-limit"].includes(partial.details.stopReason));
+  assert.ok(["page-limit", "aggregate-limit", "time-budget"].includes(partial.details.stopReason));
   const allowed = await nativeRequestWrapperFixture(t, root, allowedName);
   const allowedEvents = await allowed.run({
     messages: nativeReadTurn("native-partial-progress", params, partial),
