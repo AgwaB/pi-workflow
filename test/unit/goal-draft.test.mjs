@@ -122,22 +122,25 @@ const draft = { name: "fix-csv", objective: "Make the CSV tests pass.", request:
   checks: [{ kind: "human", statement: "The parser output looks right" }], changes: ["src/csv.mjs"] };
 const text = result => result.content.map(part => part.text).join("\n");
 
-test("/workflow goal create hands the request to the session model instead of asking fixed questions", async t => {
+test("bare /workflow goal and create hand the conversation to the model without fixed questions or launch", async t => {
   const cwd = await project(t);
-  const { commands, sent } = surface();
-  const notices = [];
-  await commands.get("workflow").handler("goal create make the csv tests pass", tuiContext(cwd, {
-    input: async () => { throw new Error("no fixed question"); },
-    select: async () => { throw new Error("no fixed question"); },
-    notify(message) { notices.push(message); },
-  }));
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].message.customType, "workflow-goal-draft");
-  assert.equal(sent[0].message.display, false);
-  assert.match(sent[0].message.content, /this as a Goal: make the csv tests pass/);
-  assert.deepEqual(sent[0].options, { triggerTurn: true, deliverAs: "followUp" });
-  assert.match(notices.join("\n"), /It will ask you to confirm before anything runs/);
-  assert.deepEqual(await readdir(cwd), ["src", "test"], "nothing is saved or started by the command itself");
+  for (const [args, content] of [["goal", /what they asked for in this conversation/],
+    ["goal ", /what they asked for in this conversation/], ["goal create make the csv tests pass", /this as a Goal: make the csv tests pass/]]) {
+    const { commands, sent } = surface();
+    const notices = [];
+    await commands.get("workflow").handler(args, tuiContext(cwd, {
+      input: async () => { throw new Error("no fixed question"); },
+      select: async () => { throw new Error("no fixed question"); },
+      notify(message) { notices.push(message); },
+    }));
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].message.customType, "workflow-goal-draft");
+    assert.equal(sent[0].message.display, false);
+    assert.match(sent[0].message.content, content);
+    assert.deepEqual(sent[0].options, { triggerTurn: true, deliverAs: "followUp" });
+    assert.match(notices.join("\n"), /It will ask you to confirm before anything runs/);
+    assert.deepEqual(await readdir(cwd), ["src", "test"], "nothing is saved or started by the command itself");
+  }
 });
 
 test("the draft tool saves the draft and asks once: Run, Change something or Cancel", async t => {

@@ -2,12 +2,18 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { workflowArgumentCompletions } from "../../.tmp/unit/extension.js";
 
-test("/workflow goal suggests its subcommands and saved definitions to run", () => {
+test("/workflow goal starts from the conversation without a subcommand menu stealing Enter", () => {
+  for (const typed of ["goal", "goal ", "goal   "])
+    assert.equal(workflowArgumentCompletions(typed, [{ name: "csv-parser" }]), undefined,
+      `${JSON.stringify(typed)} must submit directly, not select from twelve commands`);
+});
+
+test("explicit Goal command prefixes still suggest every command and saved definition", () => {
   const workflows = [{ name: "csv-parser" }, { name: "deep-review" }];
-  const all = workflowArgumentCompletions("goal ", workflows)?.map(item => item.value);
-  assert.deepEqual(all, ["goal create", "goal run", "goal status", "goal list", "goal pause", "goal resume",
-    "goal recover", "goal judge", "goal cancel", "goal help", "goal criteria", "goal evidence"],
-    "everyday commands first, JSON troubleshooting last; profile is not offered");
+  for (const action of ["create", "run", "status", "list", "pause", "resume", "recover", "judge", "cancel", "help", "criteria", "evidence"])
+    assert.ok(workflowArgumentCompletions(`goal ${action.slice(0, -1)}`, workflows)?.some(item => item.value === `goal ${action}`),
+      `${action} remains available when its prefix is deliberately typed`);
+  assert.match(workflowArgumentCompletions("goal creat", workflows)[0].description, /Prepare a Goal from this conversation/);
   assert.deepEqual(workflowArgumentCompletions("goal re", workflows)?.map(item => item.value), ["goal resume", "goal recover"]);
   assert.match(workflowArgumentCompletions("goal rec", workflows)[0].description, /Continue a stopped or failed Goal/);
   assert.deepEqual(workflowArgumentCompletions("goal run ", workflows)?.map(item => item.value),
