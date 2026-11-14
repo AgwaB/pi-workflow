@@ -846,13 +846,11 @@ export async function openGoalCandidateToolChannel(input: {
         validate();
         const before = await input.workspace.inspectCandidate();
         await check(operation);
-        const file = data.tool === GOAL_CANDIDATE_TOOLS[0]
-              ? await resolveGoalWorkspaceReadableSource(
-                  input.workspace,
-                  params.path,
-                )
-              : before.files.find((value ) => value.path === params.path);
-          await check(operation);
+        const referenceRead = data.tool === GOAL_CANDIDATE_TOOLS[0] && !input.workspace.baseline.scope.includes(params.path);
+        const file = referenceRead
+          ? await resolveGoalWorkspaceReadableSource(input.workspace, params.path)
+          : before.files.find(value => value.path === params.path);
+        if (referenceRead) await check(operation);
         if (!file) throw new Error("Goal candidate omitted admitted path");
         const action = params.operation ?? "replace";
         if (data.tool === GOAL_CANDIDATE_TOOLS[1] && (action === "replace" || action === "begin") &&

@@ -149,6 +149,14 @@ export function parseGoalReferenceManifest(
 			throw new Error("Goal reference byte/line census mismatch");
 	return data;
 }
+/** Stable verifier guidance/reconstruction: sorted W, then sorted R. Not a read grant. */
+export function goalReadablePaths(authority: {
+	readonly allowedPaths: readonly string[];
+	readonly referencePaths?: readonly string[];
+}): string[] {
+	return [...authority.allowedPaths].sort().concat([...(authority.referencePaths ?? [])].sort());
+}
+
 /** Check exact file sets together; only the same exact R/P entry may coincide. */
 export function assertGoalWorkspacePathSets(
 	scope: readonly string[],

@@ -1078,16 +1078,15 @@ export async function resolveGoalWorkspaceReadableSource(
 	const reference =
 		handle.baseline.referenceManifest?.files.some((file) => file.path === path) ??
 		false;
-	if (!handle.baseline.scope.includes(path) && !reference)
-		throw new Error("Goal readable source outside admitted scope");
-	if (handle.resolveReadableSource) return handle.resolveReadableSource(path);
-	if (reference)
+	if (handle.baseline.scope.includes(path)) {
+		const file = (await handle.inspectCandidate()).files.find(file => file.path === path);
+		if (!file) throw new Error("Goal readable candidate unavailable");
+		return file;
+	}
+	if (!reference) throw new Error("Goal readable source outside admitted scope");
+	if (!handle.resolveReadableSource)
 		throw new Error("Goal reference original host resolver unavailable");
-	const file = (await handle.inspectCandidate()).files.find(
-		(file) => file.path === path,
-	);
-	if (!file) throw new Error("Goal readable candidate unavailable");
-	return file;
+	return handle.resolveReadableSource(path);
 }
 
 function assertLiveHandle(value: GoalWorkspaceHostHandle): void {
@@ -2826,8 +2825,11 @@ function physicalOriginId(identity: PhysicalIdentity): string {
 }
 
 function pathsOverlap(left: string, right: string): boolean {
-	const rel = relative(left, right);
-	const reverse = relative(right, left);
+	// Admission is conservative across filesystems, like the exact path-set
+	// checker: a case alias cannot bypass a physical control-root exclusion.
+	const foldedLeft = left.toLowerCase(), foldedRight = right.toLowerCase();
+	const rel = relative(foldedLeft, foldedRight);
+	const reverse = relative(foldedRight, foldedLeft);
 	return (
 		rel === "" ||
 		(!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`)) ||

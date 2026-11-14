@@ -169,9 +169,12 @@ async function copyTree(source: string, target: string,
 	budget: { files: number; bytes: number; maxFiles: number; maxBytes: number }, top = true,
 	references: readonly string[] = [],
 	prefix = "",
+	checkPreparation?: () => void,
 ): Promise<void> {
+	checkPreparation?.();
 	await mkdir(target, { recursive: true });
 	for (const entry of await readdir(source, { withFileTypes: true })) {
+		checkPreparation?.();
 		// Repository metadata and workflow run state are not part of the tree under test.
 		if (top && (entry.name === ".git" || entry.name === ".pi")) continue;
 		const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
@@ -184,13 +187,14 @@ async function copyTree(source: string, target: string,
 			continue;
 		}
 		if (entry.isSymbolicLink()) { await symlink(await readlink(from), to); continue; }
-		if (entry.isDirectory()) { await copyTree(from, to, budget, false, references, relativePath); continue; }
+		if (entry.isDirectory()) { await copyTree(from, to, budget, false, references, relativePath, checkPreparation); continue; }
 		if (!entry.isFile()) continue;
 		const info = await lstat(from);
 		budget.files += 1; budget.bytes += info.size;
 		if (budget.files > budget.maxFiles || budget.bytes > budget.maxBytes)
 			throw new Error("Goal command verifier workspace is too large to copy");
 		await copyFile(from, to);
+		checkPreparation?.();
 		await chmod(to, info.mode & 0o777);
 	}
 }
@@ -262,17 +266,26 @@ export async function runGoalCommandVerifier(input: {
 	try {
 		const work = join(root, "work");
 		const references = input.workspace.baseline?.referenceManifest?.files ?? [];
+		// A separate preparation cap preserves the authored command's full run
+		// deadline while bounding dense/large reference-copy work before launch.
+		const preparationDeadline = performance.now() + (input.config.timeoutMs ?? GOAL_COMMAND_DEFAULT_TIMEOUT_MS);
+		const checkPreparation = references.length ? () => {
+			input.signal?.throwIfAborted();
+			if (performance.now() >= preparationDeadline)
+				throw new Error("Goal command reference preparation timed out; command was not run");
+		} : undefined;
 		if (references.length && !input.workspace.readReferencePage)
 			throw new Error("Goal command reference original host observer unavailable");
 		const copyBudget = { files: references.length, bytes: references.reduce((sum, file) => sum + file.bytes, 0),
 			maxFiles: input.copyLimits?.files ?? MAX_COPY_FILES, maxBytes: input.copyLimits?.bytes ?? MAX_COPY_BYTES };
 		if (copyBudget.files > copyBudget.maxFiles || copyBudget.bytes > copyBudget.maxBytes)
 			throw new Error("Goal command verifier workspace is too large to copy");
-		await copyTree(await realpath(input.originRoot), work, copyBudget, true, references.map((file) => file.path));
+		await copyTree(await realpath(input.originRoot), work, copyBudget, true, references.map((file) => file.path), "", checkPreparation);
 		const candidate = await input.workspace.inspectCandidate();
 		if (input.expectedCandidateHash !== undefined && goalHash(candidate) !== input.expectedCandidateHash)
 			throw new Error("Goal candidate changed before command verification");
 		for (const file of candidate.files) {
+			checkPreparation?.();
 			goalWorkspacePathCheck(file.path);
 			const target = join(work, ...file.path.split("/"));
 			await assertRealDirectoryPath(work, file.path);
@@ -287,6 +300,7 @@ export async function runGoalCommandVerifier(input: {
 		}
 		const protectedCopies: string[] = [];
 		for (const reference of references) {
+			checkPreparation?.();
 			const target = join(work, ...reference.path.split("/"));
 			await assertRealDirectoryPath(work, reference.path);
 			await mkdir(dirname(target), { recursive: true });
@@ -304,10 +318,14 @@ export async function runGoalCommandVerifier(input: {
 					cursor: string | undefined;
 				for (;;) {
 					input.signal?.throwIfAborted();
+					checkPreparation?.();
 					const page = await input.workspace.readReferencePage!(reference.path, cursor);
+					checkPreparation?.();
 					const content = Buffer.from(page.page.content, page.page.encoding);
 					hash.update(content);
 					bytes += content.length;
+					if (bytes > reference.bytes)
+						throw new Error("Goal command reference copy exceeds consent-bound bytes");
 					await destination.writeFile(content);
 					if (page.page.eof) break;
 					if (!page.page.nextCursor || !content.length)
@@ -346,6 +364,7 @@ export async function runGoalCommandVerifier(input: {
 		// A stop during copy/overlay must not start the command.
 		input.signal?.throwIfAborted();
 		const started = Date.now();
+		checkPreparation?.();
 		const outcome = await new Promise<{ exitCode: number | null; signal: string | null; timedOut: boolean;
 			stdout: string; stderr: string }>((resolve, reject) => {
 			if (input.signal?.aborted) { reject(input.signal.reason); return; }

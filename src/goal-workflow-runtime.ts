@@ -44,7 +44,7 @@ import { hashDynamicRequest, readDynamicEvents } from "./dynamic-events.js";
 import { createWorkflowStopSignal, throwIfWorkflowStopRequested } from "./workflow-stop.js";
 import { workflowTaskAttemptIdentity, workflowTaskSessionId } from "./launch-session.js";
 import { attemptEndedOnItsOwnWhileStopping, attemptObservedFailing } from "./observed-attempt-ends.js";
-import { goalWorkspacePathCheck, type GoalReferenceManifest,
+import { goalWorkspacePathCheck, goalReadablePaths, type GoalReferenceManifest,
   type GoalWorkspacePath } from "./goal-workspace.js";
 import { buildForeachGeneratedTasks, nextTaskRecordIndex } from "./engine-run-graph.js";
 import type { WorkflowRunRecord, WorkflowTaskRunRecord } from "./types.js";
@@ -8094,7 +8094,10 @@ async function captureWorkflowGoalVerifierSourceEvidence(input: PolicyPreparatio
         workflowDefinitionFingerprint(controlledFiles) !== workflowDefinitionFingerprint(expectedCandidate))
       throw new Error("Goal verifier host candidate source inventory changed");
   }
-  const pathGuidance = JSON.stringify(expected.map((file) => file.path));
+  const readablePaths = goalReadablePaths(engine.preview.definition.goal.authority);
+  if (goalHash(expected.map(file => file.path)) !== goalHash(readablePaths))
+    throw new Error("Goal verifier readable source inventory changed");
+  const pathGuidance = JSON.stringify(readablePaths);
   if (Buffer.byteLength(pathGuidance, "utf8") > 12 * 1024)
     throw new Error("Goal verifier original producer source guidance exceeds the bounded prompt");
   return Object.freeze({ producer, producerKey: key, producerRunId: producer.run.runId,

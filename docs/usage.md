@@ -207,7 +207,11 @@ hosts) the Goal is refused before consent. Requires `candidate-write` and
 directories. Optional `authority.referencePaths` lists exact existing read-only
 inputs and requires the `read` effect; it is separate from `allowedPaths` and
 `protectedPaths`. The command copy uses the consent-bound reference bytes and
-prevents modifying those references or moving their ancestors. Reference-only
+prevents modifying those references or moving their ancestors. Reference copy
+preparation has a separate bound equal to the authored command timeout; it does
+not consume or extend the command's own execution deadline. Oversized, stale or
+preparation-timeout inputs refuse to launch the command rather than produce a
+verdict. Reference-only
 Goals need no writable paths; they use result checks, not command criteria.
 Standalone or embedded derived Goal definitions with references are refused
 before consent; admitted source-aware artifact-graph stages retain the root's

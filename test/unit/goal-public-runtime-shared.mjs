@@ -2997,7 +2997,7 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
     ? `${"a".repeat(4096)}${"b".repeat(4096)}`
     : nativeReadonlyResearch ? "correct" : "original";
   const rubricSecondSource = "b".repeat(261_593);
-  const referencePath = "notes/reference.md";
+  const referencePath = "0-notes/reference.md";
   const referenceBytes = Buffer.from("Read-only reference: retain the original source and seals.\n");
   const expectedRubricCandidateSource = generation =>
     rubricReplan && generation === 0 ? "wrong" : "correct";
@@ -3010,7 +3010,7 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
   if (rubric && !childRubric) await writeFile(join(cwd, "b.txt"), rubricSecondSource);
   await writeFile(join(cwd, "protected.txt"), "protected");
   if (codingReferenceGoal) {
-    await mkdir(join(cwd, "notes"));
+    await mkdir(join(cwd, dirname(referencePath)));
     await writeFile(join(cwd, referencePath), referenceBytes, { mode: 0o444 });
   } else if (referenceGoal) {
     await fsPromises.chmod(join(cwd, "a.txt"), 0o444);
@@ -3206,7 +3206,7 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
       `()=>fs.chmodSync(${JSON.stringify(referencePath)},0o644),` +
       `()=>fs.writeFileSync(${JSON.stringify(referencePath)},'escape'),` +
       `()=>fs.unlinkSync(${JSON.stringify(referencePath)}),` +
-      "()=>fs.renameSync('notes','notes-moved')])" +
+      `()=>fs.renameSync(${JSON.stringify(dirname(referencePath))},'notes-moved')])` +
       "assert.throws(action,e=>['EPERM','EACCES'].includes(e.code));" + referenceCommand[2];
     const drafted = goalDefinitionFromDraft({
       name: definition.name, objective: definition.goal.objective,

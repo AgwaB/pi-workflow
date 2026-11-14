@@ -270,6 +270,17 @@ test("host command verification reads captured references after the producer ret
   assert.equal(result.exitCode, 0, result.stderrTail);
 });
 
+test("reference preparation has its own bounded deadline before command execution", sandboxed, async t => {
+  const f = await referenceCommandFixture(t);
+  const delayed = { ...f.workspace, async readReferencePage(path, cursor) {
+    await new Promise(resolve => setTimeout(resolve, 1100));
+    return f.workspace.readReferencePage(path, cursor);
+  } };
+  await assert.rejects(runGoalCommandVerifier({ originRoot: f.origin, workspace: delayed,
+    config: { timeoutMs: 1000, argv: [process.execPath, "-e", "throw Error('must not launch')"] } }),
+    { message: "Goal command reference preparation timed out; command was not run" });
+});
+
 test("captured reference copies count toward the existing verifier copy budget", sandboxed, async t => {
   const f = await referenceCommandFixture(t);
   const copiedBytes = (await readFile(join(f.origin, "src/sum.mjs"))).length +

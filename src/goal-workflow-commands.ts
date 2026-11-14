@@ -16,6 +16,7 @@ import { hashDynamicRequest, parseDynamicEventsText } from "./dynamic-events.js"
 import { goalCommandVerdict, isGoalCommandVerification } from "./goal-command-verifier.js";
 import { readWorkflowGoalRecoveredBy } from "./goal-workflow-recovery.js";
 import { goalHash, goalWorkflowJson } from "./goal-json.js";
+import { goalReadablePaths } from "./goal-workspace.js";
 import { parseGoalProfileCaptureRevisionHistory, parseGoalProfileScope } from "./goal-profile.js";
 import { readSimpleJsonPath } from "./workflow-runtime.js";
 import { readPublishedWorkflowGoalPolicyControl } from "./goal-workflow-evidence.js";
@@ -219,7 +220,7 @@ function canonicalVerifierPrompt(snapshot: Record<string, unknown>, value: unkno
       throw new Error("Ordinary Goal exact verifier source/launch identity mismatch");
     if (admittedPaths.length === 0 ||
         admittedPaths.some(path => typeof path !== "string") ||
-        goalHash(admittedPaths) !== goalHash([...admittedPaths].sort()))
+        new Set(admittedPaths).size !== admittedPaths.length)
       throw new Error("Ordinary Goal exact verifier source/launch identity mismatch");
     sourceInstruction = `Independently inspect the original live source only through goal_candidate_read. Required paths: ${JSON.stringify(admittedPaths)}. Start every required path with cursor:"", follow each returned nextCursor exactly through EOF, and do not rely on producer/global handoff or claimed hashes.`;
   }
@@ -501,7 +502,7 @@ export async function readOrdinaryWorkflowGoal(cwd: string, action: string, run:
         (task.goalRoot && task.goalRoot.definitionFingerprint !== policy.goal.definitionFingerprint))
       throw new Error("Ordinary Goal original definition integrity mismatch");
     const admittedPaths = [...definition.goal.authority.allowedPaths].sort();
-    const readablePaths = [...admittedPaths, ...(definition.goal.authority.referencePaths ?? []).slice().sort()];
+    const readablePaths = goalReadablePaths(definition.goal.authority);
     if (new Set(readablePaths).size !== readablePaths.length)
       throw new Error("Ordinary Goal exact producer path authority mismatch");
     const rootProducerTools = admittedRootProducerTools(definition.goal.authority);

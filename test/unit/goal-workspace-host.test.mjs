@@ -3584,6 +3584,22 @@ for (const mutation of [
     await assert.rejects(f.workspace.inspectCandidate());
   });
 
+test("reference admission rejects case-aliased control roots before observing or capturing inputs", async t => {
+  const f = await referenceFixture(t);
+  const request = { ...f.request, mode: "read-only", scope: [], referencePaths: ["DOCS/ref.txt"], protectedPaths: [],
+    controlRoots: [join(f.origin, "docs")], artifactRoot: join(f.root, "case-source"),
+    expectedReferenceManifest: { ...f.workspace.baseline.referenceManifest,
+      files: f.workspace.baseline.referenceManifest.files.map(file => ({ ...file, path: "DOCS/ref.txt" })) } };
+  await assert.rejects(observeGoalWorkspaceReferences(request), /overlaps a host control root/);
+  await assert.rejects(observeGoalWorkspaceOrigin(request), /overlaps a host control root/);
+  let captured;
+  t.after(() => captured?.cleanup());
+  await assert.rejects(async () => { captured = await prepareGoalWorkspaceHost(request); }, /overlaps a host control root/);
+  assert.equal(await fsPromises.lstat(request.artifactRoot).catch(error => {
+    assert.equal(error.code, "ENOENT"); return null;
+  }), null, "control-root aliases create no source artifacts");
+});
+
 test("reference capture rejects stale consent and root/control/artifact collisions without source authority", async (t) => {
   const f = await referenceFixture(t);
   const file = join(f.origin, "docs/ref.txt");
