@@ -3423,7 +3423,9 @@ test("host reference observations survive producer retirement but actor pages an
   await assert.rejects(f.workspace.readReferencePage("out.txt"), /outside admitted scope/);
   await assert.rejects(f.workspace.resolveReadableSource("protected.txt"), /outside manifest/);
   await assert.rejects(f.workspace.readSourcePage("docs/ref.txt"), /producer attempt retired/);
-  await assert.rejects(f.workspace.writeCandidate("out.txt", "0".repeat(64), "escape"), /producer attempt retired/);
+  await assert.rejects(f.workspace.writeCandidate("out.txt", "0".repeat(64), "escape"),
+    { message: "Goal workspace candidate write guard unavailable or revoked" });
+  assert.equal((await f.workspace.inspectCandidate()).files[0].value.hex, Buffer.from("original").toString("hex"));
   assert.equal(await readFile(join(f.origin, "out.txt"), "utf8"), "original");
 });
 
