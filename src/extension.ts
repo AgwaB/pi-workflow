@@ -6023,7 +6023,7 @@ function parseThinkingLevel(value: string): ThinkingLevel {
 }
 
 const WORKFLOW_GOAL_ACTION_COMPLETIONS = [
-	{ value: "create", label: "create", description: "Write a Goal definition step by step" },
+	{ value: "create", label: "create", description: "Prepare a Goal from this conversation" },
 	{ value: "run", label: "run", description: "Run a saved Goal definition" },
 	{ value: "status", label: "status", description: "Show a Goal run's result and next step" },
 	{ value: "list", label: "list", description: "One line per Goal run" },
@@ -6107,8 +6107,10 @@ export function workflowArgumentCompletions(
 	args: string,
 	workflows: Array<{ name: string }> = [],
 ): Array<{ value: string; label: string; description?: string }> | undefined {
-	const items = workflowArgumentSuggestions(args, workflows);
 	const typed = args.trim();
+	// Bare Goal starts from the conversation. Do not steal Enter with an advanced-command menu.
+	if (typed === "goal") return undefined;
+	const items = workflowArgumentSuggestions(args, workflows);
 	return items?.some((item) => item.value === typed) ? undefined : items;
 }
 
