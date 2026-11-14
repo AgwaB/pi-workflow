@@ -17,6 +17,63 @@ const files = new Set(["test/csv.test.mjs", "src/csv.mjs", "README.md"]);
 const isFile = path => files.has(path) ? "file" : path === "src" || path === "test" ? "directory" : "missing";
 const commandCheck = { kind: "command", command: ["node", "--test", "test/csv.test.mjs"] };
 
+test("draft references are explicit existing read-only inputs, not inferred from protection or command arguments", () => {
+  const { definition } = goalDefinitionFromDraft(
+    {
+      name: "refs",
+      objective: "Explain",
+      references: ["README.md"],
+      protect: ["README.md"],
+      checks: [{ kind: "rubric", statement: "Correct" }],
+    },
+    isFile,
+  );
+  assert.deepEqual(definition.goal.authority.allowedPaths, []);
+  assert.deepEqual(definition.goal.authority.referencePaths, ["README.md"]);
+  assert.equal(definition.goal.criteria[0].verifier.subject.path, "$.result");
+  assert.equal(
+    definition.goal.authority.allowedEffects.includes("candidate-write"),
+    false,
+  );
+  const coding = goalDefinitionFromDraft(
+    {
+      name: "coding-refs",
+      objective: "Fix",
+      changes: ["src/csv.mjs"],
+      references: ["README.md"],
+      checks: [commandCheck],
+    },
+    isFile,
+  ).definition;
+  assert.deepEqual(coding.goal.authority.referencePaths, ["README.md"]);
+  assert.deepEqual(coding.goal.authority.protectedPaths, ["test/csv.test.mjs"]);
+  const legacy = goalDefinitionFromDraft(
+    {
+      name: "legacy",
+      objective: "Fix",
+      changes: ["src/csv.mjs"],
+      checks: [commandCheck],
+    },
+    isFile,
+  ).definition;
+  assert.equal(Object.hasOwn(legacy.goal.authority, "referencePaths"), false);
+  for (const references of [["missing"], ["src"], ["src/csv.mjs"]])
+    assert.throws(
+      () =>
+        goalDefinitionFromDraft(
+          {
+            name: "bad-ref",
+            objective: "Fix",
+            changes: ["src/csv.mjs"],
+            references,
+            checks: [commandCheck],
+          },
+          isFile,
+        ),
+      GoalDraftError,
+    );
+});
+
 test("a draft becomes a Goal definition with visible defaults and protected test files", () => {
   const { definition, automatic } = goalDefinitionFromDraft({
     name: "Fix CSV parser!", objective: "  Make parseCsvLine handle quoted fields.  ",
@@ -37,13 +94,16 @@ test("a draft keeps the user's own choices: no applying, limits, Fast and other 
   const { definition, automatic } = goalDefinitionFromDraft({
     name: "docs", objective: "Explain the parser.",
     checks: [{ kind: "rubric", statement: "The README explains quoting." }, { kind: "human", statement: "Reads well" },
-      { kind: "exact", expected: { ok: true } }, { ...commandCheck, cwd: "pkg", timeoutSeconds: 30 }],
+      { ...commandCheck, cwd: "pkg", timeoutSeconds: 30 }],
     changes: ["README.md", "test/csv.test.mjs"], protect: ["LICENSE"], applyToFiles: false,
     maxTries: 3, maxRequests: 12, fast: true,
   }, isFile);
   assert.deepEqual(definition.goal.criteria.map(c => [c.id, c.verifier.producerId]), [
-    ["done", "json-control-rubric-v1"], ["done-2", "human-acceptance-v1"], ["done-3", "json-exact-value-v1"], ["done-4", "command-exit-v1"]]);
-  assert.deepEqual(definition.goal.criteria[3].verifier.config, { argv: ["node", "--test", "test/csv.test.mjs"], cwd: "pkg", timeoutMs: 30000 });
+    ["done", "json-control-rubric-v1"], ["done-2", "human-acceptance-v1"], ["done-3", "command-exit-v1"]]);
+  const exact = goalDefinitionFromDraft({ name: "json", objective: "Return JSON", checks: [{ kind: "exact", expected: { ok: true } }] }, isFile);
+  assert.deepEqual(exact.definition.goal.criteria[0].verifier.config, { comparison: "canonical-json-equality", expected: { ok: true } });
+  assert.equal(exact.definition.goal.criteria[0].verifier.subject.path, "$.result");
+  assert.deepEqual(definition.goal.criteria[2].verifier.config, { argv: ["node", "--test", "test/csv.test.mjs"], cwd: "pkg", timeoutMs: 30000 });
   assert.deepEqual(definition.goal.authority.allowedEffects, ["read", "candidate-write", "verify", "workflow-create"]);
   assert.deepEqual(definition.goal.authority.protectedPaths, ["LICENSE"], "a file the user allows to change is not protected");
   assert.deepEqual(automatic, []);
@@ -55,6 +115,22 @@ test("a draft keeps the user's own choices: no applying, limits, Fast and other 
   assert.deepEqual(here.definition.goal.authority.protectedPaths, ["test/csv.test.mjs"]);
   const readOnly = goalDefinitionFromDraft({ name: "check", objective: "o", checks: [{ kind: "human", statement: "ok" }] }, isFile);
   assert.deepEqual(readOnly.definition.goal.authority.allowedEffects, ["read", "verify", "workflow-create"]);
+});
+
+test("draft checks select physical candidate evidence for coding and result data for noncoding", async () => {
+  const { readSimpleJsonPath } = await import("../../.tmp/unit/workflow-runtime.js");
+  for (const kind of ["rubric", "human"]) for (const coding of [false, true]) {
+    const { definition } = goalDefinitionFromDraft({ name: "subject", objective: "Use the real evidence",
+      checks: [{ kind, statement: "The answer is correct" }], ...(coding ? { changes: ["src/csv.mjs"] } : {}) }, isFile);
+    const subject = definition.goal.criteria[0].verifier.subject;
+    const candidate = { schemaVersion: 1, workspaceId: "fixture", baselineHash: "a".repeat(64), files: [] };
+    const evidence = coding ? { schema: "goal-candidate-evidence-v1", candidate } : { result: { answer: 42 } };
+    assert.equal(subject.path, coding ? "$.candidate" : "$.result");
+    assert.deepEqual(readSimpleJsonPath(evidence, subject.path), coding ? candidate : { answer: 42 });
+  }
+  assert.throws(() => goalDefinitionFromDraft({ name: "exact-code", objective: "Return exact JSON",
+    changes: ["src/csv.mjs"], checks: [{ kind: "exact", expected: { answer: 42 } }] }, isFile),
+    /Exact JSON checks.*returned JSON.*command check/);
 });
 
 test("an unusable draft is refused with a reason the model can act on", () => {

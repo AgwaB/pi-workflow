@@ -31,6 +31,10 @@ import {
 	initialGoalCandidate,
 	parseGoalWorkspaceBaseline,
 	parseGoalWorkspaceCandidate,
+	parseGoalReferenceManifest,
+	goalFileContentIdentity,
+	type GoalReferenceManifest,
+	type GoalWorkspacePath,
 	type GoalFileBytes,
 	type GoalFileArtifact,
 	type GoalFileValue,
@@ -68,6 +72,8 @@ interface PhysicalIdentity {
 interface FileObservation {
 	value: GoalFileValue | null;
 	mode: number | null;
+/** Private observed path/ancestor identities, never serialized permission. */
+	version?: string;
 }
 
 interface ProtectedObservation extends FileObservation {
@@ -84,6 +90,9 @@ export interface GoalWorkspaceHostRequest {
 	repository: "git" | "nonGit";
 	/** Complete sorted bounded input/change manifest, including absent paths. */
 	scope: readonly string[];
+	referencePaths?: readonly string[];
+	/** Metadata observed before original-owner consent, compared with independent capture. */
+	expectedReferenceManifest?: GoalReferenceManifest;
 	protectedPaths?: readonly string[];
 	/** Host control roots which must not overlap the dedicated workspace. */
 	controlRoots?: readonly string[];
@@ -115,7 +124,13 @@ export interface GoalWorkspaceHostHandle {
 	readonly workspaceRoot: string | null;
 	readonly sourceCatalog: { readonly digest: string; readonly files: number; readonly bytes: number };
 	inspectCandidate(): Promise<GoalWorkspaceCandidate>;
+	/** Host-only metadata observation, like inspectCandidate; content reads still require a live actor. */
+	resolveReadableSource?(path: string): Promise<GoalWorkspacePath>;
+	/** Observation only, with no serialized queue or authority-callback recursion. */
+	assertReferencesCurrent?(): Promise<void>;
 	readSourcePage(path: string, cursor?: string): Promise<GoalSourcePage>;
+	/** Original-host verifier reads of captured R only; not a model/actor tool entry. */
+	readReferencePage?(path: string, cursor?: string): Promise<GoalSourcePage>;
 	writeCandidate(
 		path: string,
 		expectedDigest: string,
@@ -162,7 +177,12 @@ interface PreparedConfiguration {
 	mode: "read-only" | "mutation";
 	repository: "git" | "nonGit";
 	scope: string[];
+	referencePaths: string[];
 	protectedPaths: string[];
+referenceSnapshot?: {
+		manifest: GoalReferenceManifest;
+		observations: ProtectedObservation[];
+	};
 }
 
 interface GitObservation {
@@ -186,7 +206,8 @@ interface MutationWorkspaceState {
  * capability is created. Cold inspection and pre-consent comparison must not
  * manufacture a workspace owner merely to observe an origin's current bytes. */
 export async function observeGoalWorkspaceOrigin(
-	request: Pick<GoalWorkspaceHostRequest, "originRoot" | "repository" | "scope" | "protectedPaths" | "controlRoots">,
+	request: Pick<GoalWorkspaceHostRequest, "originRoot" | "repository" | "scope" | "referencePaths"
+		| "protectedPaths" | "controlRoots">,
 ): Promise<GoalOriginObservation> {
 	if (process.platform === "win32" || NOFOLLOW === 0)
 		throw new Error("Goal workspace secure no-follow observation is unavailable");
@@ -197,12 +218,19 @@ export async function observeGoalWorkspaceOrigin(
 	const originIdentity = await directoryIdentity(originRoot);
 	const controlRoots = await Promise.all((request.controlRoots ?? []).map(root =>
 		canonicalExistingDirectory(root, "control root")));
-	for (const path of [...configuration.scope, ...configuration.protectedPaths]) {
+	for (const path of [...configuration.scope, ...configuration.referencePaths,
+		...configuration.protectedPaths]) {
 		const physical = resolve(originRoot, ...path.split("/"));
 		if (controlRoots.some(root => pathsOverlap(physical, root)))
 			throw new Error(`Goal manifest overlaps a host control root: ${path}`);
 	}
-	const protectedObservation = await observeProtectedPaths(originRoot, configuration.protectedPaths);
+	const protectedObservation = await observeProtectedPaths(originRoot, configuration.protectedPaths,
+	);
+	if (configuration.referencePaths.length)
+		configuration.referenceSnapshot = await observeReferences(
+			originRoot,
+			configuration.referencePaths,
+		);
 	let git: GitObservation | undefined;
 	let origin: GoalOriginObservation;
 	if (configuration.repository === "git") {
@@ -214,7 +242,10 @@ export async function observeGoalWorkspaceOrigin(
 	}
 	await assertOriginUnchanged(originRoot, originIdentity, configuration, origin, git, protectedObservation);
 	return frozen(parseGoalWorkspaceBaseline({
-		schemaVersion: 1, workspaceId: configuration.workspaceId, mode: configuration.mode,
+		schemaVersion: configuration.referenceSnapshot ? 2 : 1, workspaceId: configuration.workspaceId, mode: configuration.mode,
+			...(configuration.referenceSnapshot
+				? { referenceManifest: configuration.referenceSnapshot.manifest }
+				: {}),
 		scope: configuration.scope, protectedPaths: configuration.protectedPaths,
 		inputManifest: configuration.scope, origin,
 	}).origin);
@@ -286,7 +317,8 @@ export async function prepareGoalWorkspaceHost(
 	await assertPreparationCurrent();
 	const requestedArtifactRoot = resolve(request.artifactRoot);
 	const requestedWorkspaceRoot = request.workspaceRoot ? resolve(request.workspaceRoot) : null;
-	for (const path of [...configuration.scope, ...configuration.protectedPaths]) {
+	for (const path of [...configuration.scope, ...configuration.referencePaths,
+		...configuration.protectedPaths]) {
 		const physical = resolve(originRoot, ...path.split("/"));
 		if (pathsOverlap(requestedArtifactRoot, physical))
 			throw new Error(`Goal artifact root overlaps an origin input: ${path}`);
@@ -299,12 +331,17 @@ export async function prepareGoalWorkspaceHost(
 			return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`));
 		}))
 		throw new Error("Goal artifact root inside origin requires a host control root");
-	for (const path of [...configuration.scope, ...configuration.protectedPaths]) {
+	for (const path of [...configuration.scope, ...configuration.referencePaths,
+		...configuration.protectedPaths]) {
 		const physical = resolve(originRoot, ...path.split("/"));
 		if (controlRoots.some((root) => pathsOverlap(physical, root))) {
 			throw new Error(`Goal manifest overlaps a host control root: ${path}`);
 		}
 	}
+	if (configuration.referencePaths.length && !request.expectedReferenceManifest)
+		throw new Error(
+			"Goal references require a consent-bound manifest before capture",
+		);
 	const preparedArtifactRoot = await prepareArtifactRoot(request.artifactRoot, assertWriteCurrent, assertWriteLive);
 	const artifactRoot = preparedArtifactRoot.identity.root;
 	const artifactIdentity = preparedArtifactRoot.identity;
@@ -322,6 +359,19 @@ export async function prepareGoalWorkspaceHost(
 		configuration.protectedPaths,
 	);
 	await assertPreparationCurrent();
+	if (configuration.referencePaths.length) {
+		configuration.referenceSnapshot = await observeReferences(
+			originRoot,
+			configuration.referencePaths,
+			artifactRoot,
+		);
+		await assertPreparationCurrent();
+		if (
+			goalHash(configuration.referenceSnapshot.manifest) !==
+			goalHash(parseGoalReferenceManifest(request.expectedReferenceManifest))
+		)
+			throw new Error("Goal reference inputs changed after consent");
+	}
 	let git: GitObservation | undefined;
 	let origin: GoalOriginObservation;
 	if (configuration.repository === "git") {
@@ -341,7 +391,10 @@ export async function prepareGoalWorkspaceHost(
 	}
 	const baseline = frozen(
 		parseGoalWorkspaceBaseline({
-			schemaVersion: 1,
+			schemaVersion: configuration.referenceSnapshot ? 2 : 1,
+			...(configuration.referenceSnapshot
+				? { referenceManifest: configuration.referenceSnapshot.manifest }
+				: {}),
 			workspaceId: configuration.workspaceId,
 			mode: configuration.mode,
 			scope: configuration.scope,
@@ -350,6 +403,26 @@ export async function prepareGoalWorkspaceHost(
 			origin,
 		}),
 	);
+	// Original-owner exclusive publication. This manifest is evidence, never a capability.
+	let referenceManifestBytes: Buffer | undefined;
+	if (baseline.referenceManifest) {
+		referenceManifestBytes = Buffer.from(
+			JSON.stringify(baseline.referenceManifest),
+		);
+		await assertPreparationCurrent();
+		const manifest = await open(
+			join(artifactRoot, "reference-manifest.json"),
+			constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NOFOLLOW,
+			0o600,
+		);
+		try {
+			await manifest.writeFile(referenceManifestBytes);
+			await manifest.sync();
+		} finally {
+			await manifest.close();
+		}
+		await assertPreparationCurrent();
+	}
 	const committedArtifactRoot = await captureCommittedArtifactReadRoot(
 		artifactIdentity, "Goal source artifact root",
 	);
@@ -359,6 +432,39 @@ export async function prepareGoalWorkspaceHost(
 		for (const value of [file.head, file.index, file.worktree])
 			if (value?.kind === "artifact") sourceArtifacts.set(value.locator, value);
 	}
+	const referenceSources = new Map(
+		(configuration.referenceSnapshot?.observations ?? []).map((file) => [
+			file.path,
+			file.value!,
+		]),
+	);
+	for (const source of referenceSources.values())
+		if (source.kind === "artifact") sourceArtifacts.set(source.locator, source);
+	const assertReferenceArtifacts = async () => {
+		if (referenceManifestBytes)
+			await readCommittedArtifactPage({
+				path: join(artifactRoot, "reference-manifest.json"),
+				containmentRoot: committedArtifactRoot,
+				expectedSha256: createHash("sha256")
+					.update(referenceManifestBytes)
+					.digest("hex"),
+				expectedLength: referenceManifestBytes.length,
+				offset: 0,
+				maximumBytes: 1,
+				label: "Goal reference manifest",
+			});
+		for (const source of referenceSources.values())
+			if (source.kind === "artifact")
+				await readCommittedArtifactPage({
+					path: join(artifactRoot, source.locator),
+					containmentRoot: committedArtifactRoot,
+					expectedSha256: source.sha256,
+					expectedLength: source.bytes,
+					offset: 0,
+					maximumBytes: 1,
+					label: "Goal reference snapshot",
+				});
+	};
 	const sourceCatalog = Object.freeze({
 		digest: goalHash([...sourceArtifacts.entries()].sort(([left], [right]) => left.localeCompare(right))),
 		files: sourceArtifacts.size,
@@ -555,6 +661,7 @@ export async function prepareGoalWorkspaceHost(
 	};
 	const inspectCandidateNow = async (): Promise<GoalWorkspaceCandidate> => {
 		if (cleaned) throw new Error("Goal workspace was already cleaned");
+		await assertReferenceArtifacts();
 		await assertOriginUnchanged(
 			originRoot,
 			originIdentity,
@@ -619,55 +726,60 @@ export async function prepareGoalWorkspaceHost(
 			protectedObservation,
 		);
 		return parseGoalWorkspaceCandidate({
-			schemaVersion: 1,
+			schemaVersion: baseline.schemaVersion,
 			workspaceId: baseline.workspaceId,
 			baselineHash: goalHash(baseline),
 			files,
 		});
 	};
+	const resolveReadableSourceNow = async (
+		path: string,
+	): Promise<GoalWorkspacePath> => {
+		if (
+			!baseline.scope.includes(path) &&
+			!configuration.referencePaths.includes(path)
+		)
+			throw new Error("Goal source path outside manifest");
+		const candidate = await inspectCandidateNow();
+		const value = baseline.scope.includes(path)
+			? candidate.files.find((file) => file.path === path)?.value
+			: referenceSources.get(path);
+		if (value === undefined) throw new Error("Goal readable source unavailable");
+		return { path, value };
+	};
 	const handle: GoalWorkspaceHostHandle = Object.freeze({
 		baseline,
 		workspaceRoot,
 		sourceCatalog,
+		async assertReferencesCurrent() {
+			assertLiveHandle(handle);
+			if (cleaned) throw new Error("Goal reference workspace was already cleaned");
+			await assertReferenceArtifacts();
+			await assertOriginUnchanged(
+				originRoot,
+				originIdentity,
+				configuration,
+				origin,
+				git,
+				protectedObservation,
+			);
+		},
+		async resolveReadableSource(path: string) {
+			assertLiveHandle(handle);
+			// The controller observes immutable source identity after the producer
+			// retires, before a new verifier owns the actual page-read lease.
+			return enqueueSerialized(() => resolveReadableSourceNow(path));
+		},
 		async readSourcePage(path: string, cursor?: string): Promise<GoalSourcePage> {
 			assertLiveHandle(handle);
 			assertWriteLive();
-			return enqueueSerialized(async () => {
-				await assertWriteCurrent();
-				if (!baseline.scope.includes(path)) throw new Error("Goal source path outside manifest");
-				await assertOriginUnchanged(originRoot, originIdentity, configuration, origin, git, protectedObservation);
-				await assertWriteCurrent();
-				const candidate = await inspectCandidateNow();
-				await assertWriteCurrent();
-				const source = candidate.files.find(file => file.path === path)?.value;
-				if (source === undefined) throw new Error("Goal source candidate path unavailable");
-				if (source === null) throw new Error("Goal source path is absent");
-				const artifact = source.kind === "artifact" ? source : inlineArtifact(path, source);
-				const digest = sourceFingerprint(artifact);
-				const state = cursor === undefined
-					? { path, locator: artifact.locator, digest, offset: 0 }
-					: sourceCursors.get(cursor);
-				if (!state || state.path !== path || state.digest !== digest)
-					throw new Error("Goal source cursor is foreign, stale, or malformed");
-				if (source.kind === "file") {
-					const bytes = Buffer.from(source.hex, "hex");
-					assertWriteLive();
-					return sourcePage(path, artifact, bytes.subarray(state.offset, state.offset + 4096),
-						state.offset, sourceCursors, digest, state.offset + 4096 >= bytes.length);
-				}
-				const retained = sourceArtifacts.get(state.locator);
-				if (!retained || sourceFingerprint(retained) !== sourceFingerprint(source))
-					throw new Error("Goal source catalog identity changed");
-				const page = await readCommittedArtifactPage({
-					path: join(artifactRoot, retained.locator), containmentRoot: committedArtifactRoot,
-					expectedSha256: retained.sha256, expectedLength: retained.bytes,
-					offset: state.offset, maximumBytes: 4096, label: `Goal source ${path}`,
-				});
-				await assertWriteCurrent();
-				await assertOriginUnchanged(originRoot, originIdentity, configuration, origin, git, protectedObservation);
-				await assertWriteCurrent();
-				return sourcePage(path, retained, page.bytes, state.offset, sourceCursors, digest, page.eof);
-			});
+			return enqueueSerialized(() => readSourcePageNow(path, cursor, assertWriteCurrent, assertWriteLive));
+		},
+		async readReferencePage(path: string, cursor?: string): Promise<GoalSourcePage> {
+			assertLiveHandle(handle);
+			if (!configuration.referencePaths.includes(path))
+				throw new Error("Goal host reference path outside admitted scope");
+			return enqueueSerialized(() => readSourcePageNow(path, cursor));
 		},
 		async inspectCandidate(): Promise<GoalWorkspaceCandidate> {
 			assertLiveHandle(handle);
@@ -914,6 +1026,39 @@ export async function prepareGoalWorkspaceHost(
 			});
 		},
 	});
+	async function readSourcePageNow(path: string, cursor?: string,
+		current?: () => Promise<void>, live?: () => void): Promise<GoalSourcePage> {
+		await current?.();
+		const source = (await resolveReadableSourceNow(path)).value;
+		await current?.();
+		if (source === undefined) throw new Error("Goal source candidate path unavailable");
+		if (source === null) throw new Error("Goal source path is absent");
+		const artifact = source.kind === "artifact" ? source : inlineArtifact(path, source);
+		const digest = sourceFingerprint(artifact);
+		const state = cursor === undefined
+			? { path, locator: artifact.locator, digest, offset: 0 }
+			: sourceCursors.get(cursor);
+		if (!state || state.path !== path || state.digest !== digest)
+			throw new Error("Goal source cursor is foreign, stale, or malformed");
+		if (source.kind === "file") {
+			const bytes = Buffer.from(source.hex, "hex");
+			live?.();
+			return sourcePage(path, artifact, bytes.subarray(state.offset, state.offset + 4096),
+				state.offset, sourceCursors, digest, state.offset + 4096 >= bytes.length);
+		}
+		const retained = sourceArtifacts.get(state.locator);
+		if (!retained || sourceFingerprint(retained) !== sourceFingerprint(source))
+			throw new Error("Goal source catalog identity changed");
+		const page = await readCommittedArtifactPage({
+			path: join(artifactRoot, retained.locator), containmentRoot: committedArtifactRoot,
+			expectedSha256: retained.sha256, expectedLength: retained.bytes,
+			offset: state.offset, maximumBytes: 4096, label: `Goal source ${path}`,
+		});
+		await current?.();
+		await assertOriginUnchanged(originRoot, originIdentity, configuration, origin, git, protectedObservation);
+		await current?.();
+		return sourcePage(path, retained, page.bytes, state.offset, sourceCursors, digest, page.eof);
+	}
 	HANDLES.add(handle);
 	return handle;
 }
@@ -925,19 +1070,55 @@ export function assertGoalWorkspaceHostHandle(
 		throw new Error("live Goal workspace host handle required");
 }
 
+/** Legacy wrappers expose W only. References require the original new host resolver. */
+export async function resolveGoalWorkspaceReadableSource(
+	handle: GoalWorkspaceHostHandle,
+	path: string,
+): Promise<GoalWorkspacePath> {
+	const reference =
+		handle.baseline.referenceManifest?.files.some((file) => file.path === path) ??
+		false;
+	if (handle.baseline.scope.includes(path)) {
+		const file = (await handle.inspectCandidate()).files.find(file => file.path === path);
+		if (!file) throw new Error("Goal readable candidate unavailable");
+		return file;
+	}
+	if (!reference) throw new Error("Goal readable source outside admitted scope");
+	if (!handle.resolveReadableSource)
+		throw new Error("Goal reference original host resolver unavailable");
+	return handle.resolveReadableSource(path);
+}
+
 function assertLiveHandle(value: GoalWorkspaceHostHandle): void {
 	assertGoalWorkspaceHostHandle(value);
 }
 
 function validateConfiguration(
-	request: Pick<GoalWorkspaceHostRequest, "scope" | "protectedPaths" | "repository" | "workspaceId" | "mode">,
+	request: Pick<GoalWorkspaceHostRequest, "scope" | "referencePaths"
+		| "protectedPaths" | "repository" | "workspaceId" | "mode">,
 ): PreparedConfiguration {
 	const scope = [...request.scope];
+	const referencePaths = [...(request.referencePaths ?? [])];
 	const protectedPaths = [...(request.protectedPaths ?? [])];
 	const git = request.repository === "git";
 	const placeholderDigest = "0".repeat(64);
 	const checked = parseGoalWorkspaceBaseline({
-		schemaVersion: 1,
+		schemaVersion: referencePaths.length ? 2 : 1,
+		...(referencePaths.length
+			? {
+					referenceManifest: {
+						schemaVersion: 1,
+						files: referencePaths.map((path) => ({
+							path,
+							sha256: placeholderDigest,
+							bytes: 0,
+							lines: 0,
+							mode: 0,
+							links: 1,
+						})),
+					},
+				}
+			: {}),
 		workspaceId: request.workspaceId,
 		mode: request.mode,
 		scope,
@@ -962,6 +1143,7 @@ function validateConfiguration(
 		mode: checked.mode,
 		repository: checked.origin.repository,
 		scope: checked.scope,
+		referencePaths,
 		protectedPaths: checked.protectedPaths,
 	};
 }
@@ -1200,7 +1382,91 @@ async function assertOriginUnchanged(
 	);
 	if (goalHash(protectedCurrent) !== goalHash(protectedExpected))
 		throw new Error("Goal protected input drifted");
+	if (configuration.referenceSnapshot) {
+		const references = await observeReferences(
+			originRoot,
+			configuration.referencePaths,
+		);
+		if (goalHash(references) !== goalHash(configuration.referenceSnapshot))
+			throw new Error("Goal reference bytes, modes, or path identity drifted");
+	}
 	await assertDirectoryIdentity(originIdentity);
+}
+
+async function observeReferences(
+	root: string,
+	paths: string[],
+	artifactRoot?: string,
+) {
+	const observations: ProtectedObservation[] = await Promise.all(
+		paths.map(async (path) => {
+			const observed = await observeFile(
+				root,
+				path,
+				true,
+				artifactRoot,
+				"reference",
+			);
+			if (!observed.value || observed.mode === null)
+				throw new Error(`Goal reference must be an existing file: ${path}`);
+			return { path, ...observed };
+		}),
+	);
+	const manifest = parseGoalReferenceManifest({
+		schemaVersion: 1,
+		files: observations.map((file) => {
+			const { mode: _canonicalMode, ...identity } = goalFileContentIdentity(
+				file.value,
+			)!;
+			return { path: file.path, ...identity, mode: file.mode };
+		}),
+	});
+	return { manifest, observations };
+}
+
+/** Observe only current worktree reference bytes; never HEAD/index or publication. */
+export async function observeGoalWorkspaceReferences(
+	request: Pick<
+		GoalWorkspaceHostRequest,
+		| "originRoot"
+		| "repository"
+		| "scope"
+		| "referencePaths"
+		| "protectedPaths"
+		| "controlRoots"
+	>,
+): Promise<GoalReferenceManifest | undefined> {
+	if (!request.referencePaths?.length) return undefined;
+	if (process.platform === "win32" || NOFOLLOW === 0)
+		throw new Error("Goal secure reference observation unavailable");
+	const config = validateConfiguration({
+		...request,
+		workspaceId: "reference-observation",
+		mode: "read-only",
+	});
+	const root = await canonicalExistingDirectory(request.originRoot, "origin");
+	const identity = await directoryIdentity(root);
+	for (const path of [
+		...config.scope,
+		...config.referencePaths,
+		...config.protectedPaths,
+	])
+		for (const control of request.controlRoots ?? [])
+			if (
+				pathsOverlap(
+					resolve(root, path),
+					await canonicalExistingDirectory(control, "control root"),
+				)
+			)
+				throw new Error(`Goal manifest overlaps a host control root: ${path}`);
+	const observed = await observeReferences(root, config.referencePaths);
+	await assertDirectoryIdentity(identity);
+	if (
+		goalHash(observed) !==
+		goalHash(await observeReferences(root, config.referencePaths))
+	)
+		throw new Error("Goal reference changed during observation");
+	return frozen(observed.manifest);
 }
 
 async function observeProtectedPaths(
@@ -1300,7 +1566,7 @@ async function observeFile(
 				throw new Error("Goal artifact staging descriptor changed");
 			if (!sameIdentity(stagedIdentity!, staged))
 				throw new Error("Goal artifact staging descriptor changed");
-			if (bytesRead > MAX_FILE_BYTES) {
+			if (bytesRead > MAX_FILE_BYTES|| version === "reference") {
 				if (await sha256File(temporary) !== hash.copy().digest("hex"))
 					throw new Error("Goal artifact staging bytes changed");
 				await link(temporary, published);
@@ -1312,13 +1578,29 @@ async function observeFile(
 			}
 		}
 		const normalizedMode = mode === 0o755 ? "0755" : "0644";
-		if (bytesRead <= MAX_FILE_BYTES) return {
+		const observedVersion =
+			version === "reference"
+				? goalHash({
+						dev: before.dev,
+						ino: before.ino,
+						mode: before.mode,
+						mtimeMs: String(before.mtimeMs),
+						ctimeMs: String(before.ctimeMs),
+						ancestors: opened.ancestors.map((ancestor) => ({
+							path: ancestor.path,
+							dev: ancestor.identity.dev,
+							ino: ancestor.identity.ino,
+						})),
+					})
+				: undefined;
+		if (bytesRead <= MAX_FILE_BYTES&& version !== "reference") return {
 			mode: before.mode & 0o7777,
 			value: { kind: "file", links: 1, mode: normalizedMode,
 				hex: Buffer.concat(chunks).toString("hex") },
 		};
 		return {
 			mode: before.mode & 0o7777,
+			...(observedVersion ? { version: observedVersion } : {}),
 			value: { kind: "artifact", links: 1, mode: normalizedMode, locator,
 				sha256: hash.digest("hex"), bytes: bytesRead,
 				lines: bytesRead === 0 ? 0 : newlines + (lastByte === 10 ? 0 : 1) },
@@ -2543,8 +2825,11 @@ function physicalOriginId(identity: PhysicalIdentity): string {
 }
 
 function pathsOverlap(left: string, right: string): boolean {
-	const rel = relative(left, right);
-	const reverse = relative(right, left);
+	// Admission is conservative across filesystems, like the exact path-set
+	// checker: a case alias cannot bypass a physical control-root exclusion.
+	const foldedLeft = left.toLowerCase(), foldedRight = right.toLowerCase();
+	const rel = relative(foldedLeft, foldedRight);
+	const reverse = relative(foldedRight, foldedLeft);
 	return (
 		rel === "" ||
 		(!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`)) ||

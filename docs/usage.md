@@ -134,7 +134,7 @@ saved definition or command-menu selection is needed. You can also ask Pi for a
 Goal in the conversation without a command. The model reads the request,
 conversation and project, chooses the
 checks, the exact files the Goal may change or create (a Goal changes exact
-files, not directories) and the limits, asks one short question only when
+files, not directories), any read-only reference files and the limits, asks one short question only when
 something essential is missing, and calls `workflow_goal_draft`. The tool
 validates the draft, saves it as `.pi/workflows/<name>.json` (project-private,
 found by name; it only overwrites an unchanged draft it saved itself in this session)
@@ -147,6 +147,15 @@ All of it is shown in the dialog; long text scrolls above the same three choices
 without omitting checks or file permissions. Dollar-capped execution is not yet
 available: a draft requiring a dollar cap is refused before saving or consent;
 Pi must not remove that cap without your agreement.
+Read-only references are listed separately from files the worker may change.
+Protecting a file only monitors it for changes; it does not let the worker read
+its contents. References must be explicitly admitted existing files, and their
+contents and modes are bound to consent. A change requires new consent rather
+than silently refreshing the input. References never become candidate files or
+get copied back as edits. Rubric and owner checks judge the physical candidate
+for coding Goals and the returned result for noncoding Goals. Drafted exact
+JSON checks compare a noncoding result; for a coding Goal the draft is refused
+and the expected value must be preserved when choosing a command check.
 The model cannot answer the dialog; outside
 the interactive TUI the tool only saves the draft. Preparing a Goal uses
 ordinary model requests in the conversation, not the Goal's own limits.
@@ -195,7 +204,18 @@ workspace are never written by the command. Without the sandbox (non-macOS
 hosts) the Goal is refused before consent. Requires `candidate-write` and
 `verify`. Workers write only `allowedPaths`, so keep the tests outside them;
 `protectedPaths` takes exact files (for example `test/csv.test.mjs`), not
-directories.
+directories. Optional `authority.referencePaths` lists exact existing read-only
+inputs and requires the `read` effect; it is separate from `allowedPaths` and
+`protectedPaths`. The command copy uses the consent-bound reference bytes and
+prevents modifying those references or moving their ancestors. Reference copy
+preparation has a separate bound equal to the authored command timeout; it does
+not consume or extend the command's own execution deadline. Oversized, stale or
+preparation-timeout inputs refuse to launch the command rather than produce a
+verdict. Reference-only
+Goals need no writable paths; they use result checks, not command criteria.
+Standalone or embedded derived Goal definitions with references are refused
+before consent; admitted source-aware artifact-graph stages retain the root's
+exact read ceiling.
 
 ```json
 { "id": "tests-pass", "verifier": { "kind": "deterministic", "producerId": "command-exit-v1",

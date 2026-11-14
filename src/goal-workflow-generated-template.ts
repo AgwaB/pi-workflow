@@ -10,8 +10,12 @@ export function goalWorkerTools(definition: GoalWorkflowSpec): GoalCandidateTool
   const coding = authority.allowedEffects.includes("candidate-write");
   const read = authority.allowedEffects.includes("read");
   if (coding && (!read || !authority.allowedPaths.length))
-    throw new Error("Goal candidate-write requires explicit scoped read admission");
-  return coding ? [...GOAL_CANDIDATE_TOOLS] : read && authority.allowedPaths.length ? [GOAL_CANDIDATE_TOOLS[0]] : [];
+    throw new Error("Goal candidate-write requires explicit scoped read admission",
+    );
+  if (authority.referencePaths?.length && !read)
+    throw new Error("Goal references require explicit read permission");
+  return coding ? [...GOAL_CANDIDATE_TOOLS] : read && (authority.allowedPaths.length || authority.referencePaths?.length)
+      ? [GOAL_CANDIDATE_TOOLS[0]] : [];
 }
 
 export function goalInvocationRequest(definition: GoalWorkflowSpec, task: string | undefined): string {
@@ -49,7 +53,10 @@ function goalWorkerPromptPrefix(input: {
   const commandContract = checkedByCommand
     ? " After you finish, the Goal itself runs each criterion command on your candidate files and judges its exit code; you cannot and need not run it. Do not report that tests or commands could not be run: say what you changed and why it should pass."
     : "";
-  const scopeContext = `Host-owned invocation scope (not criteria, evidence, permissions or thresholds): ${JSON.stringify({ request })}`;
+  const scopeContext = `Host-owned invocation scope (not criteria, evidence, permissions or thresholds): ${JSON.stringify({ request })}`+
+    (definition.goal.authority.referencePaths?.length
+      ? `\nEditable paths: ${JSON.stringify(coding ? definition.goal.authority.allowedPaths : [])}. Read-only references: ${JSON.stringify(definition.goal.authority.referencePaths)}. References are immutable inputs, never candidate output or write targets.`
+      : "");
   return `Execute ${coding ? "coding work only through goal_candidate_read/goal_candidate_write on exact admitted ASCII paths. Read complete sources page by page: use cursor:\"\" only to restart at the beginning, then pass each returned nextCursor unchanged until EOF; omit cursor only to continue the last ACKed page. For replacements up to 8192 UTF-8 bytes, write path, current expectedDigest, and content. Large replacements use begin/chunk/commit: begin with that current expectedDigest and exact byte count; then append ordered utf8/base64 chunks of at most 4096 decoded bytes, using returned receivedBytes as each next offset; commit after all bytes are staged. Tool message limits are not file-size limits. No raw tools, commands or origin apply. Source-observed candidate bytes, not your control claims, are evaluated" : tools.length ? "read-only research through goal_candidate_read on exact admitted source paths. No writes, raw tools, commands or origin apply. Read receipts prove access, not research achievement. sourceEvidence contains only original-host citation metadata, not earlier source text or proof this worker read it. Earlier content remains available through genuine bounded reads: use an empty cursor to start at the beginning, then follow returned cursors until EOF. Return actual research control data against the unchanged oracle" : "this read-only, tool-free Goal work. Return actual control data, not a claim of achievement"}.${commandContract}${resultContract}${tools.includes("goal_candidate_read") ? " Candidate tool calls execute sequentially. To continue the original acknowledged read frontier efficiently, you may issue several reads for the same path with cursor omitted in one turn; each resumes after the preceding acknowledged page. When rereading earlier content, follow its explicit nextCursor instead: omission resumes the original frontier, not the reread position. Inspect the returned content and EOF for every required source; citation metadata never substitutes for unread text." : ""}\nImmutable Goal: ${JSON.stringify(definition)}\n${scopeContext}\nProposed work: `;
 }
 

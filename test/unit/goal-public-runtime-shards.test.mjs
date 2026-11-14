@@ -24,7 +24,7 @@ test("Goal runtime shard files cover each shard exactly once", () => {
 
 test("Goal runtime shards partition the shared tests", () => {
   // Static registrations in the shared module; a count change must be deliberate.
-  assert.equal(names.length, 254, "registered Goal runtime tests");
+  assert.equal(names.length, 257, "registered Goal runtime tests");
   assert.ok(names.every(name => typeof name === "string" && name.length > 0));
   const shards = Array.from({ length: GOAL_RUNTIME_SHARDS }, (_, shard) =>
     names.filter((_, index) => index % GOAL_RUNTIME_SHARDS === shard));

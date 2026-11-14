@@ -20,7 +20,9 @@ import { createHash } from "node:crypto";
 import { channel as diagnosticChannel } from "node:diagnostics_channel";
 import { parseWorkflow } from "./schema.js";
 import { sameRawVersion } from "./workflow-raw-contract.js";
-import { observeGoalWorkspaceOrigin, prepareGoalWorkspaceHost, type GoalWorkspaceHostHandle } from "./goal-workspace-host.js";
+import { observeGoalWorkspaceOrigin, observeGoalWorkspaceReferences,
+  prepareGoalWorkspaceHost,
+  resolveGoalWorkspaceReadableSource, type GoalWorkspaceHostHandle } from "./goal-workspace-host.js";
 import {
   goalRecoveryPreview,
   seedWorkflowGoalRecoveryCandidate,
@@ -42,7 +44,8 @@ import { hashDynamicRequest, readDynamicEvents } from "./dynamic-events.js";
 import { createWorkflowStopSignal, throwIfWorkflowStopRequested } from "./workflow-stop.js";
 import { workflowTaskAttemptIdentity, workflowTaskSessionId } from "./launch-session.js";
 import { attemptEndedOnItsOwnWhileStopping, attemptObservedFailing } from "./observed-attempt-ends.js";
-import { goalWorkspacePathCheck, type GoalWorkspacePath } from "./goal-workspace.js";
+import { goalWorkspacePathCheck, goalReadablePaths, type GoalReferenceManifest,
+  type GoalWorkspacePath } from "./goal-workspace.js";
 import { buildForeachGeneratedTasks, nextTaskRecordIndex } from "./engine-run-graph.js";
 import type { WorkflowRunRecord, WorkflowTaskRunRecord } from "./types.js";
 import type { ArtifactGraphWorkflowSpec, GoalWorkflowSpec } from "./types.js";
@@ -79,6 +82,8 @@ export interface WorkflowEngineGoalPreview {
   readonly executionFoundation: "workflow-engine";
   readonly request: string;
   readonly definition: GoalWorkflowSpec;
+  /** Metadata only; no reference text or persisted read capability. */
+  readonly referenceManifest?: GoalReferenceManifest;
   readonly profile: ReturnType<typeof captureGoalWorkflowProfile>;
   /** Unconfirmed revision proposal shown verbatim to the original live owner. */
   readonly profileProposal: import("./goal-types.js").GoalProfileCaptureRevisionProposal;
@@ -204,7 +209,9 @@ const preparedPolicies = new WeakMap<PreparedWorkflowGoalPolicyAdmission, {
     scopedTaskProfiles?: Map<string, ScopedGoalTaskProfile>;
     verifierPreparations?: Map<string, PreparedWorkflowGoalVerifierRequest>;
     workspace?: Promise<GoalWorkspaceHostHandle>;
-    sourceProgress?: GoalCandidateSourceReadContinuation;
+    /** Published only after independent capture completes; never await creation from its own guard. */
+      referenceWorkspace?: GoalWorkspaceHostHandle;
+      sourceProgress?: GoalCandidateSourceReadContinuation;
     restriction?: { current(): Promise<void>; live(): void };
     /** Cold recovery carried into this admission; the seed is written once. */
     recovery?: { readonly plan: WorkflowGoalRecoveryPlan; seeded: boolean } };
@@ -650,6 +657,9 @@ type GoalVerifierSourceEvidence = {
   readonly sourceProgress: GoalCandidateSourceReadContinuation;
   readonly preparedRoot: string | null;
   readonly expected: readonly GoalWorkspacePath[];
+  readonly expectedCandidate: readonly GoalWorkspacePath[];
+  readonly expectedReferences: readonly GoalWorkspacePath[];
+  readonly referenceManifestHash: string | null;
   readonly pathGuidance: string;
   readonly snapshotBinding: string;
 };
@@ -765,6 +775,9 @@ function verifierSourceEvidenceMatchesTemplate(
     evidence.sourceProgress === captured.sourceProgress &&
     evidence.preparedRoot === captured.preparedRoot &&
     evidence.expected === captured.expected &&
+    evidence.expectedCandidate === captured.expectedCandidate &&
+    evidence.expectedReferences === captured.expectedReferences &&
+    evidence.referenceManifestHash === captured.referenceManifestHash &&
     evidence.pathGuidance === captured.pathGuidance &&
     evidence.snapshotBinding === workflowDefinitionFingerprint(snapshot);
 }
@@ -793,6 +806,10 @@ function verifierSourceEvidenceRegistryMatches(
     engine?.workspace === evidence.workspacePromise &&
     engine?.sourceProgress === evidence.sourceProgress &&
     evidence.preparedRoot === evidence.workspace.workspaceRoot &&
+    evidence.referenceManifestHash ===
+      (evidence.workspace.baseline.referenceManifest
+        ? goalHash(evidence.workspace.baseline.referenceManifest)
+        : null) &&
     evidence.pathGuidance === JSON.stringify(evidence.expected.map(file => file.path)) &&
     candidateWorkers.get(evidence.producerKey) === evidence.producer &&
     candidatePreparations.get(evidence.producerKey) === evidence.producerPreparation &&
@@ -4502,7 +4519,7 @@ function previewWorkflowGoalProfileExceptionForState(
  * launch, without creating any workspace, so an unobservable scope (for
  * example a directory in protectedPaths) is refused before consent.
  */
-export async function assertGoalScopeObservableBeforeConsent(cwd: string, definition: GoalWorkflowSpec): Promise<void> {
+export async function assertGoalScopeObservableBeforeConsent(cwd: string, definition: GoalWorkflowSpec): Promise<GoalReferenceManifest | undefined> {
   const authority = definition.goal.authority;
   const repository = await lstat(join(cwd, ".git")).then(() => "git" as const, (error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
@@ -4514,8 +4531,11 @@ export async function assertGoalScopeObservableBeforeConsent(cwd: string, defini
     return [];
   });
   try {
-    await observeGoalWorkspaceOrigin({ originRoot: cwd, repository,
-      scope: [...authority.allowedPaths].sort(), protectedPaths: [...authority.protectedPaths].sort(), controlRoots });
+    const request = { originRoot: cwd, repository,
+      scope: [...authority.allowedPaths].sort(), referencePaths: [...(authority.referencePaths ?? [])].sort(),
+      protectedPaths: [...authority.protectedPaths].sort(), controlRoots };
+    await observeGoalWorkspaceOrigin(request);
+    return await observeGoalWorkspaceReferences(request);
   } catch (error) {
     throw new Error(`Goal scope cannot be observed before consent: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -5308,7 +5328,7 @@ export async function prepareWorkflowGoalCandidateChannel(cwd: string, run: Work
     throw new Error("Goal candidate original root binding changed");
   const binding = typeof run.cwd === "string" ? candidateWorkers.get(workerKey(run, task.specId)) : undefined;
   if (!binding) {
-    if (compiled.runtime.tools?.some(tool => (GOAL_CANDIDATE_TOOLS as readonly string[]).includes(tool)))
+    if (compiled.runtime.tools?.some((tool ) => (GOAL_CANDIDATE_TOOLS as readonly string[]).includes(tool)))
       throw new Error("Goal candidate tools have no original admission binding");
     return undefined;
   }
@@ -5330,12 +5350,12 @@ export async function prepareWorkflowGoalCandidateChannel(cwd: string, run: Work
       throw new Error("Goal verifier cannot recreate lost original producer authority");
   }
   const child = capturedBinding.child && childAdmissions.get(capturedBinding.child);
-  const canonicalChildTask = child?.compiled?.tasks.find(source => source.id === compiled.id);
+  const canonicalChildTask = child?.compiled?.tasks.find((source ) => source.id === compiled.id);
   if (capturedBinding.child && (!child || !canonicalChildTask || canonicalChildTask.stageId !== compiled.stageId))
     throw new Error("Goal child original candidate source task unavailable");
   const role = child
     ? originalGoalChildRuntime(child, canonicalChildTask!.stageId!, "effective", canonicalChildTask)
-    : engine.preview.profile.roles.find(role => role.role === "research-execution")!;
+    : engine.preview.profile.roles.find((role ) => role.role === "research-execution")!;
   const selectedTools = capturedBinding.discriminator === "verifier"
     ? ["goal_candidate_read"]
     : capturedBinding.child ? compiled.runtime.tools : goalWorkerTools(engine.preview.definition);
@@ -5353,7 +5373,7 @@ export async function prepareWorkflowGoalCandidateChannel(cwd: string, run: Work
       goalHash(compiled.runtime.tools) !== goalHash(tools) ||
       !(candidateCompiledBinding(compiled) === capturedBinding.compiledBinding ||
         isOriginalPreparedTaskProfile(compiled, capturedBinding.compiledBinding)) ||
-      (capturedBinding.discriminator === "worker" && tools.some(tool => !goalWorkerTools(engine.preview.definition).includes(tool))))
+      (capturedBinding.discriminator === "worker" && tools.some((tool ) => !goalWorkerTools(engine.preview.definition).includes(tool))))
     throw new Error("Goal coding worker escaped captured role/tools");
   const attemptKey = workflowTaskAttemptIdentity(task, workflowTaskSessionId(run, task));
   const key = workerKey(run, task.specId);
@@ -5372,7 +5392,7 @@ export async function prepareWorkflowGoalCandidateChannel(cwd: string, run: Work
     const replacement = outputRepairAdmissions.get(key) === existing.attemptKey
       ? outputRepairAdmissions : candidateResumeAttempts;
     if (replacement.get(key) !== existing.attemptKey ||
-        (replacement === candidateResumeAttempts && !task.resumeEvents?.some(event => event.fromStatus === "interrupted")))
+        (replacement === candidateResumeAttempts && !task.resumeEvents?.some((event ) => event.fromStatus === "interrupted")))
       throw new Error("Goal candidate changed attempt requires explicit settled live resume");
     await (await existing.channel).drain();
     assertPreparedWorkflowGoalPolicyCurrent(input, prepared);
@@ -5573,7 +5593,7 @@ export async function prepareWorkflowGoalCandidateChannel(cwd: string, run: Work
         observeChildBridge(); observeRootBridge();
       } catch (error) { childCurrentError = error; }
     } else assertCandidateRoot(cwd, durable, input);
-    let actual = durable.tasks.find(value => value.taskId === task.taskId && value.specId === task.specId);
+    let actual = durable.tasks.find((value ) => value.taskId === task.taskId && value.specId === task.specId);
     let parent = capturedBinding.child ? await readRunRecord(cwd, input.parentRunId) : durable;
     live(); observeChildBridge(); observeRootBridge();
     await input.assertCurrent(); live(); observeChildBridge(); observeRootBridge();
@@ -5581,7 +5601,7 @@ export async function prepareWorkflowGoalCandidateChannel(cwd: string, run: Work
     // the pinned bridge.  The pin is a guard, never authority after removal.
     const bridgeAfterParent = capturedBinding.child
       ? activeProfileExceptionRequestBridges.get(capturedBinding.child) : undefined;
-    let root = parent.tasks.find(value => value.specId === policySpecId);
+    let root = parent.tasks.find((value ) => value.specId === policySpecId);
     let profileCurrentError: unknown;
     try {
       assertWorkflowGoalProfileConfigurationCurrent(prepared, root?.goalProfileConfiguration, input.policy);
@@ -5621,9 +5641,9 @@ export async function prepareWorkflowGoalCandidateChannel(cwd: string, run: Work
           observeChildBridge(); observeRootBridge();
           if (activeProfileExceptionRequestBridges.get(capturedBinding.child) !== undefined || !custodyCurrent())
             throw error;
-          actual = durable.tasks.find(value => value.taskId === task.taskId && value.specId === task.specId);
-          root = parent.tasks.find(value => value.specId === policySpecId);
-          const refreshedSource = refreshedCompiled.tasks.find(value => value.id === task.specId);
+          actual = durable.tasks.find((value ) => value.taskId === task.taskId && value.specId === task.specId);
+          root = parent.tasks.find((value ) => value.specId === policySpecId);
+          const refreshedSource = refreshedCompiled.tasks.find((value ) => value.id === task.specId);
           if (!actual || !refreshedSource ||
               !(candidateCompiledBinding(refreshedSource) === capturedBinding.compiledBinding ||
                 isOriginalPreparedTaskProfile(refreshedSource, capturedBinding.compiledBinding)) ||
@@ -5648,7 +5668,7 @@ export async function prepareWorkflowGoalCandidateChannel(cwd: string, run: Work
           live(); observeChildBridge(); observeRootBridge();
           if (!rootBridgeRefresh &&
               activeRootProfileExceptionRequestBridges.get(prepared) === originalRootBridge) {
-            const source = rootCompiled?.tasks.find(value => value.id === task.specId);
+            const source = rootCompiled?.tasks.find((value ) => value.id === task.specId);
             if (!rootBridgeCustodyCurrent(originalRootBridge) ||
                 !rootCompiled || !actual || !root?.goalProfileConfiguration || !source ||
                 candidateCompiledBinding(source) !== capturedBinding.compiledBinding ||
@@ -5678,10 +5698,10 @@ export async function prepareWorkflowGoalCandidateChannel(cwd: string, run: Work
               !rootPrivateCustodyCurrent())
             throw error;
           assertCandidateRoot(cwd, durable, input);
-          actual = durable.tasks.find(value => value.taskId === task.taskId && value.specId === task.specId);
+          actual = durable.tasks.find((value ) => value.taskId === task.taskId && value.specId === task.specId);
           parent = durable;
-          root = durable.tasks.find(value => value.specId === policySpecId);
-          const source = rootCompiled.tasks.find(value => value.id === task.specId);
+          root = durable.tasks.find((value ) => value.specId === policySpecId);
+          const source = rootCompiled.tasks.find((value ) => value.id === task.specId);
           if (!actual || !source ||
               candidateCompiledBinding(source) !== capturedBinding.compiledBinding ||
               goalHash(actual.runtime) !== goalHash(task.runtime) ||
@@ -5705,13 +5725,13 @@ export async function prepareWorkflowGoalCandidateChannel(cwd: string, run: Work
         generation?.generation !== boundGeneration ||
         !generationMember ||
         !["pending", "running"].includes(actual.status)) throw new Error("Goal candidate stale/foreign generation or attempt");
-    const authority = actual.launchAuthority?.records.find(value => value.grant.attemptKey === attemptKey);
+    const authority = actual.launchAuthority?.records.find((value ) => value.grant.attemptKey === attemptKey);
     if (authority && !["issued", "registered", "consumed"].includes(authority.state.phase)) throw new Error("Goal candidate authority revoked");
     observeRootBridge();
     if (released) {
       observeRootBridge();
-      const grant = actual.launchAuthority?.records.find(value => value.grant.attemptKey === attemptKey);
-      const barrier = actual.durableLaunchBarrier?.records.find(value => value.attemptKey === attemptKey);
+      const grant = actual.launchAuthority?.records.find((value ) => value.grant.attemptKey === attemptKey);
+      const barrier = actual.durableLaunchBarrier?.records.find((value ) => value.attemptKey === attemptKey);
       if (grant?.state.phase !== "consumed" || grant.grant.backendId !== "pi-subagent/headless" ||
           !barrier || !["released", "acknowledged"].includes(barrier.phase) || !barrier.releaseWinner ||
           barrier.launchAuthoritySha256 !== grant.grant.identitySha256 ||
@@ -5726,9 +5746,10 @@ export async function prepareWorkflowGoalCandidateChannel(cwd: string, run: Work
     if (capturedBinding.discriminator === "verifier")
       throw new Error("Goal verifier original producer workspace unavailable");
     const authority = engine.preview.definition.goal.authority;
-    if (!authority.allowedPaths.length || !authority.allowedEffects.includes("read")) throw new Error("Goal coding scope/read admission unavailable");
-    for (const path of [...authority.allowedPaths, ...authority.protectedPaths]) goalWorkspacePathCheck(path);
-    const repository = await lstat(join(cwd, ".git")).then(() => "git" as const, error => {
+    if (!(authority.allowedPaths.length || authority.referencePaths?.length) || !authority.allowedEffects.includes("read")) throw new Error("Goal source scope/read admission unavailable");
+    for (const path of [...authority.allowedPaths, ...(authority.referencePaths ?? []),
+        ...authority.protectedPaths]) goalWorkspacePathCheck(path);
+    const repository = await lstat(join(cwd, ".git")).then(() => "git" as const, (error ) => {
       if (error.code !== "ENOENT") throw error;
       return "nonGit" as const;
     });
@@ -5737,7 +5758,7 @@ export async function prepareWorkflowGoalCandidateChannel(cwd: string, run: Work
     if (!owner) throw new Error("Goal candidate original policy owner is unavailable");
     const ownerRun = await readRunRecord(cwd, owner.rootRunId);
     await current(false); live();
-    const ownerTask = ownerRun.tasks.find(value => value.specId === owner.policy.id);
+    const ownerTask = ownerRun.tasks.find((value ) => value.specId === owner.policy.id);
     if (!ownerTask) throw new Error("Goal candidate original policy owner task is unavailable");
     const directory = join(taskDir(cwd, owner.rootRunId, ownerTask.taskId), "artifacts", "goal-live",
       goalHash({ ownerRunId: owner.rootRunId, ownerTaskId: ownerTask.taskId, policy: owner.policy.id,
@@ -5752,12 +5773,18 @@ export async function prepareWorkflowGoalCandidateChannel(cwd: string, run: Work
     engine.workspace = prepareGoalWorkspaceHost({ originRoot: cwd, workspaceRoot: join(candidateDirectory, "candidate"),
       workspaceId: `goal-${workflowDefinitionFingerprint(engine.preview).slice(0, 32)}`, mode: goalWorkerTools(engine.preview.definition).includes("goal_candidate_write") ? "mutation" : "read-only", repository,
       scope: [...engine.preview.definition.goal.authority.allowedPaths].sort(),
+          referencePaths: [...(authority.referencePaths ?? [])].sort(),
+          ...(engine.preview.referenceManifest
+            ? { expectedReferenceManifest: engine.preview.referenceManifest }
+            : {}),
       protectedPaths: [...engine.preview.definition.goal.authority.protectedPaths].sort(), controlRoots: [join(cwd, ".pi")],
       artifactRoot: join(directory, "source"),
     }, { assertCurrent: () => engine.restriction!.current(), assertLive: () => engine.restriction!.live() });
   }
   try {
     const workspace = await engine.workspace;
+      if (engine.preview.referenceManifest)
+        engine.referenceWorkspace = workspace;
     await current(false); live();
     if (capturedBinding.discriminator === "verifier" &&
         (engine.workspace !== capturedBinding.sourceEvidence.workspacePromise ||
@@ -5775,12 +5802,12 @@ export async function prepareWorkflowGoalCandidateChannel(cwd: string, run: Work
     engine.restriction = { current: async () => { await current(true); }, live };
     const sourceProgress = capturedBinding.discriminator === "verifier"
       ? capturedBinding.sourceEvidence.sourceProgress
-      : engine.sourceProgress ??= createGoalCandidateSourceProgress();
+      : (engine.sourceProgress ??= createGoalCandidateSourceProgress());
     const owner = confirmationOwners.get(prepared);
     if (!owner) throw new Error("Goal candidate original policy owner is unavailable");
     const ownerRun = await readRunRecord(cwd, owner.rootRunId);
     await current(false); live();
-    const ownerTask = ownerRun.tasks.find(value => value.specId === owner.policy.id);
+    const ownerTask = ownerRun.tasks.find((value ) => value.specId === owner.policy.id);
     if (!ownerTask) throw new Error("Goal candidate original policy owner task is unavailable");
     const directory = join(taskDir(cwd, owner.rootRunId, ownerTask.taskId), "artifacts", "goal-live",
       goalHash({ ownerRunId: owner.rootRunId, ownerTaskId: ownerTask.taskId, policy: owner.policy.id,
@@ -5791,20 +5818,20 @@ export async function prepareWorkflowGoalCandidateChannel(cwd: string, run: Work
       goalSocketTemporaryParent("pi-goal-candidate-rpc-", join("rpc", "tools.sock")), "pi-goal-candidate-rpc-")));
     const removeSocketDirectory = () => removeGoalTemporaryDirectory(socketDirectory);
     try { await current(false); live(); } catch (error) { await removeSocketDirectory(); throw error; }
-    const channel = await openGoalCandidateToolChannel({
+    const channel = (await openGoalCandidateToolChannel({
       directory: join(socketDirectory, "rpc"), attemptKey, workspace, tools,
       evidenceRoot: join(taskDir(cwd, run.runId, task.taskId), "artifacts", "candidate-operations"),
       identity: { cwd, runId: run.runId, taskId: task.taskId, specId: task.specId, generation: boundGeneration },
       sourceProgress,
       assertCurrent: async () => (await current(true))!, assertLive: live, stopped: stop.signal,
-    }).catch(async (error: unknown) => { await removeSocketDirectory(); throw error; }) as GoalCandidateChannelBinding;
+    }).catch(async (error: unknown) => { await removeSocketDirectory(); throw error; }) ) as GoalCandidateChannelBinding;
     Object.defineProperties(channel, {
       [candidateChannelDiscriminatorBrand]: { value: capturedBinding.discriminator },
       [candidateChannelBindingBrand]: { value: capturedBinding },
     });
     const originalDrain = channel.drain;
     let byAdmission = candidateChannelsByAdmission.get(prepared);
-    if (!byAdmission) candidateChannelsByAdmission.set(prepared, byAdmission = new Set());
+    if (!byAdmission) candidateChannelsByAdmission.set(prepared, (byAdmission = new Set()));
     byAdmission.add(channel);
     channel.drain = async () => {
       retired = true; stop.dispose(); byAdmission!.delete(channel); await originalDrain(); await removeSocketDirectory();
@@ -7165,7 +7192,8 @@ function derivedGoalOracleSupported(verifier: GoalWorkflowSpec["goal"]["criteria
 }
 
 function withoutRecovery(preview: WorkflowEngineGoalPreview): WorkflowEngineGoalPreview {
-  const { recovery: _recovery, ...rest } = preview;
+  const { recovery: _recovery,
+    referenceManifest: _references, ...rest } = preview;
   return rest;
 }
 
@@ -7187,6 +7215,8 @@ export async function prepareWorkflowGoalPolicy(input: PolicyPreparation): Promi
     const capture = "goal" in original.capture.definition ? original.capture : embedded;
     if (!capture) throw new Error("Goal derived embedded policy capture unavailable");
     const definition = parseGoalWorkflowSpec(policy.definition);
+    if (definition.goal.authority.referencePaths?.length)
+      throw new Error("Goal derived references are unsupported before consent");
     const profile = freezeData({ ...root.preview.profile, templateFingerprint: policy.definitionFingerprint });
     const prepared = Object.freeze({ [policyAdmissionBrand]: true as const });
     preparedPolicies.set(prepared, { runtime: input.host.runtime, binding: policyPreparationBinding(input),
@@ -7269,9 +7299,17 @@ export async function prepareWorkflowGoalPolicy(input: PolicyPreparation): Promi
     // The candidate workspace observes exactly these paths at launch; refuse a
     // scope it cannot observe (for example a directory) before any consent or
     // provider request instead of failing after the planner has run.
+    let referenceManifest: GoalReferenceManifest | undefined;
     if (goalWorkerTools(definition).length) {
-      await assertGoalScopeObservableBeforeConsent(input.cwd, definition);
+      referenceManifest = await assertGoalScopeObservableBeforeConsent(input.cwd, definition);
       live();
+      if (
+        recovery?.seed &&
+        referenceManifest &&
+        goalHash(referenceManifest) !==
+          goalHash(recovery.seed.referenceManifest)
+      )
+        throw new Error("Goal recovery seed references changed before consent");
     }
     if (!executionProfile) {
       const inherited = buildWorkflowExecutionProfile({
@@ -7319,6 +7357,19 @@ export async function prepareWorkflowGoalPolicy(input: PolicyPreparation): Promi
     }
     const workflows: WorkflowGoalChildCapture[] = [];
     const sourceChecks: Array<() => Promise<void>> = [];
+    if (referenceManifest)
+      sourceChecks.push(async () => {
+        await current();
+        const observed = await assertGoalScopeObservableBeforeConsent(
+          input.cwd,
+          definition,
+        );
+        await current();
+        if (goalHash(observed) !== goalHash(referenceManifest))
+          throw new Error(
+            "Goal references changed after consent preview; fresh consent required",
+          );
+      });
     const captureDescendants = async (parent: GoalWorkflowSpec, parentSourcePath: string,
       parentRemainingDepth: number, parentDepth: number, activeSources: ReadonlySet<string>,
       activeDefinitions: ReadonlySet<string>): Promise<readonly WorkflowGoalChildCapture[]> => {
@@ -7358,7 +7409,19 @@ export async function prepareWorkflowGoalPolicy(input: PolicyPreparation): Promi
           throw new Error("Goal nested catalog requires standalone Goal children");
         const boundary = `Declared Goal child ${id} denied before consent`;
         const parentAuthority = parent.goal.authority, childAuthority = child.goal.authority;
-        if (childAuthority.allowedPaths.some(path => !parentAuthority.allowedPaths.includes(path)))
+        if (childAuthority.referencePaths?.some(
+            (path) => !parentAuthority.referencePaths?.includes(path),
+          )
+        )
+          throw new Error(
+            `${boundary}: referencePaths widen the immutable parent scope`,
+          );
+        if (childAuthority.referencePaths?.length)
+          throw new Error(
+            `${boundary}: reference-bearing derived Goals are unsupported`,
+          );
+        if (
+          childAuthority.allowedPaths.some(path => !parentAuthority.allowedPaths.includes(path)))
           throw new Error(`${boundary}: allowedPaths widen the immutable parent scope`);
         if (parentAuthority.protectedPaths.some(path => !childAuthority.protectedPaths.includes(path)))
           throw new Error(`${boundary}: protectedPaths weaken the immutable parent scope`);
@@ -7438,6 +7501,17 @@ export async function prepareWorkflowGoalPolicy(input: PolicyPreparation): Promi
         const parentAuthority = definition.goal.authority;
         const childAuthority = child.goal.authority;
         const boundary = `Declared Goal child ${id} denied before consent`;
+        if (childAuthority.referencePaths?.some(
+            (path) => !parentAuthority.referencePaths?.includes(path),
+          )
+        )
+          throw new Error(
+            `${boundary}: referencePaths widen the immutable parent scope`,
+          );
+        if (childAuthority.referencePaths?.length)
+          throw new Error(
+            `${boundary}: reference-bearing derived Goals are unsupported`,
+          );
         if (rootRemainingDepth - 1 < 1)
           throw new Error(`${boundary}: maxDepth exhausted`);
         // The original workspace grants exact manifest paths, not directory prefixes.
@@ -7621,7 +7695,8 @@ export async function prepareWorkflowGoalPolicy(input: PolicyPreparation): Promi
     assertGoalProfileCaptureRevisionProposalAvailable(proposal, profile, input.host.availableModels);
     assertGoalRequestAccountingAvailable(definition, profile, workflows);
     const preview = freezeData<WorkflowEngineGoalPreview>({ executionFoundation: "workflow-engine",
-      request: input.request, definition, profile, profileProposal: proposal, workflows, remainingDepth: rootRemainingDepth,
+      request: input.request, definition,
+      ...(referenceManifest ? { referenceManifest } : {}), profile, profileProposal: proposal, workflows, remainingDepth: rootRemainingDepth,
       exclusions: ["deployment", "credentials", "protected-backend-qualification",
         ...(definition.goal.authority.allowedEffects.includes("origin-apply") &&
           definition.goal.authority.allowedEffects.includes("candidate-write") ? [] : ["origin-apply"]),
@@ -7642,7 +7717,18 @@ export async function prepareWorkflowGoalPolicy(input: PolicyPreparation): Promi
     await recheck();
     const prepared = Object.freeze({ [policyAdmissionBrand]: true as const });
     preparedPolicies.set(prepared, { runtime: input.host.runtime, binding: policyPreparationBinding(input),
-      engine: { session, preview, agents, workerAgent, recheckSources: recheck,
+      engine: { session, preview, agents, workerAgent, recheckSources: async () => {
+          await recheck();
+          const host =
+            preparedPolicies.get(prepared)?.engine?.referenceWorkspace;
+          if (host && referenceManifest) {
+            if (!host.assertReferencesCurrent)
+              throw new Error(
+                "Goal reference original custody observer unavailable",
+              );
+            await host.assertReferencesCurrent();
+          }
+        },
         budget: createGoalRequestBudget(requestCap === undefined ? undefined :
           Math.max(0, requestCap - (recovery?.priorRequests ?? 0))), requestAttempts: new Map(),
         ...(recovery ? { recovery: { plan: recovery, seeded: false } } : {}) } });
@@ -7974,20 +8060,44 @@ async function captureWorkflowGoalVerifierSourceEvidence(input: PolicyPreparatio
       preparedPolicies.get(prepared)?.engine?.workspace !== workspacePromise ||
       preparedPolicies.get(prepared)?.engine?.sourceProgress !== sourceProgress)
     throw new Error("Goal verifier original producer custody changed during source capture");
-  const expected = freezeData(cloneGoalWorkflowData(
+  const expectedCandidate = freezeData(cloneGoalWorkflowData(
     candidate.files.map(file => ({ path: file.path, value: file.value })),
   )) as readonly GoalWorkspacePath[];
+  const referenceManifestHash = workspace.baseline.referenceManifest
+    ? goalHash(workspace.baseline.referenceManifest)
+    : null;
+  if (
+    referenceManifestHash !==
+    (engine.preview.referenceManifest
+      ? goalHash(engine.preview.referenceManifest)
+      : null)
+  )
+    throw new Error("Goal verifier consent reference identity changed");
+  const expectedReferences = freezeData(
+    await Promise.all(
+      (engine.preview.definition.goal.authority.referencePaths ?? [])
+        .slice()
+        .sort()
+        .map((path) => resolveGoalWorkspaceReadableSource(workspace, path)),
+    ),
+  );
+  await input.assertCurrent();
+  assertPreparedWorkflowGoalPolicyCurrent(input, prepared);
+  const expected = freezeData([...expectedCandidate, ...expectedReferences]);
   if (!expected.length) throw new Error("Goal verifier original producer source scope is empty");
   const admittedPaths = [...engine.preview.definition.goal.authority.allowedPaths].sort();
-  if (goalHash(expected.map(file => file.path)) !== goalHash(admittedPaths))
+  if (goalHash(expectedCandidate.map(file => file.path)) !== goalHash(admittedPaths))
     throw new Error("Goal verifier original producer source inventory changed");
   if (identity.kind === "host-candidate-snapshot") {
     const controlledFiles = readSimpleJsonPath(snapshot.source.control, "$.candidate.files");
     if (!Array.isArray(controlledFiles) ||
-        workflowDefinitionFingerprint(controlledFiles) !== workflowDefinitionFingerprint(expected))
+        workflowDefinitionFingerprint(controlledFiles) !== workflowDefinitionFingerprint(expectedCandidate))
       throw new Error("Goal verifier host candidate source inventory changed");
   }
-  const pathGuidance = JSON.stringify(admittedPaths);
+  const readablePaths = goalReadablePaths(engine.preview.definition.goal.authority);
+  if (goalHash(expected.map(file => file.path)) !== goalHash(readablePaths))
+    throw new Error("Goal verifier readable source inventory changed");
+  const pathGuidance = JSON.stringify(readablePaths);
   if (Buffer.byteLength(pathGuidance, "utf8") > 12 * 1024)
     throw new Error("Goal verifier original producer source guidance exceeds the bounded prompt");
   return Object.freeze({ producer, producerKey: key, producerRunId: producer.run.runId,
@@ -7996,7 +8106,10 @@ async function captureWorkflowGoalVerifierSourceEvidence(input: PolicyPreparatio
     producerCompiledBinding: producer.compiledBinding, criterionId: snapshot.criterionId,
     producerPreparation, producerAttempts, producerChannel, workspacePromise, workspace, sourceProgress,
     preparedRoot: workspace.workspaceRoot,
-    expected, pathGuidance,
+    expected, expectedCandidate,
+    expectedReferences,
+    referenceManifestHash,
+    pathGuidance,
     snapshotBinding: workflowDefinitionFingerprint(snapshot) });
 }
 
@@ -8443,6 +8556,10 @@ async function assertWorkflowGoalVerifierSourceEvidence(input: PolicyPreparation
       evidence.producerCompiledBinding !== evidence.producer.compiledBinding ||
       evidence.criterionId !== snapshot.criterionId ||
       evidence.preparedRoot !== evidence.workspace.workspaceRoot ||
+      evidence.referenceManifestHash !==
+        (evidence.workspace.baseline.referenceManifest
+          ? goalHash(evidence.workspace.baseline.referenceManifest)
+          : null) ||
       evidence.pathGuidance !== JSON.stringify(evidence.expected.map(file => file.path)) ||
       engine?.workspace !== evidence.workspacePromise ||
       engine.sourceProgress !== evidence.sourceProgress ||
@@ -8516,8 +8633,22 @@ async function assertWorkflowGoalVerifierSourceEvidence(input: PolicyPreparation
       candidateChannels.get(evidence.producerKey) !== evidence.producerChannel)
     throw new Error("Goal verifier original source custody changed during final observation");
   if (workflowDefinitionFingerprint(candidate.files.map(file => ({ path: file.path, value: file.value }))) !==
-      workflowDefinitionFingerprint(evidence.expected))
-    throw new Error("Goal verifier original source content changed");
+      workflowDefinitionFingerprint(evidence.expectedCandidate))
+    throw new Error("Goal verifier original candidate content changed");
+  const references = await Promise.all(
+    evidence.expectedReferences.map((file) =>
+      resolveGoalWorkspaceReadableSource(evidence.workspace, file.path),
+    ),
+  );
+  await input.assertCurrent();
+  assertPreparedWorkflowGoalPolicyCurrent(input, prepared);
+  assertRequestCustody();
+  assertProducerCustody();
+  if (
+    workflowDefinitionFingerprint(references) !==
+    workflowDefinitionFingerprint(evidence.expectedReferences)
+  )
+    throw new Error("Goal verifier original reference content changed");
   // Durable SDK counters are diagnostic, not a source of native-context authority.
   // Only this original request channel's last settled physical request can attest
   // the source-bearing Context, against this original candidate channel's ACKs.

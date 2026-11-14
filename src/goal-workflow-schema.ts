@@ -1,5 +1,6 @@
 import { validateDynamicWorkflows, validateGoalWorkflowMetadata } from "./artifact-graph-schema.js";
 import { cloneGoalWorkflowData } from "./goal-json.js";
+import { assertGoalWorkspacePathSets } from "./goal-workspace.js";
 import { GOAL_COMMAND_VERIFIER_PRODUCER, goalCommandVerifierConfigIssues } from "./goal-command-verifier.js";
 import { isSimpleJsonPath } from "./workflow-runtime.js";
 import {
@@ -39,6 +40,7 @@ const VERIFIER_KEYS = new Set([
 const SUBJECT_KEYS = new Set(["resultSlot", "artifact", "path"]);
 const AUTHORITY_KEYS = new Set([
 	"allowedPaths",
+	"referencePaths",
 	"protectedPaths",
 	"allowedEffects",
 ]);
@@ -399,7 +401,10 @@ function validateAuthority(value: unknown, path: string, issues: ValidationIssue
 	const authority = recordAt(value, path, issues);
 	if (!authority) return;
 	rejectUnknownKeys(authority, AUTHORITY_KEYS, path, issues);
-	for (const key of ["allowedPaths", "protectedPaths"] as const) {
+	for (const key of ["allowedPaths", "protectedPaths",
+		"referencePaths",
+	] as const) {
+		if (key === "referencePaths" && !Object.hasOwn(authority, key)) continue;
 		if (
 			!Array.isArray(authority[key]) ||
 			authority[key].some((item) => !isSafeRelativePath(item))
@@ -410,7 +415,33 @@ function validateAuthority(value: unknown, path: string, issues: ValidationIssue
 			});
 		}
 	}
-	if (!Array.isArray(authority.allowedEffects) || authority.allowedEffects.some((effect) => !EFFECTS.has(String(effect)))) {
+	if (Array.isArray(authority.referencePaths) &&
+		authority.referencePaths.length
+	) {
+		if (
+			!Array.isArray(authority.allowedEffects) ||
+			!authority.allowedEffects.includes("read")
+		)
+			issues.push({
+				path: `${path}.referencePaths`,
+				message: "requires explicit read permission",
+			});
+		try {
+			assertGoalWorkspacePathSets(
+				authority.allowedPaths as string[],
+				authority.referencePaths as string[],
+				authority.protectedPaths as string[],
+			);
+		} catch {
+			issues.push({
+				path,
+				message:
+					"requires exact supported nonconflicting file paths; only exact reference/protected overlap is permitted",
+			});
+		}
+	}
+	if (
+		!Array.isArray(authority.allowedEffects) || authority.allowedEffects.some((effect) => !EFFECTS.has(String(effect)))) {
 		issues.push({ path: `${path}.allowedEffects`, message: "must contain only declared Goal effects" });
 	}
 }

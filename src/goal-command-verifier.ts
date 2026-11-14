@@ -19,6 +19,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, sep } from "node:path";
 import { constants } from "node:fs";
+import { createHash } from "node:crypto";
 import { goalHash } from "./goal-json.js";
 import { goalFileContentIdentity, goalWorkspacePathCheck, type GoalFileValue } from "./goal-workspace.js";
 import type { GoalWorkspaceHostHandle } from "./goal-workspace-host.js";
@@ -133,9 +134,24 @@ function sbplString(value: string): string {
  * of common credential stores. Everything else keeps default access, matching
  * the workspace-write sandboxes of other coding agents.
  */
-export function goalCommandSandboxProfile(writableRoot: string, home = homedir()): string {
+export function goalCommandSandboxProfile(writableRoot: string, home = homedir(),
+	readOnlyPaths: readonly string[] = [],
+): string {
 	const deniedReads = [".ssh", ".aws", ".gnupg", ".config", ".pi", ".gjc", ".docker", ".kube", ".netrc",
 		".npmrc", ".pypirc", ".git-credentials", "Library/Keychains"].map(path => join(home, path));
+	// Exclude both the files and every ancestor: chmod alone cannot prevent
+	// unlink/rename or replacement of a containing directory in a writable copy.
+	const protectedNames = new Set<string>();
+	for (const file of readOnlyPaths) {
+		if (!isAbsolute(file) || !file.startsWith(`${writableRoot}${sep}`))
+			throw new Error("Goal sandbox reference escapes verification root");
+		for (let path = file; path !== writableRoot; path = dirname(path))
+			protectedNames.add(path);
+		protectedNames.add(writableRoot);
+	}
+	const writable = protectedNames.size
+		? `(require-all (subpath ${sbplString(writableRoot)}) ${[...protectedNames].map((path) => `(require-not (literal ${sbplString(path)}))`).join(" ")})`
+		: `(subpath ${sbplString(writableRoot)})`;
 	return [
 		"(version 1)",
 		"(allow default)",
@@ -144,31 +160,41 @@ export function goalCommandSandboxProfile(writableRoot: string, home = homedir()
 		"(deny network-bind (local ip))",
 		`(deny file-read* ${deniedReads.map(path => `(subpath ${sbplString(path)})`).join(" ")})`,
 		"(deny file-write*)",
-		`(allow file-write* (subpath ${sbplString(writableRoot)}) (literal "/dev/null") (literal "/dev/zero")`,
+		`(allow file-write* ${writable} (literal "/dev/null") (literal "/dev/zero")`,
 		'  (regex #"^/dev/fd/") (regex #"^/dev/tty"))',
 	].join("\n");
 }
 
 async function copyTree(source: string, target: string,
-	budget: { files: number; bytes: number; maxFiles: number; maxBytes: number }, top = true): Promise<void> {
+	budget: { files: number; bytes: number; maxFiles: number; maxBytes: number }, top = true,
+	references: readonly string[] = [],
+	prefix = "",
+	checkPreparation?: () => void,
+): Promise<void> {
+	checkPreparation?.();
 	await mkdir(target, { recursive: true });
 	for (const entry of await readdir(source, { withFileTypes: true })) {
+		checkPreparation?.();
 		// Repository metadata and workflow run state are not part of the tree under test.
 		if (top && (entry.name === ".git" || entry.name === ".pi")) continue;
+		const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
+		if (references.includes(relativePath)) continue; // Host installs captured bytes, never another live epoch.
 		const from = join(source, entry.name), to = join(target, entry.name);
-		if (entry.name === "node_modules" && entry.isDirectory()) {
+		if (entry.name === "node_modules" && entry.isDirectory() &&
+			!references.some((path) => path.startsWith(`${relativePath}/`))) {
 			// Dependencies are shared read-only: the sandbox denies writes outside the copy.
 			await symlink(from, to);
 			continue;
 		}
 		if (entry.isSymbolicLink()) { await symlink(await readlink(from), to); continue; }
-		if (entry.isDirectory()) { await copyTree(from, to, budget, false); continue; }
+		if (entry.isDirectory()) { await copyTree(from, to, budget, false, references, relativePath, checkPreparation); continue; }
 		if (!entry.isFile()) continue;
 		const info = await lstat(from);
 		budget.files += 1; budget.bytes += info.size;
 		if (budget.files > budget.maxFiles || budget.bytes > budget.maxBytes)
 			throw new Error("Goal command verifier workspace is too large to copy");
 		await copyFile(from, to);
+		checkPreparation?.();
 		await chmod(to, info.mode & 0o777);
 	}
 }
@@ -239,12 +265,27 @@ export async function runGoalCommandVerifier(input: {
 	const root = await realpath(await mkdtemp(join(tmpdir(), "goal-verify-")));
 	try {
 		const work = join(root, "work");
-		await copyTree(await realpath(input.originRoot), work, { files: 0, bytes: 0,
-			maxFiles: input.copyLimits?.files ?? MAX_COPY_FILES, maxBytes: input.copyLimits?.bytes ?? MAX_COPY_BYTES });
+		const references = input.workspace.baseline?.referenceManifest?.files ?? [];
+		// A separate preparation cap preserves the authored command's full run
+		// deadline while bounding dense/large reference-copy work before launch.
+		const preparationDeadline = performance.now() + (input.config.timeoutMs ?? GOAL_COMMAND_DEFAULT_TIMEOUT_MS);
+		const checkPreparation = references.length ? () => {
+			input.signal?.throwIfAborted();
+			if (performance.now() >= preparationDeadline)
+				throw new Error("Goal command reference preparation timed out; command was not run");
+		} : undefined;
+		if (references.length && !input.workspace.readReferencePage)
+			throw new Error("Goal command reference original host observer unavailable");
+		const copyBudget = { files: references.length, bytes: references.reduce((sum, file) => sum + file.bytes, 0),
+			maxFiles: input.copyLimits?.files ?? MAX_COPY_FILES, maxBytes: input.copyLimits?.bytes ?? MAX_COPY_BYTES };
+		if (copyBudget.files > copyBudget.maxFiles || copyBudget.bytes > copyBudget.maxBytes)
+			throw new Error("Goal command verifier workspace is too large to copy");
+		await copyTree(await realpath(input.originRoot), work, copyBudget, true, references.map((file) => file.path), "", checkPreparation);
 		const candidate = await input.workspace.inspectCandidate();
 		if (input.expectedCandidateHash !== undefined && goalHash(candidate) !== input.expectedCandidateHash)
 			throw new Error("Goal candidate changed before command verification");
 		for (const file of candidate.files) {
+			checkPreparation?.();
 			goalWorkspacePathCheck(file.path);
 			const target = join(work, ...file.path.split("/"));
 			await assertRealDirectoryPath(work, file.path);
@@ -257,6 +298,58 @@ export async function runGoalCommandVerifier(input: {
 			await rm(target, { force: true });
 			await writeFile(target, loaded.bytes, { mode: loaded.mode === "0755" ? 0o755 : 0o644 });
 		}
+		const protectedCopies: string[] = [];
+		for (const reference of references) {
+			checkPreparation?.();
+			const target = join(work, ...reference.path.split("/"));
+			await assertRealDirectoryPath(work, reference.path);
+			await mkdir(dirname(target), { recursive: true });
+			const destination = await open(
+				target,
+				constants.O_WRONLY |
+					constants.O_CREAT |
+					constants.O_EXCL |
+					constants.O_NOFOLLOW,
+				0o600,
+			);
+			try {
+				const hash = createHash("sha256");
+				let bytes = 0,
+					cursor: string | undefined;
+				for (;;) {
+					input.signal?.throwIfAborted();
+					checkPreparation?.();
+					const page = await input.workspace.readReferencePage!(reference.path, cursor);
+					checkPreparation?.();
+					const content = Buffer.from(page.page.content, page.page.encoding);
+					hash.update(content);
+					bytes += content.length;
+					if (bytes > reference.bytes)
+						throw new Error("Goal command reference copy exceeds consent-bound bytes");
+					await destination.writeFile(content);
+					if (page.page.eof) break;
+					if (!page.page.nextCursor || !content.length)
+						throw new Error("Goal command reference copy failed to advance");
+					cursor = page.page.nextCursor;
+				}
+				if (bytes !== reference.bytes || hash.digest("hex") !== reference.sha256)
+					throw new Error(
+						"Goal command reference copy differs from consent-bound bytes",
+					);
+				// Preserve the observed origin mode in its manifest, not as a write
+				// grant (or an unreadable group-only mode) in the private verifier copy.
+				await destination.chmod(0o444 | (reference.mode & 0o111));
+				await destination.sync();
+			} finally {
+				await destination.close();
+			}
+			protectedCopies.push(target);
+		}
+		// Recheck source/mode drift and private artifact custody before launching.
+		if (
+			goalHash(await input.workspace.inspectCandidate()) !== goalHash(candidate)
+		)
+			throw new Error("Goal sources changed during command copy");
 		const home = join(root, "home"), temp = join(root, "tmp");
 		await mkdir(home); await mkdir(temp);
 		const cwd = input.config.cwd ? join(work, ...input.config.cwd.split("/")) : work;
@@ -271,10 +364,11 @@ export async function runGoalCommandVerifier(input: {
 		// A stop during copy/overlay must not start the command.
 		input.signal?.throwIfAborted();
 		const started = Date.now();
+		checkPreparation?.();
 		const outcome = await new Promise<{ exitCode: number | null; signal: string | null; timedOut: boolean;
 			stdout: string; stderr: string }>((resolve, reject) => {
 			if (input.signal?.aborted) { reject(input.signal.reason); return; }
-			const child = spawn(SANDBOX_EXEC, ["-p", goalCommandSandboxProfile(root), ...input.config.argv], {
+			const child = spawn(SANDBOX_EXEC, ["-p", goalCommandSandboxProfile(root, homedir(), protectedCopies), ...input.config.argv], {
 				cwd, detached: true, stdio: ["ignore", "pipe", "pipe"],
 				env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: temp, LANG: "en_US.UTF-8",
 					TERM: "dumb", CI: "1", NO_COLOR: "1" },
@@ -307,6 +401,10 @@ export async function runGoalCommandVerifier(input: {
 			});
 		});
 		input.signal?.throwIfAborted();
+		if (
+			goalHash(await input.workspace.inspectCandidate()) !== goalHash(candidate)
+		)
+			throw new Error("Goal sources changed during command verification");
 		// sandbox-exec exits 71 when it cannot exec the command itself: that is a
 		// definition problem, not a verdict about the candidate.
 		if (outcome.exitCode === SANDBOX_EXEC_FAILURE && /^sandbox-exec: execvp\(\) of .* failed/m.test(outcome.stderr))

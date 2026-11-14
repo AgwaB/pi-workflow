@@ -166,8 +166,20 @@ function executionConsent(preview: unknown): string {
 	const protectedPaths = Array.isArray(authority.protectedPaths) ? authority.protectedPaths.map(String) : [];
 	const effects = Array.isArray(authority.allowedEffects) ? authority.allowedEffects.map(String) : [];
 	const writes = effects.includes("candidate-write");
-	lines.push("", "  What it may change", ...pathLines(writes ? allowed : [], "No files"));
-	if (protectedPaths.length) lines.push("  What it never changes", ...pathLines(protectedPaths, "Nothing listed"));
+	const references = Array.isArray(authority.referencePaths)
+		? authority.referencePaths.map(String)
+		: [];
+	lines.push("", "  What it may change", ...pathLines(writes ? allowed : [], "No files"),
+	);
+	if (references.length)
+		lines.push(
+			"",
+			"  Read-only reference inputs",
+			...pathLines(references, "None"),
+		);
+	if (protectedPaths.length) lines.push("  What it never changes", ...pathLines(protectedPaths, "Nothing listed"),
+			...bullet("Protection alone does not permit reading content."),
+		);
 	lines.push("", "  When it succeeds");
 	if (!writes) lines.push(...bullet("Nothing is written; it only reads and checks."));
 	else if (effects.includes("origin-apply"))
@@ -211,9 +223,12 @@ function childConsentLines(child: Json): string[] {
 		lines.push(...bullet(`Its objective: ${text(goal.objective)}`));
 		for (const criterion of Array.isArray(goal.criteria) ? goal.criteria : []) lines.push(...bullet(criterionSentence(criterion)));
 		const authority = isRecord(goal.authority) ? goal.authority : {};
-		for (const [label, values] of [["May change", authority.allowedPaths], ["Must not change", authority.protectedPaths]] as const)
+		const effects = Array.isArray(authority.allowedEffects)
+			? authority.allowedEffects.map(String)
+			: [];
+		for (const [label, values] of [[effects.includes("candidate-write") ? "May change": "Read-only scope", authority.allowedPaths], ["Read-only reference", authority.referencePaths],
+			["Must not change (not a read grant)", authority.protectedPaths]] as const)
 			for (const path of Array.isArray(values) ? values : []) lines.push(...bullet(`${label}: ${String(path)}`));
-		const effects = Array.isArray(authority.allowedEffects) ? authority.allowedEffects.map(String) : [];
 		lines.push(...bullet(`May: ${describeGoalEffects(effects, Array.isArray(child.workflows) && child.workflows.length > 0)}`));
 	}
 	for (const agent of Array.isArray(child.agents) ? child.agents.filter(isRecord) : []) {

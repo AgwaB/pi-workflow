@@ -85,3 +85,71 @@ test('W10 candidate cannot switch scope/workspace/baseline or reset index', () =
   }
   assert.deepEqual(b, baseline());
 });
+
+test("reference-only workspace uses a new strict contract without weakening v1", () => {
+  const referenceManifest = {
+    schemaVersion: 1,
+    files: [
+      {
+        path: "source.txt",
+        sha256: h("source"),
+        bytes: 3,
+        lines: 1,
+        mode: 0o444,
+        links: 1,
+      },
+    ],
+  };
+  const b = {
+    schemaVersion: 2,
+    workspaceId: "reference-only",
+    mode: "read-only",
+    scope: [],
+    inputManifest: [],
+    protectedPaths: ["source.txt"],
+    referenceManifest,
+    origin: {
+      schemaVersion: 1,
+      originId: "fixture-root",
+      repository: "nonGit",
+      headDigest: null,
+      indexDigest: null,
+      files: [],
+    },
+  };
+  assert.deepEqual(parseGoalWorkspaceBaseline(JSON.stringify(b)), b);
+  const c = initialGoalCandidate(b);
+  assert.equal(c.schemaVersion, 2);
+  assert.deepEqual(c.files, []);
+  assert.deepEqual(goalWorkspaceDelta(b, c).paths, []);
+  assert.equal(goalWorkspaceRequirement(b), "no-worktree");
+  assert.throws(() => parseGoalWorkspaceBaseline({ ...b, schemaVersion: 1 }));
+  assert.throws(() => parseGoalWorkspaceBaseline({ ...b, mode: "mutation" }));
+  assert.throws(() =>
+    parseGoalWorkspaceBaseline({
+      ...b,
+      referenceManifest: { schemaVersion: 1, files: [] },
+    }),
+  );
+  assert.throws(() => goalWorkspaceDelta(b, { ...c, schemaVersion: 1 }));
+  assert.throws(() =>
+    updateGoalCandidate(b, c, [{ path: "source.txt", value: bytes("stolen") }]),
+  );
+  const changedMode = structuredClone(b);
+  changedMode.referenceManifest.files[0].mode = 0o644;
+  assert.notEqual(
+    goalHash(parseGoalWorkspaceBaseline(changedMode)),
+    goalHash(b),
+  );
+  let invoked = false;
+  const getter = { ...b };
+  Object.defineProperty(getter, "schemaVersion", {
+    enumerable: true,
+    get() {
+      invoked = true;
+      return 2;
+    },
+  });
+  assert.throws(() => parseGoalWorkspaceBaseline(getter));
+  assert.equal(invoked, false);
+});

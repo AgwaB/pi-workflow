@@ -5,6 +5,26 @@ import { formatGoalExecutionConsent, formatGoalProfileExceptionConsent, isGoalPr
 import { GoalConsentDialog, showGoalConsentDialog } from "../../.tmp/unit/goal-consent-dialog.js";
 
 const rubric = (id, statement) => ({ id, verifier: { kind: "model-rubric", config: { rubric: { statement } } } });
+
+test("consent separates read-only references from editable and merely protected files", () => {
+  const p = preview();
+  p.definition.goal.authority.referencePaths = [
+    "reference.txt",
+    "protected-ref.txt",
+  ];
+  p.definition.goal.authority.protectedPaths.push("protected-ref.txt");
+  const summary = formatGoalExecutionConsent(p);
+  assert.match(
+    summary,
+    /Read-only reference inputs\n    • reference.txt\n    • protected-ref.txt/,
+  );
+  assert.match(summary, /Protection alone does not permit reading content/);
+  const changes = summary.slice(
+    summary.indexOf("What it may change"),
+    summary.indexOf("Read-only reference inputs"),
+  );
+  assert.doesNotMatch(changes, /reference.txt|protected-ref.txt/);
+});
 function preview(overrides = {}) {
   return {
     request: "Fix CSV.\n\nTarget: Make its tests pass.", generationLimit: 10,
