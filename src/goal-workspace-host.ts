@@ -65,9 +65,13 @@ interface PhysicalIdentity {
 	nlink?: number;
 }
 
-interface ProtectedObservation {
-	path: string;
+interface FileObservation {
 	value: GoalFileValue | null;
+	mode: number | null;
+}
+
+interface ProtectedObservation extends FileObservation {
+	path: string;
 }
 
 export interface GoalWorkspaceHostRequest {
@@ -1206,7 +1210,8 @@ async function observeProtectedPaths(
 	return Promise.all(
 		paths.map(async (path) => ({
 			path,
-			value: await observeManifestFile(root, path),
+			// Protected files are never materialized; preserve their actual permissions for drift checks.
+			...await observeFile(root, path, true),
 		})),
 	);
 }
@@ -1217,8 +1222,18 @@ async function observeManifestFile(
 	artifactRoot?: string,
 	version = "worktree",
 ): Promise<GoalFileValue | null> {
+	return (await observeFile(root, relativePath, false, artifactRoot, version)).value;
+}
+
+async function observeFile(
+	root: string,
+	relativePath: string,
+	protectedFile: boolean,
+	artifactRoot?: string,
+	version = "worktree",
+): Promise<FileObservation> {
 	const opened = await openPathWithPinnedAncestors(root, relativePath);
-	if (opened === null) return null;
+	if (opened === null) return { value: null, mode: null };
 	let temporary: string | undefined;
 	let stagedIdentity: Stats | undefined;
 	let failure: unknown;
@@ -1228,7 +1243,7 @@ async function observeManifestFile(
 		if (!before.isFile() || before.nlink !== 1)
 			throw new Error(`Goal path is not a one-link regular file: ${relativePath}`);
 		const mode = before.mode & 0o777;
-		if (mode !== 0o644 && mode !== 0o755)
+		if (!protectedFile && mode !== 0o644 && mode !== 0o755)
 			throw new Error(`Goal path mode is unsupported: ${relativePath}`);
 		const chunks: Buffer[] = [];
 		const hash = createHash("sha256");
@@ -1298,13 +1313,15 @@ async function observeManifestFile(
 		}
 		const normalizedMode = mode === 0o755 ? "0755" : "0644";
 		if (bytesRead <= MAX_FILE_BYTES) return {
-			kind: "file", links: 1, mode: normalizedMode,
-			hex: Buffer.concat(chunks).toString("hex"),
+			mode: before.mode & 0o7777,
+			value: { kind: "file", links: 1, mode: normalizedMode,
+				hex: Buffer.concat(chunks).toString("hex") },
 		};
 		return {
-			kind: "artifact", links: 1, mode: normalizedMode, locator,
-			sha256: hash.digest("hex"), bytes: bytesRead,
-			lines: bytesRead === 0 ? 0 : newlines + (lastByte === 10 ? 0 : 1),
+			mode: before.mode & 0o7777,
+			value: { kind: "artifact", links: 1, mode: normalizedMode, locator,
+				sha256: hash.digest("hex"), bytes: bytesRead,
+				lines: bytesRead === 0 ? 0 : newlines + (lastByte === 10 ? 0 : 1) },
 		};
 	} catch (error) {
 		failure = error;

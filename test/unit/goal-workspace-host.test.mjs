@@ -619,6 +619,81 @@ async function disposableRoot(t) {
   return root;
 }
 
+test("NONAUTHORITY protected files retain readable permissions independently of editable manifests", async t => {
+  for (const repository of ["git", "nonGit"]) for (const mode of [0o444, 0o555, 0o600]) {
+    await t.test(`${repository} protected ${mode.toString(8)}`, async t => {
+      const root = await realpath(await disposableRoot(t));
+      await writeFile(join(root, "input.txt"), "editable");
+      const protectedFile = join(root, "protected.txt");
+      const bytes = mode === 0o555 ? Buffer.alloc(300000, 42) : Buffer.from("sealed\n");
+      await writeFile(protectedFile, bytes);
+      await chmod(protectedFile, mode);
+      if (repository === "git") {
+        await git(root, "init", "-q");
+        await git(root, "config", "user.name", "Goal Test");
+        await git(root, "config", "user.email", "goal@example.invalid");
+        await git(root, "add", "input.txt", "protected.txt");
+        await git(root, "commit", "-qm", "fixture");
+      }
+      const observed = await observeGoalWorkspaceOrigin({ originRoot: root, repository,
+        scope: ["input.txt"], protectedPaths: ["protected.txt"] });
+      assert.equal(observed.files.length, 1, "protected files never become editable manifest entries");
+      assert.equal(observed.files[0].path, "input.txt");
+      assert.equal((await fsPromises.stat(protectedFile)).mode & 0o7777, mode);
+      assert.deepEqual(await readFile(protectedFile), bytes);
+      assert.deepEqual((await fsPromises.readdir(root)).sort(), repository === "git"
+        ? [".git", "input.txt", "protected.txt"] : ["input.txt", "protected.txt"]);
+    });
+  }
+  for (const drift of ["bytes", "writable-mode", "read-only-mode"]) {
+    await t.test(`protected 444 detects ${drift} after preparation`, async t => {
+      const root = await realpath(await disposableRoot(t)), origin = join(root, "origin");
+      await mkdir(origin);
+      await writeFile(join(origin, "input.txt"), "editable");
+      const protectedFile = join(origin, "protected.txt");
+      await writeFile(protectedFile, "sealed");
+      await chmod(protectedFile, 0o444);
+      const host = await prepareGoalWorkspaceHost({ originRoot: origin, workspaceRoot: join(root, "candidate"),
+        workspaceId: "protected-mode", mode: "mutation", repository: "nonGit",
+        scope: ["input.txt"], protectedPaths: ["protected.txt"] });
+      await host.inspectCandidate();
+      await assert.rejects(host.writeCandidate("protected.txt", goalHash(null), "bad"), /manifest/);
+      if (drift === "bytes") {
+        await fsPromises.rename(protectedFile, `${protectedFile}.retained`);
+        await writeFile(protectedFile, "changed", { mode: 0o444 });
+      } else await chmod(protectedFile, drift === "writable-mode" ? 0o644 : 0o400);
+      await assert.rejects(host.inspectCandidate(), /protected input drifted/);
+      assert.equal((await host.cleanup()).status, "retained");
+    });
+  }
+  for (const kind of ["symlink", "hardlink", "parent-symlink"]) {
+    await t.test(`protected paths still reject ${kind}`, async t => {
+      const root = await realpath(await disposableRoot(t));
+      await writeFile(join(root, "input.txt"), "editable");
+      await mkdir(join(root, "real"));
+      const source = join(root, "real", "sealed.txt");
+      await writeFile(source, "sealed");
+      await chmod(source, 0o444);
+      let path = "protected.txt";
+      if (kind === "symlink") await symlink(source, join(root, path));
+      else if (kind === "hardlink") await link(source, join(root, path));
+      else { await symlink(join(root, "real"), join(root, "alias")); path = "alias/sealed.txt"; }
+      await assert.rejects(observeGoalWorkspaceOrigin({ originRoot: root, repository: "nonGit",
+        scope: ["input.txt"], protectedPaths: [path] }), error => /symlink|symbolic|one-link/.test(error.message) ||
+          (kind === "parent-symlink" && error.code === "ENOTDIR"));
+    });
+  }
+  for (const mode of [0o444, 0o555, 0o600]) {
+    await t.test(`editable manifest still rejects ${mode.toString(8)}`, async t => {
+      const root = await realpath(await disposableRoot(t));
+      await writeFile(join(root, "input.txt"), "editable");
+      await chmod(join(root, "input.txt"), mode);
+      await assert.rejects(observeGoalWorkspaceOrigin({ originRoot: root, repository: "nonGit", scope: ["input.txt"] }),
+        error => error.message === "Goal path mode is unsupported: input.txt");
+    });
+  }
+});
+
 test("NONAUTHORITY metadata-only origin observations preserve whole bytes without publication authority", async t => {
   for (const repository of ["git", "nonGit"]) {
     await t.test(repository, async t => {
