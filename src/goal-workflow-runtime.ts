@@ -17,6 +17,7 @@ import { lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, type File
 import { constants, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { channel as diagnosticChannel } from "node:diagnostics_channel";
 import { parseWorkflow } from "./schema.js";
 import { sameRawVersion } from "./workflow-raw-contract.js";
@@ -7155,7 +7156,10 @@ export function restrictWorkflowGoalCandidateLaunch(run: WorkflowRunRecord, task
   }
 }
 
-function policyPreparationBinding(input: PolicyPreparation): string {
+type GoalPolicyBindingInput = Pick<PolicyPreparation, "cwd" | "policy" | "request" |
+  "ancestryRootRunId" | "parentRunId" | "executionProfileName">;
+
+function policyPreparationBinding(input: GoalPolicyBindingInput): string {
   return workflowDefinitionFingerprint({
     cwd: input.cwd, policy: input.policy.goal, request: input.request,
     ancestryRootRunId: input.ancestryRootRunId, parentRunId: input.parentRunId,
@@ -7173,6 +7177,130 @@ export function assertPreparedWorkflowGoalPolicyCurrent(input: PolicyPreparation
     throw new Error("Goal policy prepared admission is unavailable or mismatched");
   if (!captured.engine) throw new Error("Goal policy ordinary engine admission is unavailable");
   input.host.runtime.assertWorkflowEngineSession(captured.engine.session);
+}
+
+const hostLifetimeBrand: unique symbol = Symbol("workflow.goalHostLifetime");
+/** Original admission/session fence only, NOT permission to execute or approve. */
+export interface PreparedWorkflowGoalHostLifetime { readonly [hostLifetimeBrand]: true }
+type GoalHostLifetimeState = {
+  readonly prepared: PreparedWorkflowGoalPolicyAdmission;
+  readonly preparation: NonNullable<ReturnType<typeof preparedPolicies.get>>;
+  readonly engine: NonNullable<NonNullable<ReturnType<typeof preparedPolicies.get>>["engine"]>;
+  readonly owner: NonNullable<ReturnType<typeof confirmationOwners.get>>;
+  readonly binding: GoalPolicyBindingInput;
+  readonly configuration: WorkflowGoalProfileConfiguration;
+  readonly controller: AbortController;
+  readonly fences: Set<() => void | Promise<void>>;
+  drain?: Promise<void>;
+  drained?: boolean;
+};
+const hostCleanupContext = new AsyncLocalStorage<ReadonlySet<GoalHostLifetimeState>>();
+const hostLifetimes = new WeakMap<PreparedWorkflowGoalHostLifetime, GoalHostLifetimeState>();
+const hostLifetimesByAdmission = new WeakMap<PreparedWorkflowGoalPolicyAdmission, PreparedWorkflowGoalHostLifetime>();
+function originalGoalHostLifetime(handle: PreparedWorkflowGoalHostLifetime): GoalHostLifetimeState {
+  const state = handle && typeof handle === "object" ? hostLifetimes.get(handle) : undefined;
+  if (!state) throw new Error("Goal original host lifetime required");
+  return state;
+}
+function revokeGoalHostLifetime(state: GoalHostLifetimeState): Promise<void> {
+  if (state.drain) {
+    if (!state.drained && hostCleanupContext.getStore()?.has(state)) {
+      const refused = Promise.reject<void>(new Error("Goal host cleanup cannot join its own lifetime drain"));
+      void refused.catch(() => undefined);
+      return refused;
+    }
+    return state.drain;
+  }
+  // Publish before abort listeners or cleanup hooks can reenter revocation.
+  let resolveDrain!: () => void, rejectDrain!: (error: unknown) => void;
+  state.drain = new Promise<void>((resolve, reject) => { resolveDrain = resolve; rejectDrain = reject; });
+  const fences = [...state.fences];
+  state.controller.abort(new Error("Goal original host lifetime revoked"));
+  const writes: Promise<void>[] = [];
+  const ancestry = new Set(hostCleanupContext.getStore());
+  ancestry.add(state);
+  for (const fence of fences) {
+    try {
+      const result = hostCleanupContext.run(ancestry, fence);
+      if (result === state.drain) throw new Error("Goal host cleanup cannot join its own lifetime drain");
+      writes.push(Promise.resolve(result));
+    } catch (error) { writes.push(Promise.reject(error)); }
+  }
+  void Promise.allSettled(writes).then(results => {
+    state.drained = true;
+    const failed = results.find(result => result.status === "rejected");
+    if (failed?.status === "rejected") rejectDrain(failed.reason);
+    else resolveDrain();
+  });
+  void state.drain.catch(() => undefined);
+  return state.drain;
+}
+
+/** Minted only from the original confirmed/published root admission. The long
+ * lifetime deliberately retains no producer/scheduler assertCurrent or lease.
+ * Source rechecks use the initial admission's root-stop/source observer. */
+export function captureWorkflowGoalHostLifetime(input: PolicyPreparation,
+  prepared: PreparedWorkflowGoalPolicyAdmission): PreparedWorkflowGoalHostLifetime {
+  assertPreparedWorkflowGoalPolicyCurrent(input, prepared);
+  assertWorkflowGoalConfirmationOwnerCurrent(prepared);
+  const owner = confirmationOwners.get(prepared)!;
+  if (owner.prepared !== prepared || owner.rootRunId !== input.parentRunId ||
+      input.parentRunId !== input.ancestryRootRunId)
+    throw new Error("Goal host lifetime requires the original root confirmation owner");
+  const prior = hostLifetimesByAdmission.get(prepared);
+  if (prior) { assertWorkflowGoalHostLifetimeCurrent(prior); return prior; }
+  const preparation = preparedPolicies.get(prepared)!;
+  const engine = preparation.engine!;
+  const handle = Object.freeze({ [hostLifetimeBrand]: true as const });
+  const binding = Object.freeze({ cwd: input.cwd, policy: input.policy, request: input.request,
+    ancestryRootRunId: input.ancestryRootRunId, parentRunId: input.parentRunId,
+    executionProfileName: input.executionProfileName });
+  const state: GoalHostLifetimeState = { prepared, preparation, engine, owner, binding,
+    configuration: workflowGoalProfileConfiguration(prepared), controller: new AbortController(), fences: new Set() };
+  hostLifetimes.set(handle, state);
+  hostLifetimesByAdmission.set(prepared, handle);
+  try {
+    preparation.runtime.bindWorkflowEngineSessionFence(engine.session, () => revokeGoalHostLifetime(state));
+    assertWorkflowGoalHostLifetimeCurrent(handle);
+  } catch (error) { void revokeGoalHostLifetime(state); throw error; }
+  return handle;
+}
+
+/** Synchronous original-host fence; still not effect authority. */
+export function assertWorkflowGoalHostLifetimeCurrent(handle: PreparedWorkflowGoalHostLifetime): void {
+  const state = originalGoalHostLifetime(handle);
+  try {
+    state.controller.signal.throwIfAborted();
+    assertHumanFamilyKnown(state.prepared);
+    if (preparedPolicies.get(state.prepared) !== state.preparation ||
+        state.preparation.engine !== state.engine || confirmationOwners.get(state.prepared) !== state.owner ||
+        state.preparation.binding !== policyPreparationBinding(state.binding) ||
+        workflowGoalProfileConfiguration(state.prepared) !== state.configuration)
+      throw new Error("Goal original host admission/profile changed");
+    state.preparation.runtime.assertWorkflowEngineSession(state.engine.session);
+    assertWorkflowGoalProfileConfigurationCurrent(state.prepared, state.configuration, state.binding.policy);
+    state.controller.signal.throwIfAborted();
+  } catch (error) { void revokeGoalHostLifetime(state); throw error; }
+}
+export async function assertWorkflowGoalHostLifetimeSourcesCurrent(handle: PreparedWorkflowGoalHostLifetime): Promise<void> {
+  const state = originalGoalHostLifetime(handle);
+  assertWorkflowGoalHostLifetimeCurrent(handle);
+  try { await state.engine.recheckSources(); }
+  catch (error) { void revokeGoalHostLifetime(state); throw error; }
+  assertWorkflowGoalHostLifetimeCurrent(handle);
+}
+export function workflowGoalHostLifetimeSignal(handle: PreparedWorkflowGoalHostLifetime): AbortSignal {
+  return originalGoalHostLifetime(handle).controller.signal;
+}
+/** Native bounded owned cleanup only; never arbitrary UI/driver completion. */
+export function bindWorkflowGoalHostLifetimeFence(handle: PreparedWorkflowGoalHostLifetime,
+  fence: () => void | Promise<void>): void {
+  assertWorkflowGoalHostLifetimeCurrent(handle);
+  if (typeof fence !== "function") throw new Error("Goal original host cleanup callback required");
+  originalGoalHostLifetime(handle).fences.add(fence);
+}
+export function revokeWorkflowGoalHostLifetime(handle: PreparedWorkflowGoalHostLifetime): Promise<void> {
+  return revokeGoalHostLifetime(originalGoalHostLifetime(handle));
 }
 
 export function workflowEngineGoalChildCatalog(input: PolicyPreparation,
