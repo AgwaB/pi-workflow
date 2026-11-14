@@ -605,7 +605,7 @@ export function captureGoalNativeReadWitness(context: unknown, attemptKey: strin
           result.inconsistentPages === true ||
           !(result.status === "ok" && result.eof === true && result.stopReason === "eof" ||
             result.status === "partial" && result.partial === true &&
-            ["page-limit", "aggregate-limit"].includes(result.stopReason as string)))
+            ["page-limit", "aggregate-limit", "time-budget"].includes(result.stopReason as string)))
         throw new Error("Goal native read batch is blocked, UNKNOWN, historical, or inconsistent");
       const pages = safeNativeArray(result.pages, "batch pages");
       if (!pages.length || pages.length > 32 || result.returnedPages !== pages.length)
@@ -844,12 +844,14 @@ export async function openGoalCandidateToolChannel(input: {
         operation.authority = await check();
         if (poisoned) throw new Error("Goal candidate unresolved UNKNOWN outcome");
         validate();
-        const before = await input.workspace.inspectCandidate();
-        await check(operation);
         const referenceRead = data.tool === GOAL_CANDIDATE_TOOLS[0] && !input.workspace.baseline.scope.includes(params.path);
+        // The original reference resolver already performs this complete
+        // inspection. Keep W's wrapper-visible pre/post observations unchanged.
+        const before = referenceRead ? undefined : await input.workspace.inspectCandidate();
+        await check(operation);
         const file = referenceRead
           ? await resolveGoalWorkspaceReadableSource(input.workspace, params.path)
-          : before.files.find(value => value.path === params.path);
+          : before?.files.find(value => value.path === params.path);
         if (referenceRead) await check(operation);
         if (!file) throw new Error("Goal candidate omitted admitted path");
         const action = params.operation ?? "replace";
@@ -1341,6 +1343,8 @@ async function executeGoalCandidateReadBatch(channel: GoalCandidateToolChannel, 
   const identity = Object.freeze({ channelId: originalChannel.channelId, attemptKey: originalChannel.attemptKey });
   const pages: Array<Record<string, unknown>> = [];
   const batch = batchAbortSignal(signal);
+  const startedAt = performance.now();
+  let longestPageMs = 0;
   let cursor = originalParams.cursor;
   let path: unknown, artifact: unknown, expectedDigest: unknown, sourceDigest: string | undefined,
     batchSourceReceiptIdentity: Record<string, string> | undefined, sourceAbsent = false;
@@ -1348,6 +1352,16 @@ async function executeGoalCandidateReadBatch(channel: GoalCandidateToolChannel, 
   let stopReason = "page-limit";
   try {
     for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
+      // Yield only settled progress, reserving at least a quarter of the
+      // unchanged hard deadline and twice the slowest complete exchange so far.
+      // This is conservative admission, not a latency guarantee: real aborts
+      // and unexpected active-operation timeouts retain their original result.
+      if (pageIndex > 0 && !batch.signal.aborted &&
+          performance.now() - startedAt + Math.max(GOAL_AUTHENTICATED_ACTIVE_TIMEOUT / 4,
+            longestPageMs * 2) >= GOAL_AUTHENTICATED_ACTIVE_TIMEOUT) {
+        stopReason = "time-budget";
+        break;
+      }
       // Do not start an exchange that could leave no room for its fully
       // authenticated response and its terminal envelope.
       if (pageIndex > 0 && Buffer.byteLength(goalJson({ schema: "goal-candidate-read-batch-v1", status: "ok",
@@ -1362,9 +1376,11 @@ async function executeGoalCandidateReadBatch(channel: GoalCandidateToolChannel, 
       const operationId = pageIndex === 0 ? toolCallId :
         candidateReadDerivedId(identity, toolCallId, originalParams, pageIndex);
       let result: Result;
+      const pageStartedAt = performance.now();
       try {
         result = await callGoalCandidateTool(originalChannel, operationId,
           GOAL_CANDIDATE_TOOLS[0], pageParams, batch.signal);
+        longestPageMs = Math.max(longestPageMs, performance.now() - pageStartedAt);
       } catch (error) {
         if (pageIndex === 0) throw error;
         terminal = boundedBatchTerminal({ status: "blocked", denial: true, message: String(error) });
@@ -1451,7 +1467,7 @@ export function registerGoalCandidateTools(pi: ExtensionAPI, channel: GoalCandid
   for (const name of tools) pi.registerTool({
     name, label: name, executionMode: "sequential",
     description: name === GOAL_CANDIDATE_TOOLS[0]
-      ? 'Read admitted editable candidate pages or explicitly consented immutable reference pages. Protected paths alone grant no reads; reference reads never grant writes or candidate membership. maxPages is an optional integer from 1 through 32; omit it or use 1 for the exact single-page exchange. Larger values sequentially read only through the last ACKed nextCursor and return complete only at actual EOF; partial results retain the final cursor and stop reason. Omitting cursor can resume the same path from an acknowledged position retained by a prior inspection or attempt; it does not prove a read started at the beginning. Every fresh complete inspection must start each path with cursor:"", then pass each returned nextCursor unchanged until eof. EOF alone proves only that the requested position reached the end, not that the full prefix was inspected. Never fabricate cursors or infer hidden pages. After blocked or UNKNOWN, do not reset, replay, or request another page. Encoding is utf8 or byte-preserving base64. Artifact digest/census describes the whole file, not proof that unread pages were inspected. expectedDigest is the current-value CAS token; artifact:null means the path is absent. No raw filesystem access.'
+      ? 'Read admitted editable candidate pages or explicitly consented immutable reference pages. Protected paths alone grant no reads; reference reads never grant writes or candidate membership. maxPages is an optional integer from 1 through 32; omit it or use 1 for the exact single-page exchange. Larger values sequentially read only through the last ACKed nextCursor and return complete only at actual EOF; partial results retain the final cursor and stop reason. A time-budget partial yields only ACKed progress before a new exchange; continue with its nextCursor. Hard timeouts and real UNKNOWN outcomes are unchanged. Omitting cursor can resume the same path from an acknowledged position retained by a prior inspection or attempt; it does not prove a read started at the beginning. Every fresh complete inspection must start each path with cursor:"", then pass each returned nextCursor unchanged until eof. EOF alone proves only that the requested position reached the end, not that the full prefix was inspected. Never fabricate cursors or infer hidden pages. After blocked or UNKNOWN, do not reset, replay, or request another page. Encoding is utf8 or byte-preserving base64. Artifact digest/census describes the whole file, not proof that unread pages were inspected. expectedDigest is the current-value CAS token; artifact:null means the path is absent. No raw filesystem access.'
           : "Replace an admitted candidate file, never the origin. For up to 8192 UTF-8 bytes use path, expectedDigest and content. Larger replacements use operation:begin with current expectedDigest and exact total bytes, then ordered operation:chunk calls with uploadId, returned receivedBytes as offset, encoding utf8/base64 and at most 4096 decoded bytes of content; finally operation:commit. Begin sha256 is optional and only for an independently known complete-content digest; the host computes the actual digest. Staging does not change the candidate; commit checks the original CAS and publishes atomically. UNKNOWN is not permission to replay.",
     parameters: name === GOAL_CANDIDATE_TOOLS[0]
       ? shape({ path, cursor: { type: "string", maxLength: 256,
