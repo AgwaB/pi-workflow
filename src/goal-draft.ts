@@ -62,6 +62,12 @@ export const GOAL_DRAFT_TOOL_PARAMETERS = {
 			items: { type: "string" },
 			description: "Exact files the Goal may change or create, relative to the project (not directories). Empty for a Goal that only reads and checks.",
 		},
+		references: {
+			type: "array",
+			items: { type: "string" },
+			description:
+				"Exact existing files explicitly admitted as read-only model inputs. Separate from changes and protect; protection alone never grants reads.",
+		},
 		protect: {
 			type: "array",
 			items: { type: "string" },
@@ -94,6 +100,7 @@ export interface GoalDraft {
 	request?: string;
 	checks: GoalDraftCheck[];
 	changes?: string[];
+	references?: string[];
 	protect?: string[];
 	applyToFiles?: boolean;
 	maxTries?: number;
@@ -216,6 +223,14 @@ export function goalDefinitionFromDraft(value: unknown, pathKind: (path: string)
 		throw new GoalDraftError("checks must list at least one way to know the Goal is done.");
 	if (draft.checks.length > MAX_CHECKS) throw new GoalDraftError(`checks can list at most ${MAX_CHECKS} checks.`);
 	const changes = pathList(draft.changes, "changes");
+	const references = pathList(draft.references, "references");
+	const missingReferences = references.filter(
+		(path) => pathKind(path) !== "file",
+	);
+	if (missingReferences.length)
+		throw new GoalDraftError(
+			`references must list exact existing files: ${missingReferences.join(", ")}.`,
+		);
 	const checks = draft.checks.map((check, index) => {
 		if (!isRecord(check)) throw new GoalDraftError(`check ${index + 1} must be an object with a kind.`);
 		return verifierFor(check as unknown as GoalDraftCheck, index, changes.length > 0);
@@ -265,7 +280,8 @@ export function goalDefinitionFromDraft(value: unknown, pathKind: (path: string)
 		goal: {
 			objective: draft.objective.trim(),
 			criteria: checks.map((verifier, index) => ({ id: index === 0 ? "done" : `done-${index + 1}`, verifier })),
-			authority: { allowedPaths: changes, protectedPaths: protect, allowedEffects: [...effects] },
+			authority: { allowedPaths: changes, ...(draft.references !== undefined ? { referencePaths: references } : {}),
+				protectedPaths: protect, allowedEffects: [...effects] },
 			nesting: { maxDepth: 3 },
 			limits: { requests, generations },
 		},
@@ -286,7 +302,7 @@ export function goalDraftInstruction(objective: string): string {
 		"",
 		`Prepare it and call ${GOAL_DRAFT_TOOL}:`,
 		"1. Look at the project to find how success can be checked. Prefer a command that runs the relevant tests (for example node --test test/x.test.mjs or npm test). Use a rubric or the user's own judgment only when no command can check it.",
-		"2. Find the exact files the work needs to change or create (not directories), as few as you can.",
+		"2. Find the exact files the work needs to change or create (not directories), as few as you can. Explicitly list required existing read-only model inputs in references, not changes or protect; never infer read permission from protection.",
 		"3. Ask the user one short question only if something essential is missing, such as no way to check the result, or an unclear scope. Otherwise do not ask.",
 		`4. Call ${GOAL_DRAFT_TOOL}. It shows the user one confirmation dialog; you cannot answer it.`,
 		"Then tell the user in their language, in plain words, what you chose and what happened. Do not show JSON or internal field names.",
@@ -320,7 +336,7 @@ export const goalDraftReplies = {
 export const GOAL_DRAFT_GUIDELINES = [
 	`Use ${GOAL_DRAFT_TOOL} when the user wants Pi to keep working until something is verifiably done (for example "make these tests pass", "as a Goal"), or when /workflow goal create asks you to.`,
 	"Before calling it, look at the project: find a real check (prefer a command running the relevant tests) and the exact files to change or create (not directories). Ask the user only if something essential is missing.",
-	"Files a command check names are protected automatically; list other files the work must not touch in protect.",
+	"Files a command check names are protected automatically; list other files the work must not touch in protect. Protection grants no model reads. Explicitly list required existing read-only inputs in references; references may be used without changes.",
 	"The tool asks the user to confirm in a dialog; you cannot confirm for them. If they ask for changes, revise and call it again with the same name.",
 	"Explain your choices and the outcome to the user in their language, in plain words, without JSON or internal field names.",
 ];

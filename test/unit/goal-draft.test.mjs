@@ -17,6 +17,63 @@ const files = new Set(["test/csv.test.mjs", "src/csv.mjs", "README.md"]);
 const isFile = path => files.has(path) ? "file" : path === "src" || path === "test" ? "directory" : "missing";
 const commandCheck = { kind: "command", command: ["node", "--test", "test/csv.test.mjs"] };
 
+test("draft references are explicit existing read-only inputs, not inferred from protection or command arguments", () => {
+  const { definition } = goalDefinitionFromDraft(
+    {
+      name: "refs",
+      objective: "Explain",
+      references: ["README.md"],
+      protect: ["README.md"],
+      checks: [{ kind: "rubric", statement: "Correct" }],
+    },
+    isFile,
+  );
+  assert.deepEqual(definition.goal.authority.allowedPaths, []);
+  assert.deepEqual(definition.goal.authority.referencePaths, ["README.md"]);
+  assert.equal(definition.goal.criteria[0].verifier.subject.path, "$.result");
+  assert.equal(
+    definition.goal.authority.allowedEffects.includes("candidate-write"),
+    false,
+  );
+  const coding = goalDefinitionFromDraft(
+    {
+      name: "coding-refs",
+      objective: "Fix",
+      changes: ["src/csv.mjs"],
+      references: ["README.md"],
+      checks: [commandCheck],
+    },
+    isFile,
+  ).definition;
+  assert.deepEqual(coding.goal.authority.referencePaths, ["README.md"]);
+  assert.deepEqual(coding.goal.authority.protectedPaths, ["test/csv.test.mjs"]);
+  const legacy = goalDefinitionFromDraft(
+    {
+      name: "legacy",
+      objective: "Fix",
+      changes: ["src/csv.mjs"],
+      checks: [commandCheck],
+    },
+    isFile,
+  ).definition;
+  assert.equal(Object.hasOwn(legacy.goal.authority, "referencePaths"), false);
+  for (const references of [["missing"], ["src"], ["src/csv.mjs"]])
+    assert.throws(
+      () =>
+        goalDefinitionFromDraft(
+          {
+            name: "bad-ref",
+            objective: "Fix",
+            changes: ["src/csv.mjs"],
+            references,
+            checks: [commandCheck],
+          },
+          isFile,
+        ),
+      GoalDraftError,
+    );
+});
+
 test("a draft becomes a Goal definition with visible defaults and protected test files", () => {
   const { definition, automatic } = goalDefinitionFromDraft({
     name: "Fix CSV parser!", objective: "  Make parseCsvLine handle quoted fields.  ",

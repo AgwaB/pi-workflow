@@ -288,6 +288,7 @@ function approvedProfileTransition(run: WorkflowRunRecord, policyTask: WorkflowT
 function admittedRootProducerTools(authority: {
   readonly allowedEffects: readonly string[];
   readonly allowedPaths: readonly string[];
+  readonly referencePaths?: readonly string[];
 }): string[] {
   const coding = authority.allowedEffects.includes("candidate-write");
   const read = authority.allowedEffects.includes("read");
@@ -295,7 +296,7 @@ function admittedRootProducerTools(authority: {
     throw new Error("Ordinary Goal exact producer capability mismatch");
   return coding
     ? ["goal_candidate_read", "goal_candidate_write"]
-    : read && authority.allowedPaths.length > 0 ? ["goal_candidate_read"] : [];
+    : read && (authority.allowedPaths.length > 0 || (authority.referencePaths?.length ?? 0) > 0) ? ["goal_candidate_read"] : [];
 }
 
 async function assertExactProducerLaunchIdentity(cwd: string, run: WorkflowRunRecord,
@@ -500,7 +501,8 @@ export async function readOrdinaryWorkflowGoal(cwd: string, action: string, run:
         (task.goalRoot && task.goalRoot.definitionFingerprint !== policy.goal.definitionFingerprint))
       throw new Error("Ordinary Goal original definition integrity mismatch");
     const admittedPaths = [...definition.goal.authority.allowedPaths].sort();
-    if (new Set(admittedPaths).size !== admittedPaths.length)
+    const readablePaths = [...admittedPaths, ...(definition.goal.authority.referencePaths ?? []).slice().sort()];
+    if (new Set(readablePaths).size !== readablePaths.length)
       throw new Error("Ordinary Goal exact producer path authority mismatch");
     const rootProducerTools = admittedRootProducerTools(definition.goal.authority);
     const generation = task.goalRoot?.generations.at(-1)?.generation ?? 0;
@@ -725,7 +727,7 @@ export async function readOrdinaryWorkflowGoal(cwd: string, action: string, run:
               throw new Error("Ordinary Goal exact model rubric producer capability unavailable");
             const expectedTools = oracleProducerTools.includes("goal_candidate_read")
               ? ["goal_candidate_read"] : [];
-            const verifierPaths = expectedTools.length ? admittedPaths : [];
+            const verifierPaths = expectedTools.length ? readablePaths : [];
             if (criterion.verifier.producerId !== "json-control-rubric-v1" || !verifier || !original || !verification ||
                 criterion.verifier.target !== "artifact" || criterion.verifier.subject.artifact !== "control" ||
                 verifier.status !== "completed" || verifier.goalRequestUsageIncomplete ||

@@ -6,11 +6,14 @@ import { parseGoalWorkflowSpec } from "./goal-workflow-schema.js";
 import { loadWorkflowSpec } from "./schema.js";
 import { isGoalCommandVerification } from "./goal-command-verifier.js";
 import { createHash } from "node:crypto";
-import { observeGoalWorkspaceOrigin, type GoalWorkspaceHostHandle } from "./goal-workspace-host.js";
+import { observeGoalWorkspaceOrigin, observeGoalWorkspaceReferences,
+	type GoalWorkspaceHostHandle } from "./goal-workspace-host.js";
 import {
 	goalFileContentIdentity,
 	parseGoalWorkspaceBaseline,
 	parseGoalWorkspaceCandidate,
+	parseGoalReferenceManifest,
+	type GoalReferenceManifest,
 	type GoalOriginObservation,
 	type GoalWorkspaceCandidate,
 	type GoalWorkspacePath,
@@ -45,6 +48,8 @@ export interface WorkflowGoalRecoverySeed {
 	readonly generation: number;
 	readonly workspaceId: string;
 	readonly baselineHash: string;
+	/** Persisted evidence compared with fresh consent/capture, never read authority. */
+	readonly referenceManifest?: GoalReferenceManifest;
 	/** Scope paths whose candidate bytes differ from the current origin. */
 	readonly files: readonly GoalWorkspacePath[];
 }
@@ -229,24 +234,98 @@ async function observeRecoveryOrigin(cwd: string, definition: GoalWorkflowSpec):
 		return [];
 	});
 	return observeGoalWorkspaceOrigin({ originRoot: cwd, repository,
-		scope: [...authority.allowedPaths].sort(), protectedPaths: [...authority.protectedPaths].sort(), controlRoots });
+		scope: [...authority.allowedPaths].sort(), referencePaths: [...(authority.referencePaths ?? [])].sort(),
+		protectedPaths: [...authority.protectedPaths].sort(), controlRoots });
 }
 
 /** Rebuild the interrupted candidate's baseline over the given origin observation. */
 export function goalRecoveryBaselineHash(definition: GoalWorkflowSpec, workspaceId: string,
-	origin: GoalOriginObservation): string {
+	origin: GoalOriginObservation,
+	referenceManifest?: GoalReferenceManifest,
+): string {
 	const scope = [...definition.goal.authority.allowedPaths].sort();
-	return goalHash(parseGoalWorkspaceBaseline({ schemaVersion: 1, workspaceId, mode: "mutation", scope,
+	const references = [
+		...(definition.goal.authority.referencePaths ?? []),
+	].sort();
+	if (
+		references.length &&
+		(!referenceManifest ||
+			goalHash(
+				parseGoalReferenceManifest(referenceManifest).files.map(
+					(file) => file.path,
+				),
+			) !== goalHash(references))
+	)
+		throw new Error(
+			"Goal recovery requires the exact persisted reference manifest",
+		);
+	return goalHash(parseGoalWorkspaceBaseline({ schemaVersion: references.length ? 2 : 1, workspaceId, mode: "mutation", scope,
+			...(references.length ? { referenceManifest } : {}),
 		protectedPaths: [...definition.goal.authority.protectedPaths].sort(), inputManifest: scope, origin }));
 }
 
 async function recoverySeed(cwd: string, definition: GoalWorkflowSpec, generation: number,
-	candidate: GoalWorkspaceCandidate | null): Promise<{ seed: WorkflowGoalRecoverySeed | null; skipped: string | null }> {
+	candidate: GoalWorkspaceCandidate | null,
+	sourceDirectory: string,
+): Promise<{ seed: WorkflowGoalRecoverySeed | null; skipped: string | null }> {
 	if (!candidate) return { seed: null, skipped: null };
 	if (!definition.goal.authority.allowedEffects.includes("candidate-write"))
 		return { seed: null, skipped: null };
 	const origin = await observeRecoveryOrigin(cwd, definition);
-	if (goalRecoveryBaselineHash(definition, candidate.workspaceId, origin) !== candidate.baselineHash)
+	let referenceManifest: GoalReferenceManifest | undefined;
+	if (definition.goal.authority.referencePaths?.length) {
+		// Disk records cannot restore permissions. Require both a self-consistent
+		// interrupted baseline and fresh worktree evidence before carrying W only.
+		const current = await observeGoalWorkspaceReferences({
+			originRoot: cwd,
+			repository: origin.repository,
+			scope: [...definition.goal.authority.allowedPaths].sort(),
+			referencePaths: [...definition.goal.authority.referencePaths].sort(),
+			protectedPaths: [...definition.goal.authority.protectedPaths].sort(),
+		});
+		for (const entry of await readdir(sourceDirectory, {
+			withFileTypes: true,
+		}).catch(() => [])) {
+			if (!entry.isDirectory() || !/^[a-f0-9]{64}$/.test(entry.name)) continue;
+			const path = join(
+				sourceDirectory,
+				entry.name,
+				"source",
+				"reference-manifest.json",
+			);
+			const info = await lstat(path).catch(() => null);
+			if (!info?.isFile() || info.nlink !== 1 || info.size > MAX_RECEIPT_BYTES)
+				continue;
+			try {
+				const retained = parseGoalReferenceManifest(
+					JSON.parse(await readFile(path, "utf8")),
+				);
+				if (
+					goalHash(retained) === goalHash(current) &&
+					goalRecoveryBaselineHash(
+						definition,
+						candidate.workspaceId,
+						origin,
+						retained,
+					) === candidate.baselineHash
+				) {
+					referenceManifest = retained;
+					break;
+				}
+			} catch {
+				/* Unsupported evidence never becomes source authority. */
+			}
+		}
+		if (!referenceManifest)
+			return {
+				seed: null,
+				skipped:
+					"the persisted reference manifest is missing or reference bytes/modes changed",
+			};
+	}
+	if (goalRecoveryBaselineHash(definition, candidate.workspaceId, origin,
+			referenceManifest,
+		) !== candidate.baselineHash)
 		return { seed: null, skipped: "the origin changed since the interrupted candidate was observed" };
 	const changed = candidate.files.filter(file => {
 		const originFile = origin.files.find(entry => entry.path === file.path);
@@ -261,7 +340,8 @@ async function recoverySeed(cwd: string, definition: GoalWorkflowSpec, generatio
 	if (changed.some(file => file.value!.mode !==
 		(origin.files.find(entry => entry.path === file.path)?.worktree?.mode ?? "0644")))
 		return { seed: null, skipped: "a candidate file mode change cannot be carried over" };
-	return { seed: { generation, workspaceId: candidate.workspaceId, baselineHash: candidate.baselineHash, files: changed },
+	return { seed: { generation, workspaceId: candidate.workspaceId, baselineHash: candidate.baselineHash, ...(referenceManifest ? { referenceManifest } : {}),
+			files: changed },
 		skipped: null };
 }
 
@@ -344,7 +424,15 @@ export async function planWorkflowGoalRecovery(cwd: string, runIdOrPrefix: strin
 		}
 	}
 	const { seed, skipped } = receipt
-		? await recoverySeed(cwd, definition, receipt.generation, receiptCandidate(receipt))
+		? await recoverySeed(cwd, definition, receipt.generation, receiptCandidate(receipt),
+				join(
+					workflowRunDir(cwd, run.runId),
+					"tasks",
+					root.taskId,
+					"artifacts",
+					"goal-live",
+				),
+			)
 		: { seed: null, skipped: null };
 	// A named profile the definition declares is selected again; any other
 	// (ad-hoc) profile is chosen afresh at the new launch.
@@ -374,8 +462,18 @@ export async function planWorkflowGoalRecovery(cwd: string, runIdOrPrefix: strin
  * still matches the origin it was observed on. Returns the files to write.
  */
 export function assertGoalRecoverySeedCurrent(definition: GoalWorkflowSpec, seed: WorkflowGoalRecoverySeed,
-	origin: GoalOriginObservation): readonly GoalWorkspacePath[] {
-	if (goalRecoveryBaselineHash(definition, seed.workspaceId, origin) !== seed.baselineHash)
+	origin: GoalOriginObservation,
+	referenceManifest?: GoalReferenceManifest,
+): readonly GoalWorkspacePath[] {
+	if (
+		definition.goal.authority.referencePaths?.length &&
+		(!referenceManifest ||
+			goalHash(referenceManifest) !== goalHash(seed.referenceManifest))
+	)
+		throw new Error("Goal recovery references changed after consent");
+	if (goalRecoveryBaselineHash(definition, seed.workspaceId, origin,
+			referenceManifest,
+		) !== seed.baselineHash)
 		throw new Error("Goal recovery candidate no longer matches the origin; the origin changed after consent");
 	return seed.files;
 }
@@ -387,7 +485,9 @@ export function assertGoalRecoverySeedCurrent(definition: GoalWorkflowSpec, seed
 export async function seedWorkflowGoalRecoveryCandidate(workspace: GoalWorkspaceHostHandle,
 	definition: GoalWorkflowSpec, plan: WorkflowGoalRecoveryPlan): Promise<readonly string[]> {
 	if (!plan.seed) return [];
-	const files = assertGoalRecoverySeedCurrent(definition, plan.seed, workspace.baseline.origin);
+	const files = assertGoalRecoverySeedCurrent(definition, plan.seed, workspace.baseline.origin,
+		workspace.baseline.referenceManifest,
+	);
 	const attemptKey = `goal-recovery-seed:${plan.fromRunId}`;
 	for (const [index, file] of files.entries()) {
 		if (file.value?.kind !== "file") throw new Error("Goal recovery seed holds a non-inline file");

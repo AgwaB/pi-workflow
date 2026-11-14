@@ -241,6 +241,8 @@ export interface GoalWorkflowDefinition {
 	}>;
 	authority: {
 		allowedPaths: string[];
+		/** Explicit exact existing read-only inputs; omission grants nothing. */
+		referencePaths?: string[];
 		protectedPaths: string[];
 		allowedEffects: GoalWorkflowEffect[];
 	};

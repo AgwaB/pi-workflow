@@ -27,9 +27,12 @@ import ssh2 from "ssh2";
 import {
   assertGoalWorkspaceHostHandle,
   observeGoalWorkspaceOrigin,
+  observeGoalWorkspaceReferences,
+  resolveGoalWorkspaceReadableSource,
   prepareGoalWorkspaceHost as preparePhysicalWorkspaceHost,
 } from "../../.tmp/unit/goal-workspace-host.js";
 import { GOAL_MAX_BYTES, goalHash } from "../../.tmp/unit/goal-json.js";
+import { goalWorkspaceDelta } from "../../.tmp/unit/goal-workspace.js";
 import {
   captureCommittedArtifactReadRoot,
   readCommittedArtifactPage,
@@ -3361,4 +3364,417 @@ test("a request a pause held and the stop refused is answered as a denial; the c
   stopped.abort();
   assert.equal(await budget.settledRequestCount(), 1, "only the first request was made; usage stays known");
   assert.equal((await fsPromises.readdir(join(root, "evidence"))).length, 1, "no reservation for the refused one");
+});
+
+async function referenceFixture(
+  t,
+  {
+    repository = "nonGit",
+    only = false,
+    bytes = Buffer.from("reference é\n"),
+    guards,
+  } = {},
+) {
+  const root = await realpath(await disposableRoot(t));
+  const origin = join(root, "origin");
+  await mkdir(origin);
+  await mkdir(join(origin, "docs"));
+  await writeFile(join(origin, "docs", "ref.txt"), bytes, { mode: 0o444 });
+  await writeFile(join(origin, "protected.txt"), "not admitted");
+  await writeFile(join(origin, "unrelated.txt"), "not admitted either");
+  await writeFile(join(origin, "out.txt"), "original");
+  if (repository === "git") {
+    await git(origin, "init", "-q");
+    await git(origin, "config", "user.name", "Reference Test");
+    await git(origin, "config", "user.email", "reference@example.invalid");
+    await git(origin, "add", ".");
+    await git(origin, "commit", "-qm", "reference fixture");
+  }
+  const request = {
+    originRoot: origin,
+    workspaceRoot: join(root, "candidate"),
+    workspaceId: "reference-test",
+    mode: only ? "read-only" : "mutation",
+    repository,
+    scope: only ? [] : ["out.txt"],
+    referencePaths: ["docs/ref.txt"],
+    protectedPaths: ["docs/ref.txt", "protected.txt"],
+  };
+  request.expectedReferenceManifest =
+    await observeGoalWorkspaceReferences(request);
+  const workspace = await prepareGoalWorkspaceHost(request, guards);
+  t.after(() => workspace.cleanup());
+  return { root, origin, request, workspace, bytes };
+}
+
+test("host reference observations survive producer retirement but actor pages and writes do not", async t => {
+  let active = true;
+  const current = () => { if (!active) throw new Error("producer attempt retired"); };
+  const f = await referenceFixture(t, { guards: { assertLive: current, assertCurrent: async () => current() } });
+  active = false;
+  const observed = await f.workspace.resolveReadableSource("docs/ref.txt");
+  assert.equal(observed.path, "docs/ref.txt");
+  assert.equal(observed.value.kind, "artifact");
+  assert.equal(observed.value.sha256, f.workspace.baseline.referenceManifest.files[0].sha256);
+  await f.workspace.assertReferencesCurrent();
+  const verificationPage = await f.workspace.readReferencePage("docs/ref.txt");
+  assert.deepEqual(Buffer.from(verificationPage.page.content, verificationPage.page.encoding), f.bytes);
+  assert.equal(verificationPage.page.eof, true);
+  await assert.rejects(f.workspace.readReferencePage("out.txt"), /outside admitted scope/);
+  await assert.rejects(f.workspace.resolveReadableSource("protected.txt"), /outside manifest/);
+  await assert.rejects(f.workspace.readSourcePage("docs/ref.txt"), /producer attempt retired/);
+  await assert.rejects(f.workspace.writeCandidate("out.txt", "0".repeat(64), "escape"), /producer attempt retired/);
+  assert.equal(await readFile(join(f.origin, "out.txt"), "utf8"), "original");
+});
+
+for (const repository of ["git", "nonGit"])
+  test(`${repository}: explicit 0444 references page from immutable source storage and never enter W`, async (t) => {
+    const f = await referenceFixture(t, {
+      repository,
+      bytes: Buffer.from("é\n".repeat(9000)),
+    });
+    const { workspace } = f;
+    assert.equal(workspace.baseline.schemaVersion, 2);
+    assert.equal(workspace.baseline.referenceManifest.files[0].mode, 0o444);
+    assert.deepEqual(workspace.baseline.inputManifest, ["out.txt"]);
+    assert.deepEqual(
+      workspace.baseline.origin.files.map((file) => file.path),
+      ["out.txt"],
+    );
+    let cursor,
+      all = [];
+    for (;;) {
+      const page = await workspace.readSourcePage("docs/ref.txt", cursor);
+      all.push(Buffer.from(page.page.content, page.page.encoding));
+      if (page.page.eof) break;
+      cursor = page.page.nextCursor;
+    }
+    assert.deepEqual(Buffer.concat(all), f.bytes);
+    const candidate = await workspace.inspectCandidate();
+    assert.deepEqual(
+      candidate.files.map((file) => file.path),
+      ["out.txt"],
+    );
+    assert.deepEqual(
+      goalWorkspaceDelta(workspace.baseline, candidate).paths,
+      [],
+    );
+    assert.equal(
+      (await fsPromises.stat(join(f.origin, "docs/ref.txt"))).mode & 0o7777,
+      0o444,
+    );
+    assert.equal(
+      await fsPromises
+        .lstat(join(workspace.workspaceRoot, "docs/ref.txt"))
+        .catch(() => null),
+      null,
+    );
+    for (const path of ["protected.txt", "unrelated.txt"])
+      await assert.rejects(workspace.readSourcePage(path), /outside manifest/);
+    const ref = await resolveGoalWorkspaceReadableSource(
+      workspace,
+      "docs/ref.txt",
+    );
+    await assert.rejects(
+      workspace.writeCandidate(ref.path, goalHash(ref.value), "attack"),
+      /outside the manifest/,
+    );
+    await assert.rejects(
+      workspace.beginCandidateReplacement({
+        path: ref.path,
+        expectedDigest: goalHash(ref.value),
+        bytes: 1,
+        attemptKey: "attack",
+        operationId: "begin",
+      }),
+      /invalid/,
+    );
+    await assert.rejects(
+      workspace.appendCandidateReplacement({
+        path: ref.path,
+        uploadId: "forged",
+        attemptKey: "attack",
+        operationId: "chunk",
+        offset: 0,
+        hex: "61",
+      }),
+    );
+    await assert.rejects(
+      workspace.commitCandidateReplacement({
+        path: ref.path,
+        uploadId: "forged",
+        attemptKey: "attack",
+        operationId: "commit",
+      }),
+    );
+    const value = candidate.files[0].value;
+    await workspace.writeCandidate("out.txt", goalHash(value), "changed");
+    assert.deepEqual(
+      goalWorkspaceDelta(
+        workspace.baseline,
+        await workspace.inspectCandidate(),
+      ).paths.map((file) => file.path),
+      ["out.txt"],
+    );
+  });
+
+for (const [name, bytes] of [
+  ["empty", Buffer.alloc(0)],
+  ["binary", Buffer.from([0xff, 0x00, 0xfe])],
+  ["utf8", Buffer.from("한글 é\n")],
+  ["large", Buffer.alloc(25000, 97)],
+])
+  test(`reference-only ${name} roots have no candidate directory and preserve complete bytes`, async (t) => {
+    const f = await referenceFixture(t, { only: true, bytes });
+    assert.equal(f.workspace.workspaceRoot, null);
+    assert.deepEqual((await f.workspace.inspectCandidate()).files, []);
+    assert.equal(
+      await fsPromises.lstat(f.request.workspaceRoot).catch(() => null),
+      null,
+    );
+    let cursor,
+      chunks = [];
+    for (;;) {
+      const page = await f.workspace.readSourcePage("docs/ref.txt", cursor);
+      chunks.push(Buffer.from(page.page.content, page.page.encoding));
+      if (page.page.eof) break;
+      cursor = page.page.nextCursor;
+    }
+    assert.deepEqual(Buffer.concat(chunks), bytes);
+    await assert.rejects(
+      f.workspace.writeCandidate("docs/ref.txt", "0".repeat(64), "x"),
+      /read-only/,
+    );
+  });
+
+for (const mutation of [
+  "bytes",
+  "mode",
+  "delete",
+  "symlink",
+  "hardlink",
+  "ancestor",
+])
+  test(`reference ${mutation} drift fails closed before paging and candidate inspection`, async (t) => {
+    const f = await referenceFixture(t);
+    const file = join(f.origin, "docs/ref.txt");
+    if (mutation === "bytes") {
+      await chmod(file, 0o644);
+      await writeFile(file, "drift");
+      await chmod(file, 0o444);
+    }
+    if (mutation === "mode") await chmod(file, 0o644);
+    if (["delete", "symlink", "hardlink"].includes(mutation)) {
+      await unlink(file);
+      if (mutation === "symlink")
+        await symlink(join(f.origin, "out.txt"), file);
+      if (mutation === "hardlink") await link(join(f.origin, "out.txt"), file);
+    }
+    if (mutation === "ancestor") {
+      await fsPromises.rename(
+        join(f.origin, "docs"),
+        join(f.origin, "old-docs"),
+      );
+      await mkdir(join(f.origin, "docs"));
+      await writeFile(file, f.bytes, { mode: 0o444 });
+    }
+    await assert.rejects(f.workspace.readSourcePage("docs/ref.txt"));
+    await assert.rejects(f.workspace.inspectCandidate());
+  });
+
+test("reference capture rejects stale consent and root/control/artifact collisions without source authority", async (t) => {
+  const f = await referenceFixture(t);
+  const file = join(f.origin, "docs/ref.txt");
+  await chmod(file, 0o644);
+  await assert.rejects(
+    prepareGoalWorkspaceHost({
+      ...f.request,
+      workspaceRoot: join(f.root, "another"),
+    }),
+    /changed after consent/,
+  );
+  await chmod(file, 0o444);
+  await assert.rejects(
+    observeGoalWorkspaceReferences({
+      ...f.request,
+      controlRoots: [join(f.origin, "docs")],
+    }),
+    /control root/,
+  );
+  await assert.rejects(
+    preparePhysicalWorkspaceHost(
+      {
+        ...f.request,
+        artifactRoot: join(f.origin, "docs/ref.txt", "artifacts"),
+      },
+      { assertCurrent() {}, assertLive() {} },
+    ),
+    /artifact root overlaps/,
+  );
+  await assert.rejects(
+    observeGoalWorkspaceReferences({
+      ...f.request,
+      referencePaths: ["missing"],
+    }),
+    /existing file/,
+  );
+  await assert.rejects(
+    prepareGoalWorkspaceHost({
+      ...f.request,
+      expectedReferenceManifest: undefined,
+    }),
+    /consent-bound manifest/,
+  );
+});
+
+test("reference channels deny protected-only reads and all reference write operations before mutation", async (t) => {
+  const f = await referenceFixture(t);
+  const opened = await openGoalCandidateToolChannel({
+    directory: join(f.root, "rpc"),
+    evidenceRoot: join(f.root, "evidence"),
+    identity: { test: "references" },
+    attemptKey: "references",
+    workspace: f.workspace,
+    tools: ["goal_candidate_read", "goal_candidate_write"],
+    assertCurrent: async () => "original-reference-owner",
+    assertLive() {},
+    stopped: new AbortController().signal,
+  });
+  t.after(() => opened.drain());
+  const tools = new Map();
+  registerGoalCandidateTools(
+    {
+      registerTool(tool) {
+        tools.set(tool.name, tool);
+      },
+      setActiveTools() {},
+      on() {},
+    },
+    opened.channel,
+  );
+  const read = tools.get("goal_candidate_read"),
+    write = tools.get("goal_candidate_write");
+  for (const path of ["protected.txt", "unrelated.txt"])
+    assert.equal(
+      (await read.execute(`denied-${path}`, { path })).details.status,
+      "blocked",
+    );
+  const source = await read.execute("read-reference", {
+    path: "docs/ref.txt",
+    cursor: "",
+  });
+  assert.equal(source.details.status, "ok");
+  for (const [id, extra] of [
+    [
+      "replace",
+      { expectedDigest: source.details.expectedDigest, content: "bad" },
+    ],
+    [
+      "begin",
+      {
+        operation: "begin",
+        expectedDigest: source.details.expectedDigest,
+        bytes: 3,
+      },
+    ],
+    [
+      "chunk",
+      {
+        operation: "chunk",
+        uploadId: "forged",
+        offset: 0,
+        encoding: "utf8",
+        content: "bad",
+      },
+    ],
+    ["commit", { operation: "commit", uploadId: "forged" }],
+  ])
+    assert.equal(
+      (await write.execute(id, { path: "docs/ref.txt", ...extra })).details
+        .status,
+      "blocked",
+    );
+  assert.deepEqual(await readFile(join(f.origin, "docs/ref.txt")), f.bytes);
+});
+
+test("reference coverage requires independent ACK-settled complete reads, not a suffix or forged cursor", async (t) => {
+  const f = await referenceFixture(t, {
+    only: true,
+    bytes: Buffer.alloc(16000, 97),
+  });
+  const opened = await openGoalCandidateToolChannel({
+    directory: join(f.root, "rpc"),
+    evidenceRoot: join(f.root, "evidence"),
+    identity: { test: "reference-coverage" },
+    attemptKey: "reference-coverage",
+    workspace: f.workspace,
+    tools: ["goal_candidate_read"],
+    assertCurrent: async () => "original-reference-owner",
+    assertLive() {},
+    stopped: new AbortController().signal,
+  });
+  t.after(() => opened.drain());
+  const tools = new Map();
+  registerGoalCandidateTools(
+    {
+      registerTool(tool) {
+        tools.set(tool.name, tool);
+      },
+      setActiveTools() {},
+      on() {},
+    },
+    opened.channel,
+  );
+  const expected = [
+    await resolveGoalWorkspaceReadableSource(f.workspace, "docs/ref.txt"),
+  ];
+  const read = tools.get("goal_candidate_read");
+  const first = await read.execute("first", {
+    path: "docs/ref.txt",
+    cursor: "",
+  });
+  assert.equal(first.details.page.eof, false);
+  assert.throws(
+    () => opened.assertCompleteSourceReadCoverage(expected),
+    /cursor gap/,
+  );
+  let cursor = first.details.page.nextCursor,
+    index = 0;
+  for (;;) {
+    const result = await read.execute(`next-${index++}`, {
+      path: "docs/ref.txt",
+      cursor,
+    });
+    if (result.details.page.eof) break;
+    cursor = result.details.page.nextCursor;
+  }
+  await opened.drain();
+  assert.doesNotThrow(() => opened.assertCompleteSourceReadCoverage(expected));
+  assert.throws(() =>
+    opened.assertCompleteSourceReadCoverage([
+      { ...expected[0], path: "protected.txt" },
+    ]),
+  );
+});
+
+test("private reference manifest and captured-byte custody are checked independently of path permissions", async (t) => {
+  for (const target of ["manifest", "bytes"]) {
+    const f = await referenceFixture(t, { only: true });
+    const source = await resolveGoalWorkspaceReadableSource(
+      f.workspace,
+      "docs/ref.txt",
+    );
+    const names = await fsPromises.readdir(f.root);
+    const artifactRoot = join(
+      f.root,
+      names.find((name) => name.startsWith("source-artifacts-")),
+    );
+    const path =
+      target === "manifest"
+        ? join(artifactRoot, "reference-manifest.json")
+        : join(artifactRoot, source.value.locator);
+    await writeFile(path, "foreign evidence");
+    await assert.rejects(f.workspace.readSourcePage("docs/ref.txt"));
+    await assert.rejects(f.workspace.inspectCandidate());
+  }
 });

@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod,
+  mkdir, mkdtemp, readFile, realpath,
+  rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { after, test } from "node:test";
 import {
   goalCommandSandboxAvailable,
+  goalCommandSandboxProfile,
   goalCommandVerdict,
   goalCommandVerifierConfigIssues,
   goalCommandVerifierPreflightIssues,
@@ -13,9 +16,15 @@ import {
 } from "../../.tmp/unit/goal-command-verifier.js";
 import { parseGoalWorkflowSpec } from "../../.tmp/unit/goal-workflow-schema.js";
 import { goalHash } from "../../.tmp/unit/goal-json.js";
+import {
+  observeGoalWorkspaceReferences,
+  prepareGoalWorkspaceHost,
+} from "../../.tmp/unit/goal-workspace-host.js";
 
 const roots = [];
-after(() => Promise.all(roots.map(root => rm(root, { recursive: true, force: true }))));
+after(() =>
+  Promise.all(roots.map((root) => rm(root, { recursive: true, force: true }))),
+);
 const sandboxed = { skip: goalCommandSandboxAvailable() ? false : "macOS sandbox-exec unavailable" };
 
 async function fixture(candidateSource) {
@@ -221,3 +230,152 @@ test("huge, binary and signal outcomes stay bounded and are not met unless exit 
   assert.equal(signalled.signal, "SIGTERM");
   assert.equal(goalCommandVerdict(signalled), "not-met");
 });
+
+async function referenceCommandFixture(t, guards) {
+  const f = await fixture("export const sum = (a, b) => a + b;\n");
+  const root = await realpath(join(f.origin, ".."));
+  await mkdir(join(f.origin, "docs"));
+  await writeFile(join(f.origin, "docs", "ref.txt"), "pinned reference\n", {
+    mode: 0o444,
+  });
+  const request = {
+    originRoot: f.origin,
+    workspaceRoot: join(root, "physical-candidate"),
+    artifactRoot: join(root, "artifacts"),
+    workspaceId: "command-reference",
+    mode: "mutation",
+    repository: "nonGit",
+    scope: ["src/sum.mjs"],
+    referencePaths: ["docs/ref.txt"],
+    protectedPaths: ["test/sum.test.mjs"],
+  };
+  request.expectedReferenceManifest =
+    await observeGoalWorkspaceReferences(request);
+  const workspace = await prepareGoalWorkspaceHost(request, guards ?? {
+    assertCurrent() {},
+    assertLive() {},
+  });
+  t.after(() => workspace.cleanup());
+  return { ...f, workspace, root };
+}
+
+test("host command verification reads captured references after the producer retires", sandboxed, async t => {
+  let active = true;
+  const current = () => { if (!active) throw new Error("producer attempt retired"); };
+  const f = await referenceCommandFixture(t, { assertLive: current, assertCurrent: async () => current() });
+  active = false;
+  await assert.rejects(f.workspace.readSourcePage("docs/ref.txt"), /producer attempt retired/);
+  const result = await runGoalCommandVerifier({ originRoot: f.origin, workspace: f.workspace,
+    config: { argv: [process.execPath, "-e", "require('assert/strict').equal(require('fs').readFileSync('docs/ref.txt','utf8'),'pinned reference\\n')"] } });
+  assert.equal(result.exitCode, 0, result.stderrTail);
+});
+
+test("captured reference copies count toward the existing verifier copy budget", sandboxed, async t => {
+  const f = await referenceCommandFixture(t);
+  const copiedBytes = (await readFile(join(f.origin, "src/sum.mjs"))).length +
+    (await readFile(join(f.origin, "test/sum.test.mjs"))).length;
+  await assert.rejects(runGoalCommandVerifier({ originRoot: f.origin, workspace: f.workspace,
+    copyLimits: { bytes: copiedBytes + f.workspace.baseline.referenceManifest.files[0].bytes - 1 },
+    config: { argv: [process.execPath, "-e", "throw Error('must not launch')"] } }), /too large to copy/);
+});
+
+test("reference sandbox profile excludes exact files and ancestors from writable-copy permission", () => {
+  const profile = goalCommandSandboxProfile("/verification", "/home/fixture", [
+    "/verification/work/docs/ref.txt",
+  ]);
+  for (const path of [
+    "/verification/work/docs/ref.txt",
+    "/verification/work/docs",
+    "/verification/work",
+    "/verification",
+  ])
+    assert.ok(profile.includes(`(require-not (literal "${path}"))`), path);
+  assert.throws(
+    () =>
+      goalCommandSandboxProfile("/verification", "/home/fixture", [
+        "/outside/ref.txt",
+      ]),
+    /escapes/,
+  );
+});
+
+test(
+  "commands see pinned reference bytes; sandbox denies file and ancestor mutation, not ordinary scratch writes",
+  sandboxed,
+  async (t) => {
+    const f = await referenceCommandFixture(t);
+    const result = await runGoalCommandVerifier({
+      originRoot: f.origin,
+      workspace: f.workspace,
+      config: {
+        argv: [
+          process.execPath,
+          "-e",
+          `
+    const fs = require('fs'), assert = require('assert/strict');
+    assert.equal(fs.readFileSync('docs/ref.txt', 'utf8'), 'pinned reference\\n');
+    fs.writeFileSync('scratch.txt', 'allowed');
+    const actions = [
+      () => fs.writeFileSync('docs/ref.txt', 'bad'),
+      () => fs.chmodSync('docs/ref.txt', 0o644),
+      () => fs.truncateSync('docs/ref.txt', 0),
+      () => fs.unlinkSync('docs/ref.txt'),
+      () => fs.renameSync('docs/ref.txt', 'docs/moved.txt'),
+      () => fs.renameSync('docs', 'moved-docs'),
+      () => { fs.linkSync('docs/ref.txt', 'alias.txt'); fs.writeFileSync('alias.txt', 'bad'); },
+    ];
+    for (const action of actions) assert.throws(action);
+    assert.equal(fs.readFileSync('docs/ref.txt', 'utf8'), 'pinned reference\\n');
+    console.log('pinned and immutable');
+  `,
+        ],
+      },
+    });
+    assert.equal(result.exitCode, 0, result.stderrTail);
+    assert.match(result.stdoutTail, /pinned and immutable/);
+    assert.equal(
+      await readFile(join(f.origin, "docs/ref.txt"), "utf8"),
+      "pinned reference\n",
+    );
+    assert.deepEqual(
+      (await f.workspace.inspectCandidate()).files.map((file) => file.path),
+      ["src/sum.mjs"],
+    );
+  },
+);
+
+test(
+  "commands refuse changed source modes and mismatching captured reference pages before execution",
+  sandboxed,
+  async (t) => {
+    const f = await referenceCommandFixture(t);
+    const altered = {
+      ...f.workspace,
+      async readReferencePage(path, cursor) {
+        const page = await f.workspace.readReferencePage(path, cursor);
+        return { ...page, page: { ...page.page, content: "another epoch" } };
+      },
+    };
+    await assert.rejects(
+      runGoalCommandVerifier({
+        originRoot: f.origin,
+        workspace: altered,
+        config: {
+          argv: [process.execPath, "-e", "throw Error('must not execute')"],
+        },
+      }),
+      /differs from consent-bound bytes/,
+    );
+    await chmod(join(f.origin, "docs/ref.txt"), 0o644);
+    await assert.rejects(
+      runGoalCommandVerifier({
+        originRoot: f.origin,
+        workspace: f.workspace,
+        config: {
+          argv: [process.execPath, "-e", "throw Error('must not execute')"],
+        },
+      }),
+      /drifted/,
+    );
+  },
+);

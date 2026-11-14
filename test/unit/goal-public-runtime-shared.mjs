@@ -2350,6 +2350,8 @@ test("ordinary run writes preserve published Goal profile evidence across final 
 });
 
 for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget, sourceMode, codex, closure, catalog, rubric, backendLateUnknown, originApply, commandOracle, scopeDirectory, recoveryMode, generationLimit, noProgress] of [[false, false, false],
+  [false, false, false, undefined, false, 6, undefined, false, false, undefined, "native source-complete success references", undefined, true, true],
+  [false, false, false, undefined, false, 6, "read", false, false, undefined, "native source-complete read-only research references"],
   [false, false, false, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, true, true, false, undefined, undefined, true],
   [false, false, false, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, true, true, false, undefined, undefined, "plan"],
   [false, false, false, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, true, true, false, undefined, 1],
@@ -2473,6 +2475,9 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
   const { workflowDefinitionFingerprint } = await import("../../.tmp/unit/execution-profile.js");
   const nativeSourceComplete = rubric?.startsWith("native source-complete ") === true;
   const rubricMode = nativeSourceComplete ? rubric.slice("native source-complete ".length) : rubric;
+  const referenceGoal = rubricMode === "success references" || rubricMode === "read-only research references";
+  const codingReferenceGoal = referenceGoal && rubricMode === "success references";
+  const rubricSuccess = rubricMode === "success" || codingReferenceGoal;
   const nativeReadonlyResearch = rubricMode?.startsWith("read-only research") === true;
   const nativeReadonlyResearchMode = nativeReadonlyResearch
     ? rubricMode.slice("read-only research".length).trim() || "success"
@@ -2992,15 +2997,25 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
     ? `${"a".repeat(4096)}${"b".repeat(4096)}`
     : nativeReadonlyResearch ? "correct" : "original";
   const rubricSecondSource = "b".repeat(261_593);
+  const referencePath = "notes/reference.md";
+  const referenceBytes = Buffer.from("Read-only reference: retain the original source and seals.\n");
   const expectedRubricCandidateSource = generation =>
     rubricReplan && generation === 0 ? "wrong" : "correct";
   const expectedRubricWholeSource = generation => Buffer.concat([
     Buffer.from(expectedRubricCandidateSource(generation)),
     Buffer.from(rubricSecondSource),
+    ...(codingReferenceGoal ? [referenceBytes] : []),
   ]);
   await writeFile(join(cwd, "a.txt"), originalSource);
   if (rubric && !childRubric) await writeFile(join(cwd, "b.txt"), rubricSecondSource);
   await writeFile(join(cwd, "protected.txt"), "protected");
+  if (codingReferenceGoal) {
+    await mkdir(join(cwd, "notes"));
+    await writeFile(join(cwd, referencePath), referenceBytes, { mode: 0o444 });
+  } else if (referenceGoal) {
+    await fsPromises.chmod(join(cwd, "a.txt"), 0o444);
+    await fsPromises.chmod(join(cwd, "b.txt"), 0o444);
+  }
   const handlers = new Map();
   const session = installGoalHostSessionIssuer({ on(name, fn) { handlers.set(name, fn); } });
   goalFence.own(handlers.get("session_shutdown"));
@@ -3145,7 +3160,7 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
   if (typeof requestBudget === "number") definition.goal.limits = { requests: requestBudget };
   if (requestBudget === "candidate-policy-configuration-custody") definition.goal.limits = { requests: 2 };
   const nativeDeterministicSourceCriterion =
-    nativeSourceComplete && (rubricMode === "success" || rubricMode === "replan")
+    nativeSourceComplete && (rubricSuccess || rubricMode === "replan")
       ? structuredClone(definition.goal.criteria[0])
       : undefined;
   if (rubric && !humanSlice) {
@@ -3180,6 +3195,36 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
   }
   if (nativeDeterministicSourceCriterion)
     definition.goal.criteria.push(nativeDeterministicSourceCriterion);
+  if (referenceGoal) {
+    const { goalDefinitionFromDraft } = await import("../../.tmp/unit/goal-draft.js");
+    const command = definition.goal.criteria.find(criterion => criterion.verifier.producerId === "command-exit-v1");
+    const referenceCommand = command && structuredClone(command.verifier.config.argv);
+    if (referenceCommand) referenceCommand[2] =
+      "const fs=require('fs'),assert=require('assert/strict');" +
+      `assert.equal(fs.readFileSync(${JSON.stringify(referencePath)},'utf8'),${JSON.stringify(referenceBytes.toString())});` +
+      "for(const action of [" +
+      `()=>fs.chmodSync(${JSON.stringify(referencePath)},0o644),` +
+      `()=>fs.writeFileSync(${JSON.stringify(referencePath)},'escape'),` +
+      `()=>fs.unlinkSync(${JSON.stringify(referencePath)}),` +
+      "()=>fs.renameSync('notes','notes-moved')])" +
+      "assert.throws(action,e=>['EPERM','EACCES'].includes(e.code));" + referenceCommand[2];
+    const drafted = goalDefinitionFromDraft({
+      name: definition.name, objective: definition.goal.objective,
+      changes: codingReferenceGoal ? ["a.txt", "b.txt"] : [],
+      references: codingReferenceGoal ? [referencePath] : ["a.txt", "b.txt"],
+      protect: ["protected.txt", ...(codingReferenceGoal ? [referencePath] : ["a.txt", "b.txt"])],
+      maxRequests: requestBudget, applyToFiles: !!originApply,
+      checks: [{ kind: "rubric", statement: "Independently read every admitted source and evaluate the real result, not worker claims." },
+        ...(referenceCommand ? [{ kind: "command", command: referenceCommand }] : [])],
+    }, path => ["a.txt", "b.txt", "protected.txt", referencePath].includes(path) ? "file" : "missing").definition;
+    definition.goal.authority = drafted.goal.authority;
+    definition.goal.criteria = drafted.goal.criteria.map((criterion, index) =>
+      ({ ...criterion, id: index === 0 ? "quality" : "exact" }));
+    assert.deepEqual(definition.goal.authority.referencePaths,
+      codingReferenceGoal ? [referencePath] : ["a.txt", "b.txt"]);
+    assert.equal(definition.goal.criteria[0].verifier.subject.path,
+      codingReferenceGoal ? "$.candidate" : "$.result");
+  }
   if (humanSlice) {
     definition.goal.criteria.push({ id: "owner", verifier: { kind: "human", producerId: "human-acceptance-v1",
       target: "artifact", subject: { resultSlot: "result", artifact: "control" },
@@ -5877,6 +5922,8 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
                         call("read_b", "goal_candidate_read", { path: "b.txt", cursor: "", maxPages: 32 }),
                       ];
                     }
+                    if (codingReferenceGoal) toolCalls.push(call("read_reference", "goal_candidate_read",
+                      { path: referencePath, cursor: "", maxPages: 32 }));
                     return goalBudgetToolCallsSSE(toolCalls,
                       { input_tokens: 3, output_tokens: 5, total_tokens: 8 });
                   }
@@ -5915,7 +5962,10 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
                       "the provider cannot finish before the actual b.txt Agent batch reaches EOF");
                     assert.equal(bResults.length, 3,
                       "the fixed aggregate reserve requires the initial batch and two cursor continuations");
-                    const sourcePages = nativeResults.flatMap(value =>
+                    const orderedResults = codingReferenceGoal
+                      ? ["a.txt", "b.txt", referencePath].flatMap(path => nativeResults.filter(value => value.path === path))
+                      : nativeResults;
+                    const sourcePages = orderedResults.flatMap(value =>
                       value.schema === "goal-candidate-read-batch-v1"
                         ? value.pages.map(page => page.page)
                         : [value.page]);
@@ -6019,7 +6069,7 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
                 assert.equal(snapshot.source.identity.runId, workerRun.runId);
                 assert.equal(snapshot.source.identity.taskId, worker.taskId);
                 assert.equal(snapshot.generation, generation.generation);
-                assert.equal(snapshot.criterion.verifier.config.minScore, 0.75);
+                assert.equal(snapshot.criterion.verifier.config.minScore, referenceGoal ? 1 : 0.75);
                 const { readArtifactGraphControl } = await import("../../.tmp/unit/artifact-graph-runtime.js");
                 const workerControl = await readArtifactGraphControl(cwd, worker);
                 if (childRubric) {
@@ -6038,7 +6088,7 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
                   assert.equal(snapshot.source.identity.kind, "workflow-control-artifact");
                   assert.deepEqual(snapshot.source.control, workerControl,
                     "artifact source kind and exact original worker control remain preserved");
-                  assert.equal(value, true);
+                  assert.deepEqual(value, referenceGoal ? workerControl.result : true);
                 } else {
                 assert.deepEqual(workerControl, { schema: "untrusted-claim-v1", digest: "not evidence", achieved: true });
                 const candidateRead = rubricCandidateReads.at(-1);
@@ -6046,11 +6096,15 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
                 assert.equal(snapshot.source.identity.kind, "host-candidate-snapshot");
                 assert.equal(snapshot.source.control.schema, "goal-candidate-evidence-v1");
                 assert.equal(snapshot.source.control.candidate.files[0].value.hex, candidateReadHex(candidateRead));
-                assert.equal(value, candidateReadHex(candidateRead));
+                if (codingReferenceGoal) {
+                  assert.deepEqual(value, snapshot.source.control.candidate);
+                  assert.deepEqual(value.files.map(file => file.path), ["a.txt", "b.txt"],
+                    "reference inputs are not writable candidate evidence");
+                } else assert.equal(value, candidateReadHex(candidateRead));
                 assert.notDeepEqual(snapshot.source.control, workerControl, "host candidate evidence is not worker control or its achievement claim");
                 }
                 let result = { schema: "dynamic-task-result-v1", digest: rubricDigest,
-                  score: verifierSourceNegative || nativeReadonlyResearch ? 1 :
+                  score: referenceGoal ? 1 : verifierSourceNegative || nativeReadonlyResearch ? 1 :
                     childRubric ? value === true ? 0.9 : 0.2 :
                       value === Buffer.from("correct").toString("hex") ? 0.9 : 0.2,
                   reason: "NONAUTHORITY exact worker byte evaluation" };
@@ -6416,7 +6470,10 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
                 const sourceResults = sourceEntries.map(item => JSON.parse(item.output));
                 attempt.sourceResults = sourceResults.length;
                 if (sourceResults.length > 0) {
-                  const sourcePages = sourceResults.flatMap(result => result.pages.map(page => page.page));
+                  const orderedResults = codingReferenceGoal
+                    ? ["a.txt", "b.txt", referencePath].flatMap(path => sourceResults.filter(result => result.path === path))
+                    : sourceResults;
+                  const sourcePages = orderedResults.flatMap(result => result.pages.map(page => page.page));
                   const sourceBytes = Buffer.concat(sourcePages.map(page =>
                     Buffer.from(page.content, page.encoding)));
                   attempt.sourceBytes = sourceBytes.length;
@@ -7339,6 +7396,16 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
         const write = (params, id = `${runId}:write:${++callSequence}`) => registered.get("goal_candidate_write").execute(id, params).then(r => r.details);
         const before = await read({ path: "a.txt" });
         assert.equal(before.status, "ok");
+        if (codingReferenceGoal) {
+          const reference = await read({ path: referencePath, cursor: "" });
+          assert.equal(reference.status, "ok");
+          assert.equal(reference.page.eof, true);
+          assert.equal(candidateReadHex(reference), referenceBytes.toString("hex"));
+          for (const path of ["protected.txt", "foreign.txt"])
+            assert.equal((await read({ path })).status, "blocked", "protection alone is no read grant");
+          assert.equal((await write({ path: referencePath, expectedDigest: reference.expectedDigest, content: "escape" })).status,
+            "blocked", "the worker's reference read never grants candidate-write permission");
+        }
         if (candidateReplan) {
           assert.deepEqual([...registered.keys()], ["goal_candidate_read", "goal_candidate_write"]);
           for (const path of ["protected.txt", "foreign.txt", "../a.txt"])
@@ -12197,12 +12264,12 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
     if (nativeReadonlyResearch) {
       const { readArtifactGraphControl } =
         await import("../../.tmp/unit/artifact-graph-runtime.js");
-      assert.deepEqual(definition.goal.authority.allowedPaths, ["a.txt", "b.txt"]);
+      assert.deepEqual(definition.goal.authority.allowedPaths, referenceGoal ? [] : ["a.txt", "b.txt"]);
       assert.deepEqual(definition.goal.authority.allowedEffects,
         ["read", "verify", "workflow-create"],
         "the original research authority has no candidate-write permission");
       assert.equal(definition.goal.criteria[0].verifier.subject.path,
-        "$.result.accepted");
+        referenceGoal ? "$.result" : "$.result.accepted");
       assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "correct");
       assert.equal(await readFile(join(cwd, "protected.txt"), "utf8"), "protected");
       const generation = root.goalRoot.generations[0];
@@ -12346,7 +12413,7 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
       const expectedRequests =
         nativeReadonlyResearchMode === "source-no-coverage" ? 3 :
           nativeReadonlyResearchMode === "source-partial-coverage" ? 4 : 6;
-      const success = nativeReadonlyResearchMode === "success";
+      const success = nativeReadonlyResearchMode === "success" || referenceGoal;
       assert.equal(run.status, success ? "completed" : "blocked", diagnostic);
       assert.equal(root.status, success ? "completed" : "blocked", diagnostic);
       assert.equal(root.statusDetail,
@@ -12378,7 +12445,7 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
         "workflow-control-artifact");
       assert.deepEqual(rubricOutputs[0].snapshot.source.control,
         workerControl);
-      assert.equal(rubricOutputs[0].value, true);
+      assert.deepEqual(rubricOutputs[0].value, referenceGoal ? workerControl.result : true);
       const verifier = run.tasks.find(task =>
         task.specId === generation.verifiers.quality);
       assert.ok(verifier, diagnostic);
@@ -12583,7 +12650,7 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
       assert.deepEqual(observation.sources[0].identity,
         rubricOutputs[0].snapshot.source.identity);
       assert.deepEqual(observation.sources[0].control, workerControl);
-      assert.equal(observation.value, true);
+      assert.deepEqual(observation.value, referenceGoal ? workerControl.result : true);
       if (!success) {
         assert.equal(observation.reason,
           nativeReadonlyResearchMode === "source-no-coverage"
@@ -12707,7 +12774,7 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
     const oldReplanBudgetDenial = oldNativeBudgetDenial && rubricReplan;
     const providerDenied = rubricMode === "cap2" || explicitNativeAdmissionDenial || oldNativeBudgetDenial;
     const success = childRubric || nativeSourceComplete &&
-      (rubricMode === "success" || profileException || rubricReplan);
+      (rubricSuccess || profileException || rubricReplan);
     assert.equal(run.status, success ? "completed" : providerDenied ? "failed" : "blocked", diagnostic);
     assert.equal(root.goal?.state === "engine:achieved", success, diagnostic);
     if (originApply) {
@@ -13304,7 +13371,7 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
         const expectedToolResults = rubricMode === "source-no-coverage" ? 0 :
           rubricMode === "source-one-coverage" ? 1 :
             ["source-partial-coverage", "source-suffix-coverage"].includes(rubricMode) ? 2 :
-              nativeFullSourceCoverage ? 4 : 2;
+              nativeFullSourceCoverage ? 4 + (codingReferenceGoal ? 1 : 0) : 2;
         assert.equal(retention[0].toolResults, expectedToolResults,
           "durable diagnostics reflect the actual Agent toolResult census");
         assert.ok(Number.isSafeInteger(retention[0].retainedChars) &&
@@ -13350,7 +13417,15 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
         assert.equal(worker.status, "completed");
         assert.equal(output.snapshot.source.identity.taskId, worker.taskId);
         assert.deepEqual(await readArtifactGraphControl(cwd, worker), { schema: "untrusted-claim-v1", digest: "not evidence", achieved: true });
-        assert.equal(output.value, candidateReadHex(rubricCandidateReads[generation.generation]));
+        if (codingReferenceGoal) {
+          assert.deepEqual(output.value, output.snapshot.source.control.candidate);
+          assert.equal(output.value.files[0].value.hex, candidateReadHex(rubricCandidateReads[generation.generation]));
+          assert.deepEqual(await readFile(join(cwd, referencePath)), referenceBytes);
+          assert.equal((await fsPromises.stat(join(cwd, referencePath))).mode & 0o7777, 0o444);
+          assert.ok(evidence.some(entry => entry.evidence.observations.some(item =>
+            item.criterion.verifier.producerId === "command-exit-v1" && item.verdict === "met")),
+          "the same draft's sandboxed command really runs beside the source-aware rubric");
+        } else assert.equal(output.value, candidateReadHex(rubricCandidateReads[generation.generation]));
         const receipt = evidence.find(entry => entry.evidence.observations.some(observation =>
           observation.criterion.id === "quality" && observation.sources[0]?.identity?.specId === worker.specId));
         assert.ok(receipt, "original oracle retained this exact completed worker source");
@@ -13360,7 +13435,7 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
         assert.deepEqual(observation.sources[0].identity, output.snapshot.source.identity);
         assert.deepEqual(observation.sources[0].control, output.snapshot.source.control);
         assert.equal(observation.sources[0].controlHash, workflowDefinitionFingerprint(output.snapshot.source.control));
-        assert.equal(observation.value, output.value);
+        assert.deepEqual(observation.value, output.value);
         assert.equal(observation.valueHash, workflowDefinitionFingerprint(output.value));
         if (success) {
           const { workflowTaskAttemptIdentity, workflowTaskSessionId } =
@@ -15893,6 +15968,58 @@ test("candidate agent preflight rejects missing and insufficient original overri
   }
 });
 
+test("ordinary Goal reference consent pins bytes and modes before any worker or model request", async t => {
+  const { runWorkflowSpec } = await import("../../.tmp/unit/engine.js");
+  const { goalDefinitionFromDraft } = await import("../../.tmp/unit/goal-draft.js");
+  t.after(() => setSubagentApiForTests(undefined));
+  for (const mutation of ["bytes", "mode"]) {
+    const cwd = await mkdtemp(join(tmpdir(), "goal-reference-consent-"));
+    t.after(() => rm(cwd, { recursive: true, force: true }));
+    await mkdir(join(cwd, ".pi", "agents"), { recursive: true });
+    await writeFile(join(cwd, ".pi", "agents", "researcher.md"),
+      "---\ntools: goal_candidate_read\nreadOnly: true\n---\nOriginal scoped researcher.\n");
+    const source = join(cwd, "reference.md");
+    const original = "NONAUTHORITY-private-reference-original";
+    await writeFile(source, original, { mode: 0o444 });
+    const handlers = new Map();
+    const session = installGoalHostSessionIssuer({ on(name, fn) { handlers.set(name, fn); } });
+    goalSessionFence(t).own(handlers.get("session_shutdown"));
+    await handlers.get("session_start")({}, { cwd, sessionManager: {
+      getSessionId: () => `reference-consent-${mutation}`, getSessionFile: () => join(cwd, "session.jsonl"), getCwd: () => cwd,
+    } });
+    let confirmations = 0, nativeCalls = 0;
+    setSubagentApiForTests({ async runSubagent() {
+      nativeCalls++;
+      assert.fail("stale reference consent cannot launch a worker or model request");
+    } });
+    const definition = goalDefinitionFromDraft({ name: "reference-consent", objective: "Research the explicitly admitted reference.",
+      changes: [], references: ["reference.md"], checks: [{ kind: "exact", expected: true }],
+    }, () => "file").definition;
+    await writeFile(join(cwd, "goal.json"), JSON.stringify(definition));
+    const host = { runtime: createWorkflowGoalEngineRuntime(session), executionFoundation: "workflow-engine",
+      currentRuntime: { model: "openai/gpt-5.1", thinking: "high" },
+      availableModels: [{ provider: "openai", id: "gpt-5.1", fullId: "openai/gpt-5.1", reasoning: true }],
+      async confirm(preview) {
+        confirmations++;
+        const text = JSON.stringify(preview);
+        assert.match(text, /reference\.md/);
+        assert.equal(text.includes(original), false, "consent exposes path/identity metadata, not reference source text");
+        if (mutation === "mode") await fsPromises.chmod(source, 0o400);
+        else {
+          await fsPromises.chmod(source, 0o644);
+          await writeFile(source, "NONAUTHORITY-changed-during-confirmation");
+          await fsPromises.chmod(source, 0o444);
+        }
+        return true;
+      } };
+    await assert.rejects(runWorkflowSpec(join(cwd, "goal.json"), cwd, { goalPolicyHost: host }),
+      /reference|snapshot|consent|origin|manifest/i);
+    assert.equal(confirmations, 1, `${mutation}: the mutation happens in the real confirmation boundary`);
+    assert.equal(nativeCalls, 0, `${mutation}: stale reference consent spends no provider request`);
+    assert.equal(existsSync(join(cwd, ".pi", "workflows")), false, `${mutation}: stale consent creates no run`);
+  }
+});
+
 function explicitChildCatalogDefinition(workflows) {
   return { schemaVersion: 1, name: "explicit-child-catalog", goal: {
     objective: "Capture declared child sources without executing them",
@@ -16072,7 +16199,12 @@ test("declared nested Goal denies authority widening and unsupported original de
   const parentPath = join(cwd, "goal.json");
   const parentBytes = JSON.stringify(parent);
   await writeFile(parentPath, parentBytes);
+  await writeFile(join(cwd, "protected.txt"), "protected");
   for (const [name, mutate, expected] of [
+    ["reference widening", child => {
+      child.goal.authority.allowedEffects.push("read");
+      child.goal.authority.referencePaths = ["protected.txt"];
+    }, /referencePaths|original derived Goal admission is unsupported/],
     ["scope widening", child => { child.goal.authority.allowedPaths = ["outside.txt"]; }, /allowedPaths widen the immutable parent scope/],
     ["effects widening", child => { child.goal.authority.allowedEffects.push("candidate-write"); }, /allowedEffects widen the immutable parent effects/],
     ["protection weakening", child => { child.goal.authority.protectedPaths = []; }, /protectedPaths weaken the immutable parent scope/],

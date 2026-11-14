@@ -5,7 +5,9 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { GoalWorkspaceHostHandle } from "./goal-workspace-host.js";
+import {
+  resolveGoalWorkspaceReadableSource,
+  type GoalWorkspaceHostHandle } from "./goal-workspace-host.js";
 import type { GoalCandidateSourceReadContinuation, GoalCandidateSourceReadReceipt } from "./types.js";
 import { GOAL_MAX_BYTES, goalHash, goalJson } from "./goal-json.js";
 import { goalFileContentIdentity, goalFileValueCheck, goalWorkspacePathCheck, type GoalWorkspacePath } from "./goal-workspace.js";
@@ -680,9 +682,20 @@ export async function openGoalCandidateToolChannel(input: {
   assertCurrent(): Promise<string>; assertLive(): void; stopped: AbortSignal;
 }) {
   if (!input.tools.length || !input.tools.includes("goal_candidate_read") ||
-      new Set(input.tools).size !== input.tools.length || input.tools.some(tool => !GOAL_CANDIDATE_TOOLS.includes(tool)))
+      new Set(input.tools).size !== input.tools.length || input.tools.some((tool ) => !GOAL_CANDIDATE_TOOLS.includes(tool)))
     throw new Error("Goal candidate unsupported tool ceiling");
   const tools = Object.freeze([...input.tools]);
+  const referenceManifest = input.workspace.baseline.referenceManifest;
+  const readablePaths = [
+    ...input.workspace.baseline.scope,
+    ...(referenceManifest?.files.map((file) => file.path) ?? []),
+  ];
+  const channelIdentity = referenceManifest
+    ? {
+        owner: input.identity,
+        referenceManifestHash: goalHash(referenceManifest),
+      }
+    : input.identity;
   const socketPath = join(input.directory, "tools.sock");
   let channelId = "";
   const operations = new Map<string, Operation>();
@@ -706,7 +719,7 @@ export async function openGoalCandidateToolChannel(input: {
     try {
       while (state.active) {
         live();
-        await new Promise(resolve => setTimeout(resolve, 50));
+        await new Promise((resolve ) => setTimeout(resolve, 50));
       }
       // Nobody is left to receive the result of a worker that disconnected.
       if (operation.peer && departedPeers.has(operation.peer))
@@ -742,7 +755,7 @@ export async function openGoalCandidateToolChannel(input: {
     const params = data.params;
     const validate = () => {
     if (!params || typeof params !== "object" || Array.isArray(params) ||
-        Object.keys(data).some(key => !["toolCallId", "tool", "params"].includes(key)))
+        Object.keys(data).some((key ) => !["toolCallId", "tool", "params"].includes(key)))
       throw new Error("Goal candidate invalid request arguments");
     const action = params.operation ?? "replace";
     const writeFields: Record<string, string[]> = {
@@ -754,10 +767,13 @@ export async function openGoalCandidateToolChannel(input: {
     const allowed = data.tool === GOAL_CANDIDATE_TOOLS[0] ? ["path", "cursor", "maxPages"]
       : typeof action === "string" && Object.hasOwn(writeFields, action) ? writeFields[action] : undefined;
     if (!allowed) throw new Error("Goal candidate unsupported replacement operation");
-    if (!tools.includes(data.tool) || Object.keys(params).some(key => !allowed.includes(key)))
+    if (!tools.includes(data.tool) || Object.keys(params).some((key ) => !allowed.includes(key)))
       throw new Error("Goal candidate unsupported tool/arguments");
     goalWorkspacePathCheck(params.path);
-    if (!input.workspace.baseline.scope.includes(params.path)) throw new Error("Goal candidate path outside admitted scope");
+    if (!(
+          data.tool === GOAL_CANDIDATE_TOOLS[0]
+            ? readablePaths
+            : input.workspace.baseline.scope).includes(params.path)) throw new Error("Goal candidate path outside admitted operation scope");
     if (data.tool === GOAL_CANDIDATE_TOOLS[0] && params.cursor !== undefined &&
         (typeof params.cursor !== "string" || params.cursor.length > 256))
       throw new Error("Goal candidate invalid source cursor");
@@ -818,7 +834,7 @@ export async function openGoalCandidateToolChannel(input: {
     const operation: Operation = { fingerprint, phase: "pending", owned: false, acknowledged: false, promise: Promise.resolve({}),
       peer,
       path: join(input.evidenceRoot, channelId, `${goalHash(data.toolCallId)}.json`),
-      intent: { schema: "goal-candidate-operation-v1", channelId, identity: input.identity,
+      intent: { schema: "goal-candidate-operation-v1", channelId, identity: channelIdentity,
         attemptKey: input.attemptKey, toolCallId: data.toolCallId, tool: data.tool, params, fingerprint } };
     operations.set(data.toolCallId, operation);
     operation.promise = track(queue.then(async () => {
@@ -830,7 +846,13 @@ export async function openGoalCandidateToolChannel(input: {
         validate();
         const before = await input.workspace.inspectCandidate();
         await check(operation);
-        const file = before.files.find(value => value.path === params.path);
+        const file = data.tool === GOAL_CANDIDATE_TOOLS[0]
+              ? await resolveGoalWorkspaceReadableSource(
+                  input.workspace,
+                  params.path,
+                )
+              : before.files.find((value ) => value.path === params.path);
+          await check(operation);
         if (!file) throw new Error("Goal candidate omitted admitted path");
         const action = params.operation ?? "replace";
         if (data.tool === GOAL_CANDIDATE_TOOLS[1] && (action === "replace" || action === "begin") &&
@@ -842,11 +864,11 @@ export async function openGoalCandidateToolChannel(input: {
         const sourceCursor = data.tool === GOAL_CANDIDATE_TOOLS[0] && file.value !== null
           ? input.sourceProgress ? input.sourceProgress.resolve(params.path, params.cursor)
             : params.cursor === "" ? undefined : params.cursor : undefined;
-        operation.intent = { ...operation.intent as object, authority: operation.authority,
+        operation.intent = { ...(operation.intent as object), authority: operation.authority,
           ...(data.tool === GOAL_CANDIDATE_TOOLS[0] && file.value !== null
             ? { source: { cursor: sourceCursor ?? null } } : {}) };
         creationAttempted = true;
-        if (!await writeJsonExclusive(operation.path, { intent: operation.intent, phase: "pending" }))
+        if (!(await writeJsonExclusive(operation.path, { intent: operation.intent, phase: "pending" })))
           throw new Error("Goal candidate existing intent is not live authority");
         operation.owned = true;
         await syncFileAndDirectory(operation.path);
@@ -868,8 +890,11 @@ export async function openGoalCandidateToolChannel(input: {
             const expectedDigest = goalHash(file.value);
             const page = await input.workspace.readSourcePage(params.path, cursor);
             await check(operation);
-            const after = await input.workspace.inspectCandidate();
-            const currentFile = after.files.find(value => value.path === params.path);
+            const currentFile = await resolveGoalWorkspaceReadableSource(
+                input.workspace,
+                params.path,
+              );
+              await check(operation);
             if (!currentFile || goalHash(currentFile.value) !== goalHash(file.value) ||
                 !isDeepStrictEqual(goalFileIdentity(page.artifact), goalFileContentIdentity(file.value)))
               throw new Error("Goal candidate source changed during page observation");
@@ -892,16 +917,18 @@ export async function openGoalCandidateToolChannel(input: {
             result = { ...result, sourceReceipt: receiptEvidence };
           }
         } else if (action === "begin") {
-          result = { status: "ok", ...await input.workspace.beginCandidateReplacement({
+          result = { status: "ok", ...(await input.workspace.beginCandidateReplacement({
             path: params.path, expectedDigest: params.expectedDigest, bytes: params.bytes, sha256: params.sha256,
             attemptKey: input.attemptKey, operationId: data.toolCallId,
-          }) };
+          }) ),
+            };
         } else if (action === "chunk") {
-          result = { status: "ok", ...await input.workspace.appendCandidateReplacement({
+          result = { status: "ok", ...(await input.workspace.appendCandidateReplacement({
             path: params.path, uploadId: params.uploadId, offset: params.offset,
             hex: Buffer.from(params.content, params.encoding).toString("hex"),
             attemptKey: input.attemptKey, operationId: data.toolCallId,
-          }) };
+          }) ),
+            };
         } else if (action === "commit") {
           result = { status: "ok", candidate: await input.workspace.commitCandidateReplacement({
             path: params.path, uploadId: params.uploadId,
@@ -926,8 +953,8 @@ export async function openGoalCandidateToolChannel(input: {
         operation.result = { status: "blocked", denial: true, message: String(error) };
         if (operation.authority) {
           try {
-            operation.intent = { ...operation.intent as object, authority: operation.authority };
-            if (!await writeJsonExclusive(operation.path, { intent: operation.intent, phase: "settled", result: operation.result }))
+            operation.intent = { ...(operation.intent as object), authority: operation.authority };
+            if (!(await writeJsonExclusive(operation.path, { intent: operation.intent, phase: "settled", result: operation.result })))
               throw new Error("Goal candidate denial evidence already exists");
             operation.owned = true;
             await syncFileAndDirectory(operation.path);
@@ -999,7 +1026,7 @@ export async function openGoalCandidateToolChannel(input: {
         if (operation.peer !== peer || operation.phase === "settled" || operation.phase === "unknown" || operation.held) continue;
         operation.phase = "unknown"; poisoned = true; detached.push(operation);
       }
-      return Promise.all(detached.map(async operation => {
+      return Promise.all(detached.map(async (operation ) => {
         await operation.promise.catch(() => undefined);
         return unknown(operation, "original authenticated connection lost before ACK settlement");
       })).then(() => undefined);
@@ -1007,7 +1034,7 @@ export async function openGoalCandidateToolChannel(input: {
   }));
   const channel = Object.freeze({ socketPath: server.socketPath, attemptKey: server.attemptKey, channelId: server.channelId,
     secret: server.secret, hostKeyPin: server.hostKeyPin, tools });
-  channelId = goalHash({ identity: input.identity, attemptKey: input.attemptKey, channelId: channel.channelId });
+  channelId = goalHash({ identity: channelIdentity, attemptKey: input.attemptKey, channelId: channel.channelId });
   let draining: Promise<void> | undefined;
   let drainComplete = false;
   const drain = (): Promise<void> => {
@@ -1061,7 +1088,7 @@ export async function openGoalCandidateToolChannel(input: {
       if (!path || !("value" in path) || !value || !("value" in value))
         throw new Error("Goal candidate accessor expected source coverage path");
       goalWorkspacePathCheck(path.value);
-      if (!input.workspace.baseline.scope.includes(path.value))
+      if (!readablePaths.includes(path.value))
         throw new Error("Goal candidate foreign expected source coverage path");
       if (value.value !== null) goalFileValueCheck(value.value);
       const expectedPath = path.value as string;
@@ -1081,33 +1108,36 @@ export async function openGoalCandidateToolChannel(input: {
     }
     const readOperation = (operation: Operation, path: string): boolean => {
       const intent = operation.intent as { tool?: unknown; params?: { path?: unknown } };
-      return intent.tool === "goal_candidate_read" && intent.params?.path === path;
+      return (
+        intent.tool === "goal_candidate_read" && intent.params?.path === path);
     };
     for (const [path, source] of expectedByPath) {
-      const pathReceipts = [...operations.values()].flatMap(operation =>
+      const pathReceipts = [...operations.values()].flatMap((operation ) =>
         operation.sourceReceipt && readOperation(operation, path) ? [operation.sourceReceipt] : []);
       if (source.value === null) {
         if (pathReceipts.length) throw new Error(`Goal candidate source coverage observes a different content epoch for ${path}`);
-        const absent = [...operations.values()].some(operation => {
+        const absent = [...operations.values()].some((operation ) => {
           if (!readOperation(operation, path) || operation.sourceReceipt) return false;
           const result = operation.result as { status?: unknown; path?: unknown; artifact?: unknown;
             expectedDigest?: unknown; page?: { encoding?: unknown; content?: unknown; returnedBytes?: unknown;
               nextCursor?: unknown; eof?: unknown } };
-          return result?.status === "ok" && result.path === path && result.artifact === null &&
+          return (
+            result?.status === "ok" && result.path === path && result.artifact === null &&
             result.expectedDigest === source.expectedDigest && result.page?.encoding === "utf8" &&
             result.page.content === "" && result.page.returnedBytes === 0 &&
-            result.page.nextCursor === null && result.page.eof === true;
+            result.page.nextCursor === null && result.page.eof === true);
         });
         if (!absent) throw new Error(`Goal candidate source coverage lacks settled absent read for ${path}`);
         continue;
       }
-      const absentObservation = [...operations.values()].some(operation => {
+      const absentObservation = [...operations.values()].some((operation ) => {
         if (!readOperation(operation, path) || operation.sourceReceipt) return false;
-        return (operation.result as { status?: unknown; artifact?: unknown } | undefined)?.status === "ok" &&
-          (operation.result as { artifact?: unknown }).artifact === null;
+        return ((
+            operation.result as { status?: unknown; artifact?: unknown } | undefined)?.status === "ok" &&
+          (operation.result as { artifact?: unknown }).artifact === null);
       });
       if (absentObservation) throw new Error(`Goal candidate source coverage observes a different content epoch for ${path}`);
-      const receipts = pathReceipts.map(receipt => ({ receipt }));
+      const receipts = pathReceipts.map((receipt ) => ({ receipt }));
       const matching = receipts.filter(({ receipt }) =>
         receipt.path === path && receipt.expectedDigest === source.expectedDigest && receipt.sourceDigest === source.sourceDigest);
       if (matching.length !== receipts.length)
@@ -1194,9 +1224,9 @@ export async function openGoalCandidateToolChannel(input: {
     // Ends once: a later release after deny does not let held work through.
     const end = (denied: boolean) => { if (!state.active) return; state.denied = denied; state.active = false; if (hold === state) hold = undefined; };
     return {
-      inFlight: () => [...operations.values()].filter(operation => !operation.held &&
+      inFlight: () => [...operations.values()].filter((operation ) => !operation.held &&
         (operation.phase === "pending" || operation.phase === "awaiting-ack")).length,
-      heldForMs: () => state.waiting.size ? Date.now() - Math.min(...[...state.waiting].map(entry => entry.since)) : 0,
+      heldForMs: () => state.waiting.size ? Date.now() - Math.min(...[...state.waiting].map((entry ) => entry.since)) : 0,
       /** The run continues: held operations start. */
       release: () => end(false),
       /** The run stopped: held operations are refused without effect. */
@@ -1204,7 +1234,7 @@ export async function openGoalCandidateToolChannel(input: {
     };
   };
   return { channel, server, extensionPath, drain, beginHold, async assertExtensionCurrent() {
-    live(); if (await readFile(extensionPath, "utf8") !== extensionBytes) throw new Error("Goal candidate extension replaced"); live();
+    live(); if ((await readFile(extensionPath, "utf8")) !== extensionBytes) throw new Error("Goal candidate extension replaced"); live();
   }, assertCompleteSourceReadCoverage, assertNativeReadCoverage };
 }
 
@@ -1423,8 +1453,8 @@ export function registerGoalCandidateTools(pi: ExtensionAPI, channel: GoalCandid
   for (const name of tools) pi.registerTool({
     name, label: name, executionMode: "sequential",
     description: name === GOAL_CANDIDATE_TOOLS[0]
-      ? "Read admitted candidate-file pages. maxPages is an optional integer from 1 through 32; omit it or use 1 for the exact single-page exchange. Larger values sequentially read only through the last ACKed nextCursor and return complete only at actual EOF; partial results retain the final cursor and stop reason. Omitting cursor can resume the same path from an acknowledged position retained by a prior inspection or attempt; it does not prove a read started at the beginning. Every fresh complete inspection must start each path with cursor:\"\", then pass each returned nextCursor unchanged until eof. EOF alone proves only that the requested position reached the end, not that the full prefix was inspected. Never fabricate cursors or infer hidden pages. After blocked or UNKNOWN, do not reset, replay, or request another page. Encoding is utf8 or byte-preserving base64. Artifact digest/census describes the whole file, not proof that unread pages were inspected. expectedDigest is the current-value CAS token; artifact:null means the path is absent. No raw filesystem access."
-      : "Replace an admitted candidate file, never the origin. For up to 8192 UTF-8 bytes use path, expectedDigest and content. Larger replacements use operation:begin with current expectedDigest and exact total bytes, then ordered operation:chunk calls with uploadId, returned receivedBytes as offset, encoding utf8/base64 and at most 4096 decoded bytes of content; finally operation:commit. Begin sha256 is optional and only for an independently known complete-content digest; the host computes the actual digest. Staging does not change the candidate; commit checks the original CAS and publishes atomically. UNKNOWN is not permission to replay.",
+      ? 'Read admitted editable candidate pages or explicitly consented immutable reference pages. Protected paths alone grant no reads; reference reads never grant writes or candidate membership. maxPages is an optional integer from 1 through 32; omit it or use 1 for the exact single-page exchange. Larger values sequentially read only through the last ACKed nextCursor and return complete only at actual EOF; partial results retain the final cursor and stop reason. Omitting cursor can resume the same path from an acknowledged position retained by a prior inspection or attempt; it does not prove a read started at the beginning. Every fresh complete inspection must start each path with cursor:"", then pass each returned nextCursor unchanged until eof. EOF alone proves only that the requested position reached the end, not that the full prefix was inspected. Never fabricate cursors or infer hidden pages. After blocked or UNKNOWN, do not reset, replay, or request another page. Encoding is utf8 or byte-preserving base64. Artifact digest/census describes the whole file, not proof that unread pages were inspected. expectedDigest is the current-value CAS token; artifact:null means the path is absent. No raw filesystem access.'
+          : "Replace an admitted candidate file, never the origin. For up to 8192 UTF-8 bytes use path, expectedDigest and content. Larger replacements use operation:begin with current expectedDigest and exact total bytes, then ordered operation:chunk calls with uploadId, returned receivedBytes as offset, encoding utf8/base64 and at most 4096 decoded bytes of content; finally operation:commit. Begin sha256 is optional and only for an independently known complete-content digest; the host computes the actual digest. Staging does not change the candidate; commit checks the original CAS and publishes atomically. UNKNOWN is not permission to replay.",
     parameters: name === GOAL_CANDIDATE_TOOLS[0]
       ? shape({ path, cursor: { type: "string", maxLength: 256,
           description: "Omitting cursor can resume an acknowledged position retained by a prior inspection or attempt. For a fresh complete inspection, pass cursor:\"\" for each path, then follow returned nextCursor values through eof; EOF alone is not proof that the full prefix was inspected. Never reset or replay after blocked or UNKNOWN." },
