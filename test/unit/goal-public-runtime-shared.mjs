@@ -2349,7 +2349,12 @@ test("ordinary run writes preserve published Goal profile evidence across final 
   }
 });
 
-for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget, sourceMode, codex, closure, catalog, rubric, backendLateUnknown, originApply, commandOracle, scopeDirectory, recoveryMode, generationLimit, noProgress] of [[false, false, false],
+for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget, sourceMode, codex, closure, catalog, rubric, backendLateUnknown, originApply, commandOracle, scopeDirectory, recoveryMode, generationLimit, noProgress, hostWorkWait] of [[false, false, false],
+  [false, false, false, undefined, false, 6, undefined, false, false, undefined, undefined, undefined,
+    false, undefined, false, undefined, undefined, undefined, true],
+  ...["stop-before-publication", "stop-after-publication", "stop-after-guard-before-publication", "stop-after-guard-after-publication"].map(mode =>
+    [false, false, false, undefined, false, 6, undefined, false, false, undefined, undefined, undefined,
+      false, undefined, false, undefined, undefined, undefined, mode]),
   [false, false, false, undefined, false, 6, undefined, false, false, undefined, "native source-complete success references", undefined, true, true],
   [false, false, false, undefined, false, 6, "read", false, false, undefined, "native source-complete read-only research references"],
   [false, false, false, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, true, true, false, undefined, undefined, true],
@@ -2467,7 +2472,7 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
   [true, false, false, undefined, true, "uncapped"],
   [false, false, false, undefined, false, "accounting-ack"],
   [false, false, false, undefined, false, 5, "no-read", false, false, "foreach actual backend late UNKNOWN", undefined, true],
-  [false, false, false, undefined, false, "cost1"]]) test(backendLateUnknown ? "ordinary Goal actual backend late UNKNOWN blocks queued second native API before provider launch" : rubric ? `ordinary Goal original SDK model rubric ${rubric}${rubric === "warm" || rubric === "replan warm" ? " same-live reattachment retains the original captured profile" : ""}${originApply ? " with origin apply" : ""}` : catalog === "ordinary child maxDepth one" ? "ordinary child maxDepth one runs plain artifact graph" : catalog ? `ordinary Goal admitted catalog ${typeof catalog === "string" && catalog.startsWith("children ") ? catalog : `child ${typeof catalog === "string" ? catalog : requestBudget === 2 ? "success" : "exhausted root cap"}`}` : closure ? ordinaryClosureProducerName : `ordinary candidate workers invoke admitted physical callbacks and preserve bytes across replan${codex ? " with captured Codex SSE" : ""}${sourceMode ? ` with scoped source ${sourceMode}` : ""}${uncertain ? " with UNKNOWN outcome" : ""}${custom ? " with explicit custom agent" : ""}${warm ? " with explicit same-live-session resume" : ""}${evidenceFailure ? ` with evidence ${evidenceFailure}` : ""}${commandMode ? " through registered Goal commands" : ""}${requestBudget !== undefined ? ` with native request budget ${requestBudget}` : ""}${originApply ? " with origin apply" : ""}${commandOracle ? ` judged by ${commandOracle === "multiple" ? "two sandboxed commands" : commandOracle === "mixed" ? "a sandboxed command and an exact value" : "a sandboxed command"}` : ""}${scopeDirectory ? " refuses a directory scope before consent" : ""}${recoveryMode ? ` recovering an interrupted run${recoveryMode === "cap-used" ? " whose requests used the cap" : recoveryMode === "generations-used" ? " whose generations used the limit" : ""}` : ""}${generationLimit ? ` stopped by a generation limit of ${generationLimit}` : ""}${noProgress === "plan" ? " stopped when the plan repeats" : noProgress ? " stopped when a failed candidate repeats" : ""}`, { timeout: backendLateUnknown || rubric || catalog || requestBudget === "candidate-policy-configuration-custody" || warm && commandMode ? testTimeoutMs(30_000) : undefined }, async t => {
+  [false, false, false, undefined, false, "cost1"]]) test(hostWorkWait ? typeof hostWorkWait === "string" ? `ordinary Goal native host work ${hostWorkWait} settles ordinary stopped state` : "ordinary Goal native host work waits outside physical lease and survives busy wake" : backendLateUnknown ? "ordinary Goal actual backend late UNKNOWN blocks queued second native API before provider launch" : rubric ? `ordinary Goal original SDK model rubric ${rubric}${rubric === "warm" || rubric === "replan warm" ? " same-live reattachment retains the original captured profile" : ""}${originApply ? " with origin apply" : ""}` : catalog === "ordinary child maxDepth one" ? "ordinary child maxDepth one runs plain artifact graph" : catalog ? `ordinary Goal admitted catalog ${typeof catalog === "string" && catalog.startsWith("children ") ? catalog : `child ${typeof catalog === "string" ? catalog : requestBudget === 2 ? "success" : "exhausted root cap"}`}` : closure ? ordinaryClosureProducerName : `ordinary candidate workers invoke admitted physical callbacks and preserve bytes across replan${codex ? " with captured Codex SSE" : ""}${sourceMode ? ` with scoped source ${sourceMode}` : ""}${uncertain ? " with UNKNOWN outcome" : ""}${custom ? " with explicit custom agent" : ""}${warm ? " with explicit same-live-session resume" : ""}${evidenceFailure ? ` with evidence ${evidenceFailure}` : ""}${commandMode ? " through registered Goal commands" : ""}${requestBudget !== undefined ? ` with native request budget ${requestBudget}` : ""}${originApply ? " with origin apply" : ""}${commandOracle ? ` judged by ${commandOracle === "multiple" ? "two sandboxed commands" : commandOracle === "mixed" ? "a sandboxed command and an exact value" : "a sandboxed command"}` : ""}${scopeDirectory ? " refuses a directory scope before consent" : ""}${recoveryMode ? ` recovering an interrupted run${recoveryMode === "cap-used" ? " whose requests used the cap" : recoveryMode === "generations-used" ? " whose generations used the limit" : ""}` : ""}${generationLimit ? ` stopped by a generation limit of ${generationLimit}` : ""}${noProgress === "plan" ? " stopped when the plan repeats" : noProgress ? " stopped when a failed candidate repeats" : ""}`, { timeout: hostWorkWait || backendLateUnknown || rubric || catalog || requestBudget === "candidate-policy-configuration-custody" || warm && commandMode ? testTimeoutMs(30_000) : undefined }, async t => {
   const { runWorkflowSpec, stopRun, resumeRun, stopWorkflowWatchersForTests } = await import("../../.tmp/unit/engine.js");
   const closureGenerations = closure === "replan-three-criteria" ? 3 : closure === "replan" ? 2 : 1;
   const { readRunRecord, readCompiledWorkflow, supervisorPath, flushPendingIndexUpdatesForTests } = await import("../../.tmp/unit/store.js");
@@ -2659,6 +2664,101 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
   const candidatePolicyRejection = candidatePolicyConfigurationCustody ? Promise.withResolvers() : undefined;
   const cwd = await realpath(await mkdtemp(join(closure ? dirname(process.env.PIWF_TEST_ORDINARY_CLOSURE_RECEIPT) : tmpdir(), "goal-coding-callback-")));
   const goalFence = goalSessionFence(t);
+  const hostWorkStop = typeof hostWorkWait === "string" ? Promise.withResolvers() : undefined;
+  const hostWorkLateReady = typeof hostWorkWait === "string" && hostWorkWait.startsWith("stop-after-guard-")
+    ? Promise.withResolvers() : undefined;
+  let hostWorkStopError;
+  if (hostWorkWait) {
+    const { setDynamicControllerHooksForTests } = await import("../../.tmp/unit/engine.js");
+    const { withRunLease, requestWorkflowStop, workflowStopIntentPath } = await import("../../.tmp/unit/store.js");
+    const calls = new Map(), release = Promise.withResolvers(), scheduled = Promise.withResolvers();
+    let held, heldEntered = false, busyWake = false, hookRunId, stopGateEntered = false, lateContext;
+    const lateStop = Promise.withResolvers(); let lateInjected = false;
+    const beforePublicationStop = typeof hostWorkWait === "string" && hostWorkWait.endsWith("before-publication");
+    const beginStop = context => {
+      const beforePublication = Promise.withResolvers();
+      if (beforePublicationStop) setRunLeaseTestHooksForTests({ async onBeforeExclusiveLink({ file }) {
+        if (file !== workflowStopIntentPath(cwd, context.runId)) return;
+        stopGateEntered = true; beforePublication.resolve(); await release.promise;
+      } });
+      const stopping = requestWorkflowStop(cwd, context.runId);
+      void stopping.catch(() => undefined);
+      assert.equal(context.signal.aborted, true, "original stop fence precedes filesystem publication");
+      return { beforePublication, stopping };
+    };
+    t.after(async () => {
+      release.resolve();
+      try { await held; } finally { setDynamicControllerHooksForTests(); setRunLeaseTestHooksForTests(); }
+      if (hostWorkStopError) throw hostWorkStopError;
+      if (!hostWorkStop) assert.equal(busyWake, true, "a busy scheduling attempt cannot consume the original wake");
+      assert.ok(calls.size > 0);
+      for (const count of calls.values()) assert.equal(count, 1, "one original work invocation per generation, no replay");
+    });
+    setDynamicControllerHooksForTests({
+      async beforeGoalHostWorkReconcile(context) {
+        if (!hostWorkLateReady || lateInjected || !lateContext || context.cwd !== cwd || context.runId !== hookRunId) return;
+        lateInjected = true;
+        const injection = beginStop(lateContext);
+        if (beforePublicationStop) await injection.beforePublication.promise;
+        else await injection.stopping;
+        lateStop.resolve(injection);
+      },
+      async onGoalPostProducerWork(context) {
+        assert.equal(context.cwd, cwd); assert.equal(context.signal.aborted, false);
+        hookRunId = context.runId;
+        calls.set(context.generation, (calls.get(context.generation) ?? 0) + 1);
+        const published = await readRunRecord(cwd, context.runId);
+        const policy = published.tasks.find(task => task.specId === context.policySpecId);
+        assert.equal(policy.status, "running"); assert.equal(policy.statusDetail, "goal_host_work_waiting");
+        if (hostWorkStop) {
+          if (hostWorkLateReady) { lateContext = context; hostWorkLateReady.resolve(); }
+          const { beforePublication, stopping } = hostWorkLateReady ? await lateStop.promise : beginStop(context);
+          try {
+            if (beforePublicationStop) {
+              await beforePublication.promise; await scheduled.promise;
+              const waiting = await readRunRecord(cwd, context.runId);
+              assert.notEqual(waiting.tasks.find(task => task.specId === context.policySpecId).status, "blocked",
+                "stop-induced revocation before publication must not become terminal owner-required");
+              release.resolve();
+            }
+            await stopping;
+            const deadline = Date.now() + testMs(10_000);
+            let stopped;
+            do {
+              stopped = (await readRunRecord(cwd, context.runId)).tasks.find(task => task.specId === context.policySpecId);
+              assert.notEqual(stopped.status, "blocked", "published stop must take precedence over owner-required blocking");
+              if (stopped.status === "interrupted") break;
+              assert.ok(Date.now() < deadline, "native stop must join cleanup and settle");
+              await new Promise(resolve => setTimeout(resolve, 10));
+            } while (true);
+            assert.equal(stopped.statusDetail, "workflow_stopped");
+          } catch (error) { hostWorkStopError = error; }
+          finally {
+            release.resolve(); await stopping.catch(error => { hostWorkStopError ??= error; });
+            setRunLeaseTestHooksForTests(); hostWorkStop.resolve();
+          }
+          return;
+        }
+        const entered = Promise.withResolvers();
+        const fresh = withRunLease(cwd, context.runId, async signal => {
+          assert.equal(signal.aborted, false, "fresh physical lease, not the retired scheduler context");
+          if (calls.size === 1) { heldEntered = true; entered.resolve(); await release.promise; }
+          return "fresh-original-host-lease";
+        });
+        if (calls.size === 1) {
+          held = fresh; void fresh.catch(error => entered.reject(error)); await entered.promise;
+        }
+        else assert.equal(await fresh, "fresh-original-host-lease");
+      },
+      onWatcherScheduleResult(context) {
+        if (context.cwd === cwd && context.runId === hookRunId && stopGateEntered && context.scheduled)
+          scheduled.resolve();
+        if (context.cwd === cwd && context.runId === hookRunId && heldEntered && !context.scheduled) {
+          busyWake = true; release.resolve();
+        }
+      },
+    });
+  }
   let run, closureReceipt, childStartedResolve, releaseChild, stoppedChild, lateChildSend, lateChildRejection;
   let observeOriginalChildStop, retainedOriginalChildStop, awaitOriginalChildFence, retainedOriginalRootStop;
   let observeParentGoalReentry;
@@ -8151,6 +8251,22 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
     temporaryDirectoriesBefore = new Set((await import("../../.tmp/unit/goal-workflow-runtime.js")).goalTemporaryDirectoriesForTests());
     run = await runWorkflowSpec(join(cwd, "goal.json"), cwd, { goalPolicyHost: host, executionProfile: "captured",
       ...(recoveryPlan ? { goalRecovery: recoveryPlan } : {}) });
+  }
+  if (hostWorkStop) {
+    if (hostWorkLateReady) {
+      await hostWorkLateReady.promise;
+      // Fixture-only unchanged metadata commit guarantees a watcher pass after
+      // the original callback is ready, without timing assumptions or new work.
+      const { withRunLease, writeRunRecord } = await import("../../.tmp/unit/store.js");
+      await withRunLease(cwd, run.runId, async signal => writeRunRecord(cwd, await readRunRecord(cwd, run.runId), signal));
+    }
+    await hostWorkStop.promise;
+    if (hostWorkStopError) throw hostWorkStopError;
+    const stopped = await readRunRecord(cwd, run.runId);
+    const policy = stopped.tasks.find(task => task.kind === "goal");
+    assert.equal(policy.status, "interrupted"); assert.equal(policy.statusDetail, "workflow_stopped");
+    assert.equal(budgetPhysicalRequests, 2, "the stopped native boundary cannot launch a replan or replay");
+    return;
   }
   if (recoveryPlan) {
     const { goalRecoveryPreview } = await import("../../.tmp/unit/goal-workflow-recovery.js");

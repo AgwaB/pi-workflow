@@ -5258,6 +5258,14 @@ async function settledWorkflowGoalRequests(input: PolicyPreparation,
   return count;
 }
 
+/** Before native post-producer work, require original terminal request/candidate
+ * coverage. A persisted completed task or candidate hash cannot establish it. */
+export async function assertWorkflowGoalPostProducerRequestsSettled(input: PolicyPreparation,
+  prepared: PreparedWorkflowGoalPolicyAdmission, run: WorkflowRunRecord, compiled: CompiledWorkflow): Promise<void> {
+  if (await settledWorkflowGoalRequests(input, prepared, run, compiled) === null)
+    throw new Error("Goal post-producer original request/candidate coverage is incomplete");
+}
+
 /** Read-only observation under the original child admission, never disk-issued custody. */
 export async function settledWorkflowGoalChildRequests(admission: PreparedWorkflowGoalChildAdmission,
   run: WorkflowRunRecord, compiled: CompiledWorkflow): Promise<number | null> {

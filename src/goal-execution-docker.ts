@@ -22,6 +22,15 @@ import {
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { types } from "node:util";
+import {
+	createGoalExecutionBridge,
+	snapshotGoalExecutionBridgeOptions,
+	type GoalExecutionBridge,
+	type GoalExecutionBridgeEvidence,
+	type GoalExecutionBridgeOptions,
+} from "./goal-execution-bridge.js";
+import { observeGoalDockerProcess, type GoalDockerProcessIdentity,
+	type GoalDockerProcessObserver } from "./goal-execution-process.js";
 
 const SCHEMA = "goal-docker-input-v1";
 const BACKEND = "python-docker-v1";
@@ -77,6 +86,9 @@ export interface GoalDockerJobOptions {
 	readonly evidenceRoot: string;
 	readonly limits: GoalDockerLimits;
 	readonly signal?: AbortSignal;
+	/** Opt-in ORIGINAL host data bridge, never selected from actor JSON. No model,
+	 * admission or approval authority is conferred by this stdin/stdout pipe. */
+	readonly bridge?: GoalExecutionBridgeOptions;
 	/** Original-owner currentness, not a callback supplied by candidate JSON.
 	 * Called at effect boundaries and periodically during execution. Must be side-effect
 	 * free; it can receive cancellation when its bounded observation expires.
@@ -91,6 +103,9 @@ export interface GoalDockerCommandRequest {
 	readonly signal: AbortSignal;
 	readonly onStdout: (chunk: Buffer) => void;
 	readonly onStderr: (chunk: Buffer) => void;
+	/** Only attached bridge jobs have stdin. The trusted transport binds a bounded
+	 * non-TTY write port and fences it synchronously on EOF/command settlement. */
+	readonly stdin?: Pick<GoalExecutionBridge, "connect" | "end" | "abort">;
 }
 export interface GoalDockerCommandResult {
 	readonly exitCode: number | null;
@@ -98,6 +113,11 @@ export interface GoalDockerCommandResult {
 	/** Both process and pipes closed; false means local command settlement is unknown. */
 	readonly closed: boolean;
 	readonly error?: string;
+	/** Original observed CLI process, not authority to signal a saved PID. */
+	readonly processIdentity?: GoalDockerProcessIdentity;
+	readonly signalRefused?: string;
+	readonly processObservationsSettled?: boolean;
+	readonly observerPids?: readonly number[];
 }
 /** Trusted transport injection for deterministic unit tests/host adapters only.
  * Never select this function from actor data. It must honor cancellation, stream
@@ -145,12 +165,14 @@ export interface GoalDockerJobResult {
 		readonly status: "not-created" | "removed" | "retained" | "uncertain";
 		readonly reason: string | null;
 	};
+	/** Includes local command/container cleanup and absence of unresolved bridge work. */
 	readonly settled: boolean;
 	/** Sealed files are write-once host custody, not immutable against their OS owner. */
 	readonly evidenceStatus: "sealed" | "failed";
 	readonly stdout: GoalDockerStreamEvidence;
 	readonly stderr: GoalDockerStreamEvidence;
 	readonly errors: readonly string[];
+	readonly bridge?: GoalExecutionBridgeEvidence;
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -294,10 +316,15 @@ function optionsCopy(input: GoalDockerJobOptions): GoalDockerJobOptions {
 		process.getuid === undefined
 	)
 		throw new Error("Secure Unix host file checks unavailable");
+	record(input);
+	record(input.limits);
 	const options = {
 		...input,
 		limits: { ...input.limits },
 		manifest: manifestCopy(input.manifest),
+		...(input.bridge === undefined
+			? {}
+			: { bridge: snapshotGoalExecutionBridgeOptions(input.bridge) }),
 	};
 	for (const path of [
 		options.inputRoot,
@@ -329,7 +356,7 @@ function optionsCopy(input: GoalDockerJobOptions): GoalDockerJobOptions {
 			options.expectedManifestSha256
 	)
 		throw new Error("Full input manifest commitment differs");
-	if (typeof options.assertCurrent !== "function")
+	if (typeof options.assertCurrent !== "function" || types.isProxy(options.assertCurrent))
 		throw new Error("Original-currentness hook required");
 	if (
 		[options.evidenceRoot, options.dockerExecutable, socket].some((path) =>
@@ -500,10 +527,13 @@ async function inspectInput(
 }
 
 /** The only production process launch: absolute trusted executable, no shell,
- * stdin closed, environment allowlist, and a bounded pipe/exit drain after abort.
+ * stdin closed unless the original host opts in, environment allowlist, and a
+ * bounded pipe/exit drain after abort. launch is trusted test injection only.
  */
-async function spawnDocker(
+export async function spawnDocker(
 	command: GoalDockerCommandRequest,
+	launch: typeof spawn = spawn,
+	observeProcess: GoalDockerProcessObserver = observeGoalDockerProcess,
 ): Promise<GoalDockerCommandResult> {
 	if (command.signal.aborted)
 		return {
@@ -513,67 +543,172 @@ async function spawnDocker(
 			error: "Command cancelled before spawn",
 		};
 	return new Promise((resolveResult) => {
-		let done = false,
+		let done = false, aborting = false,
 			streamFailure = false,
 			drain: NodeJS.Timeout | undefined;
-		const child = spawn(command.executable, [...command.argv], {
+		let signalRefused: string | undefined, processObservationsSettled = true;
+		let originalProcess: GoalDockerProcessIdentity | undefined;
+		const observerPids = new Set<number>();
+		const observations: Promise<GoalDockerProcessIdentity | undefined>[] = [];
+		const child = launch(command.executable, [...command.argv], {
 			cwd: command.cwd,
 			env: { ...command.env },
 			shell: false,
-			stdio: ["ignore", "pipe", "pipe"],
+			detached: true,
+			stdio: [command.stdin ? "pipe" : "ignore", "pipe", "pipe"],
 		});
+		const pid = child.pid;
+		const observeOriginal = (signal?: AbortSignal): Promise<GoalDockerProcessIdentity | undefined> => {
+			const pending = (async () => {
+				if (!Number.isSafeInteger(pid) || pid === undefined || pid <= 0) return undefined;
+				const controller = new AbortController();
+				let fenced = false, started = false, stop!: () => void;
+				const cancelled = new Promise<undefined>(resolve => {
+					stop = () => { fenced = true; if (started) processObservationsSettled = false;
+						controller.abort(); resolve(undefined); };
+				});
+				const timer = setTimeout(stop, 250);
+				signal?.addEventListener("abort", stop, { once: true });
+				if (signal?.aborted) stop();
+				try {
+					const read = Promise.resolve().then(() => {
+						if (fenced) return undefined;
+						started = true;
+						const value: unknown = observeProcess(pid, controller.signal);
+						if (types.isProxy(value) || !types.isPromise(value))
+							throw new Error("Native async process observer required");
+						if (Object.getPrototypeOf(value) !== Promise.prototype || Object.hasOwn(value, "constructor"))
+							throw new Error("Original observer promise required");
+						return Promise.prototype.then.call(value, (result: unknown) => {
+							if (fenced) return undefined;
+							const observed = record(result);
+							exactKeys(observed, ["identity", "settled", "observerPid"]);
+							if (typeof observed.settled !== "boolean" ||
+								(observed.observerPid !== null && !integer(observed.observerPid, 1, Number.MAX_SAFE_INTEGER)))
+								throw new Error("Invalid process observation");
+							if (observed.observerPid !== null) observerPids.add(observed.observerPid as number);
+							if (!observed.settled) { processObservationsSettled = false; return undefined; }
+							if (observed.identity === null) return undefined;
+							const info = record(observed.identity);
+							exactKeys(info, ["pid", "parentPid", "group", "birth"]);
+							if (info.pid !== pid || info.parentPid !== process.pid || info.group !== pid ||
+								typeof info.birth !== "string" || !info.birth.length || info.birth.length > 256)
+								return undefined;
+							return Object.freeze({ pid, parentPid: process.pid, group: pid, birth: info.birth });
+						}) as Promise<GoalDockerProcessIdentity | undefined>;
+					});
+					return await Promise.race([read, cancelled]);
+				} catch { processObservationsSettled = false; return undefined; }
+				finally { clearTimeout(timer); signal?.removeEventListener("abort", stop); controller.abort(); }
+			})();
+			observations.push(pending);
+			return pending;
+		};
+		const initialObservation = observeOriginal(command.signal).then(value => { originalProcess = value; });
+		const output = child.stdout!, diagnostics = child.stderr!;
 		const finish = (result: GoalDockerCommandResult) => {
 			if (done) return;
+			// Fence stdin/parser work BEFORE settling the command promise.
+			command.stdin?.end();
 			done = true;
+			child.stdin?.destroy();
 			clearTimeout(drain);
 			command.signal.removeEventListener("abort", abort);
-			child.stdout.destroy();
-			child.stderr.destroy();
-			resolveResult(result);
+			output.destroy();
+			diagnostics.destroy();
+			void Promise.all(observations).then(() => resolveResult({ ...result,
+				closed: result.closed && processObservationsSettled,
+				processObservationsSettled, observerPids: Object.freeze([...observerPids]),
+				...(originalProcess ? { processIdentity: originalProcess } : {}),
+				...(signalRefused ? { signalRefused, error: result.error ?? signalRefused } : {}),
+				...(!processObservationsSettled ? { error: result.error ?? "Process observation unresolved" } : {}),
+			}));
 		};
 		const abort = () => {
-			child.kill("SIGKILL");
+			if (done || aborting) return;
+			aborting = true;
+			command.stdin?.abort("Docker CLI cancelled; pending bridge outcome UNKNOWN");
+			child.stdin?.destroy();
+			signalRefused = "Docker CLI signal refused: original PID/birth/group unavailable or changed";
+			void (async () => {
+				await initialObservation;
+				if (done || !originalProcess) return;
+				const currentProcess = await observeOriginal();
+				if (!done && currentProcess && currentProcess.birth === originalProcess.birth &&
+					child.pid === pid && child.exitCode === null && child.signalCode === null) {
+					try {
+						signalRefused = child.kill("SIGKILL") ? undefined : "Docker CLI signal delivery unconfirmed";
+					} catch { signalRefused = "Docker CLI signal delivery unconfirmed"; }
+				}
+			})().catch(() => { processObservationsSettled = false; });
+			// Never retry signalling or treat a denied signal as known termination.
 			drain ??= setTimeout(
-				() =>
-					finish({
-						exitCode: null,
-						signal: "SIGKILL",
-						closed: false,
-						error: "Docker CLI did not close after cancellation",
-					}),
+				() => finish({ exitCode: null, signal: null, closed: false,
+					error: "Docker CLI did not close after cancellation" }),
 				1000,
 			);
 		};
-		child.stdout.on("data", (chunk: Buffer) => {
-			if (!done) command.onStdout(chunk);
-		});
-		child.stderr.on("data", (chunk: Buffer) => {
-			if (!done) command.onStderr(chunk);
-		});
-		const streamError = () => {
-			streamFailure = true;
-			abort();
-		};
-		child.stdout.on("error", streamError);
-		child.stderr.on("error", streamError);
-		child.once("error", () =>
-			finish({
-				exitCode: null,
-				signal: null,
-				closed: false,
-				error: "Docker CLI spawn failed",
-			}),
-		);
-		child.once(
-			"close",
-			(exitCode: number | null, signal: NodeJS.Signals | null) =>
-				finish({
-					exitCode,
-					signal,
-					closed: true,
-					...(streamFailure ? { error: "Docker CLI output stream failed" } : {}),
-				}),
-		);
+		if (command.stdin) {
+			const pipe = child.stdin!;
+			pipe.on("error", () => {
+				if (!done) {
+					streamFailure = true;
+					command.stdin!.abort("Docker CLI stdin failed; reply outcome UNKNOWN");
+					abort();
+				}
+			});
+			try {
+				command.stdin.connect({
+					write: (line, signal) => new Promise<void>((resolveWrite, rejectWrite) => {
+						let callbackDone = false, drained = false, settled = false;
+						const finishWrite = (error?: Error) => {
+							if (settled || (!error && (!callbackDone || !drained))) return;
+							settled = true;
+							pipe.removeListener("drain", onDrain);
+							pipe.removeListener("close", onClose);
+							signal.removeEventListener("abort", onAbort);
+							command.signal.removeEventListener("abort", onAbort);
+							if (error) rejectWrite(error); else resolveWrite();
+						};
+						const live = () => !done && !signal.aborted && !command.signal.aborted &&
+							!pipe.destroyed && !pipe.writableEnded;
+						const onAbort = () => finishWrite(new Error("Docker stdin write fenced"));
+						const onClose = () => finishWrite(new Error("Docker stdin closed during reply"));
+						const onDrain = () => { drained = true; if (!live()) onAbort(); else finishWrite(); };
+						pipe.on("drain", onDrain);
+						pipe.once("close", onClose);
+						signal.addEventListener("abort", onAbort, { once: true });
+						command.signal.addEventListener("abort", onAbort, { once: true });
+						// No scheduling gap between this lifetime check and write.
+						if (!live()) { onAbort(); return; }
+						try {
+							const writable = pipe.write(line, "utf8", (error?: Error | null) => {
+								if (settled) return;
+								callbackDone = true;
+								if (error) finishWrite(error); else if (!live()) onAbort(); else finishWrite();
+							});
+							drained ||= writable;
+							finishWrite();
+						} catch { finishWrite(new Error("Docker stdin write failed")); }
+					}),
+					close: (disposition) => {
+						if (disposition === "final" && !done && !command.signal.aborted) pipe.end();
+						else pipe.destroy();
+					},
+				});
+			} catch { streamFailure = true; abort(); }
+			output.once("end", () => { if (!done) command.stdin!.end(); });
+		}
+		output.on("data", (chunk: Buffer) => { if (!done) command.onStdout(chunk); });
+		diagnostics.on("data", (chunk: Buffer) => { if (!done) command.onStderr(chunk); });
+		const streamError = () => { if (done) return; streamFailure = true; abort(); };
+		output.on("error", streamError);
+		diagnostics.on("error", streamError);
+		child.once("error", () => finish({ exitCode: null, signal: null, closed: false,
+			error: "Docker CLI spawn failed" }));
+		child.once("close", (exitCode: number | null, signal: NodeJS.Signals | null) =>
+			finish({ exitCode, signal, closed: true,
+				...(streamFailure ? { error: "Docker CLI output stream failed" } : {}) }));
 		command.signal.addEventListener("abort", abort, { once: true });
 		if (command.signal.aborted) abort();
 	});
@@ -801,6 +936,7 @@ export async function runGoalDockerJob(
 		Math.max(1, deadline - performance.now()),
 	);
 	let stdout: Capture | undefined, stderr: Capture | undefined;
+	let bridgeEvidence: GoalExecutionBridgeEvidence | undefined;
 	let created = false,
 		id: string | null = null,
 		started = false,
@@ -833,10 +969,19 @@ export async function runGoalDockerJob(
 		let outputBytes = 0,
 			overflow = false,
 			accepting = true;
+		const bridge = attached && options.bridge
+			? createGoalExecutionBridge(options.bridge, commandAbort.signal) : undefined;
+		const bridgeDone = bridge?.drain().then((evidence) => {
+			bridgeEvidence = evidence;
+			if (evidence.phase !== "completed")
+				interrupt("failed", evidence.reason ?? "Docker bridge incomplete/UNKNOWN");
+		});
 		const receive = (stream: "stdout" | "stderr", chunk: Buffer) => {
 			if (!accepting) return;
 			if (attached) {
 				(stream === "stdout" ? stdout : stderr)!.add(chunk);
+				if (stream === "stdout" && bridge && !bridge.receive(chunk))
+					interrupt("failed", "Docker bridge refused stdout protocol/late frame");
 				return;
 			}
 			const remaining = Math.max(0, CONTROL_BYTES - outputBytes),
@@ -887,6 +1032,8 @@ export async function runGoalDockerJob(
 						signal: commandAbort.signal,
 						onStdout: (chunk: Buffer) => receive("stdout", chunk),
 						onStderr: (chunk: Buffer) => receive("stderr", chunk),
+						...(bridge ? { stdin: Object.freeze({ connect: bridge.connect,
+							end: bridge.end, abort: bridge.abort }) } : {}),
 					}),
 				),
 			);
@@ -913,6 +1060,8 @@ export async function runGoalDockerJob(
 			};
 		} finally {
 			accepting = false;
+			bridge?.end();
+			await bridgeDone;
 			clearTimeout(timeout);
 			clearTimeout(emergency);
 			controller.signal.removeEventListener("abort", onAbort);
@@ -1113,6 +1262,7 @@ export async function runGoalDockerJob(
 		const args = [
 			"container",
 			"create",
+			...(options.bridge ? ["-i"] : []),
 			"--pull=never",
 			"--name",
 			name,
@@ -1207,7 +1357,7 @@ export async function runGoalDockerJob(
 		let attachment: CommandOutcome;
 		try {
 			attachment = await invoke(
-				["container", "start", "--attach", id],
+				["container", "start", "--attach", ...(options.bridge ? ["-i"] : []), id],
 				false,
 				true,
 			);
@@ -1233,8 +1383,8 @@ export async function runGoalDockerJob(
 		// Conservatively certify streams only after affirmative CLI success AND
 		// an independently observed zero container exit. Nonzero exits remain
 		// observed facts, with sealed but explicitly unqualified partial captures.
-		attachmentComplete =
-			commandOkay(attachment) && attachment.exitCode === 0 && exitCode === 0;
+		attachmentComplete = commandOkay(attachment) && attachment.exitCode === 0 &&
+			exitCode === 0 && (!options.bridge || bridgeEvidence?.phase === "completed");
 		if (!attachmentComplete)
 			throw new Error(
 				"Attached streams or Docker start failed; exit alone is insufficient",
@@ -1296,7 +1446,7 @@ export async function runGoalDockerJob(
 		}
 	}
 	const settled =
-		!localUncertain &&
+		!localUncertain && !bridgeEvidence?.unresolved &&
 		(cleanup.status === "removed" || cleanup.status === "not-created");
 	const result = (): GoalDockerJobResult =>
 		Object.freeze({
@@ -1317,6 +1467,7 @@ export async function runGoalDockerJob(
 			stdout: stdoutEvidence,
 			stderr: stderrEvidence,
 			errors: Object.freeze([...errors]),
+			...(bridgeEvidence ? { bridge: bridgeEvidence } : {}),
 		});
 	if (publicationFailed) return result();
 	try {

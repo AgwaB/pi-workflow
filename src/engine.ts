@@ -45,6 +45,7 @@ import {
 	updateIndex,
 	withRunLease,
 	outsideRunLeaseContext,
+	registerWorkflowStopFence,
 	workflowRunPath,
 	writeCompiledRunArtifact,
 	writeJsonAtomic,
@@ -123,6 +124,9 @@ import { goalHash } from "./goal-json.js";
 
 import { beginWorkflowGoalRequestHolds, admitWorkflowGoalOutputRepair, assertHumanFamilyKnown, assertPreparedWorkflowGoalPolicyCurrent, assertWorkflowGoalProfileConfigurationCurrent, beginWorkflowGoalInitializationBindings, bindWorkflowGoalRequestTask, bindWorkflowGoalCandidateWorker, captureWorkflowGoalScopedTaskRuntime, captureWorkflowEngineGoalVerifierTask, observeWorkflowGoalCandidate, applyWorkflowGoalCandidateToOrigin, completeWorkflowGoalInitializationBindings, executeWorkflowEngineGoalPolicy, markWorkflowGoalProfilePublicationUnknown, prepareWorkflowEngineGoalRootPlanner, prepareWorkflowEngineGoalWorkers, prepareWorkflowEngineGoalVerifiers, prepareWorkflowEngineGoalVerifierRequest, prepareWorkflowEngineGoalReplanner, prepareWorkflowEngineGoalResume, prepareWorkflowGoalPolicy, prepareWorkflowGoalRootMaterializationPublication, publishWorkflowGoalProfileConfiguration, revokeWorkflowGoalInitializationBindings, workflowGoalProfileConfiguration, workflowEngineGoalAgentDefinitions, workflowEngineGoalVerifierSnapshot, captureWorkflowGoalHumanReview, consumeWorkflowGoalHumanReview, revokeWorkflowGoalHumanReview, type PreparedWorkflowGoalPolicyAdmission, type PreparedWorkflowGoalVerifierRequest, type WorkflowGoalPolicyHost } from "./goal-workflow-runtime.js";
 import type { WorkflowGoalOriginApplyRecord } from "./goal-workflow-origin-apply.js";
+import { captureWorkflowGoalHostLifetime, assertWorkflowGoalPostProducerRequestsSettled,
+	workflowGoalHostLifetimeSignal } from "./goal-workflow-runtime.js";
+import { createGoalHostWorkQueue, type GoalHostWorkQueue } from "./goal-host-work.js";
 import { readWorkflowGoalRecoveredBy, type WorkflowGoalRecoveryPlan } from "./goal-workflow-recovery.js";
 import { goalGenerationLimit } from "./goal-workflow-schema.js";
 import {
@@ -445,6 +449,11 @@ type DynamicControllerTestHooks = {
 		phase: "before-publication-read" | "published-before-ack" }>) => void | Promise<void>;
 	onGoalGeneratedPublication?: (context: Readonly<{ cwd: string; runId: string;
 		phase: "compiled-written" }>) => void | Promise<void>;
+	beforeGoalHostWorkReconcile?: (context: Readonly<{ cwd: string; runId: string }>) => void | Promise<void>;
+	/** NONAUTHORITY read-only host barrier fixture, never execution/paid permission.
+	 * Invoked after original producer/request drain, outside the physical lease. */
+	onGoalPostProducerWork?: (context: Readonly<{ cwd: string; runId: string;
+		policySpecId: string; generation: number; signal: AbortSignal }>) => Promise<void>;
 };
 
 let dynamicControllerTestHooks: DynamicControllerTestHooks = {};
@@ -709,7 +718,16 @@ const liveGoalPolicyAdmissions = new Map<string, {
 	readonly compiled: CompiledWorkflow;
 	readonly runWrites: Set<Promise<void>>;
 	publicationPending: boolean;
+	hostWork?: Map<string, GoalHostWorkQueue>;
+	hostStopRequested?: boolean;
+	hostStartHolds?: Set<Set<ReturnType<GoalHostWorkQueue["holdStarts"]>>>;
 }>();
+function hasDirtyGoalHostWork(cwd: string, runId: string): boolean {
+	const live = liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${runId}`);
+	// Stop-file publication does not change run.json's mtime. A pre-publication
+	// pass cannot consume the outstanding original stop/finalizer wake.
+	return live?.hostStopRequested === true || [...(live?.hostWork?.values() ?? [])].some(queue => queue.dirty);
+}
 const MAX_SUPERVISOR_CONSECUTIVE_ERRORS = 3;
 
 /**
@@ -747,7 +765,21 @@ export async function pauseWorkflowGoalGracefully(cwd: string, runId: string, op
 } = {}): Promise<{ settled: boolean; waitedMs: number; release(): void; deny(): void } | undefined> {
 	const live = liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${runId}`);
 	if (!live) return undefined;
-	return waitForGoalRequestHolds(beginWorkflowGoalRequestHolds(live.admissions.values()), options);
+	// Hold new native jobs without aborting in-flight physical requests. The same
+	// original root budget below holds new SDK sends and joins existing usage.
+	const hostHolds = new Set([...(live.hostWork?.values() ?? [])].map(queue => queue.holdStarts()));
+	(live.hostStartHolds ??= new Set()).add(hostHolds);
+	let hostHeld = true;
+	const endHostHold = (deny: boolean) => {
+		if (!hostHeld) return;
+		hostHeld = false; live.hostStartHolds?.delete(hostHolds);
+		for (const hold of hostHolds) { if (deny) hold.deny(); else hold.release(); }
+	};
+	try {
+		const held = await waitForGoalRequestHolds(beginWorkflowGoalRequestHolds(live.admissions.values()), options);
+		return { ...held, release() { held.release(); endHostHold(false); },
+			deny() { held.deny(); endHostHold(true); } };
+	} catch (error) { endHostHold(false); throw error; }
 }
 
 /** The wait of a graceful pause over begun holds; see pauseWorkflowGoalGracefully. */
@@ -2501,6 +2533,12 @@ async function cleanupWorkflowOwnedRun(
 	cwd: string,
 	run: WorkflowRunRecord,
 ): Promise<void> {
+	const hostWork = liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${run.runId}`)?.hostWork;
+	if (hostWork) {
+		const stopped = await Promise.allSettled([...hostWork.values()].map(queue => queue.stop()));
+		const failed = stopped.find(result => result.status === "rejected");
+		if (failed?.status === "rejected") throw failed.reason;
+	}
 	captureWorkflowGoalUnlaunchedStop(run);
 	const ordinaryPolicies = run.tasks.filter(task => task.kind === "goal" &&
 		task.status === "running" && (!task.goal || task.goal.state.startsWith("engine:")));
@@ -4143,7 +4181,7 @@ export function watchRun(
 					currentMtime <= previousMtime;
 				// Pending inventory may outlive occupied launch slots without a run-file
 				// write. Retry only through the original scheduler and its admission gates.
-				if (!unchanged || refreshed.tasks.some(task => task.status === "pending")) {
+				if (!unchanged || refreshed.tasks.some(task => task.status === "pending") || hasDirtyGoalHostWork(cwd, runId)) {
 					dynamicControllerTestHooks.onSchedulerObservation?.(Object.freeze({
 						cwd, runId, phase: "watch-schedule", admissionPresent: options.goalChildAdmission !== undefined,
 					}));
@@ -4227,13 +4265,26 @@ export async function scheduleRun(
 	compiled?: CompiledWorkflow,
 	options: WorkflowScheduleOptions = {},
 ): Promise<WorkflowRunRecord | undefined> {
+	let hostWakeSnapshot: Array<readonly [GoalHostWorkQueue, number]> = [];
 	return withRunLease(cwd, runId, async (leaseSignal) => {
 		assertScheduleLeaseActive(leaseSignal);
+		hostWakeSnapshot = [...(liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${runId}`)?.hostWork?.values() ?? [])]
+			.map(queue => [queue, queue.wakeGeneration] as const);
 		dynamicControllerTestHooks.onSchedulerObservation?.(Object.freeze({
 			cwd, runId, phase: "schedule-lease", admissionPresent: options.goalChildAdmission !== undefined,
 			leaseActive: !leaseSignal.aborted,
 		}));
 		let run = await readRunRecord(cwd, runId);
+		const stoppedHostWork = liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${runId}`);
+		if (stoppedHostWork?.hostStopRequested) {
+			// The original synchronous fence wins even before stop-file publication.
+			// Never turn its UNKNOWN/revocation into an irreversible blocked task:
+			// the ordinary finalizer must join owned cleanup and mark workflow_stopped.
+			if (await finalizeStopIntentIfRequested(cwd, run)) {
+				if (!(await readWorkflowStopIntent(cwd, runId))) stoppedHostWork.hostStopRequested = false;
+			}
+			return readRunRecord(cwd, runId);
+		}
 		if (run.goalChild) {
 			if (!options.goalChildAdmission) throw new Error("Goal child cold/foreign scheduling has no live original admission");
 			const childCompiled = compiled ?? await readCompiledWorkflow(cwd, runId);
@@ -4271,9 +4322,30 @@ export async function scheduleRun(
 							assertCurrent: () => throwIfWorkflowStopRequested(cwd, run.runId),
 						}, prepared);
 					}
+					if (run.tasks.some(record => record.kind === "goal" && record.statusDetail === "goal_host_work_waiting") &&
+						dynamicControllerTestHooks.beforeGoalHostWorkReconcile)
+						await dynamicControllerTestHooks.beforeGoalHostWorkReconcile(Object.freeze({ cwd, runId }));
+					const lateStoppedHostWork = liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${runId}`);
+					if (lateStoppedHostWork?.hostStopRequested) {
+						if (await finalizeStopIntentIfRequested(cwd, run)) {
+							if (!(await readWorkflowStopIntent(cwd, runId))) lateStoppedHostWork.hostStopRequested = false;
+						}
+						return readRunRecord(cwd, runId);
+					}
+					// No yield or external callback between this stop recheck and the
+					// irreversible ownership transitions below.
 					for (const record of run.tasks) {
 						if (record.kind === "goal" && record.status === "running" && record.statusDetail === "goal_catalog_child_waiting")
 							record.status = "pending";
+						if (record.kind === "goal" && record.status === "running" && record.statusDetail === "goal_host_work_waiting") {
+							const generation = record.goalRoot?.generations.at(-1)?.generation;
+							const queue = liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${runId}`)?.hostWork?.get(record.specId);
+							const observed = generation === undefined ? undefined : queue?.observe(`generation-${generation}`);
+							if (observed?.phase === "settled") record.status = "pending";
+							else if (!observed || ["unknown", "denied", "revoked"].includes(observed.phase))
+								setTaskTerminal(record, "blocked", "goal_host_work_owner_required", {
+									lastMessage: "Original host work unavailable/UNKNOWN; saved waiting data cannot resume or replay it." });
+						}
 					}
 				}
 				run.goalParticipation.resumeRequired = false;
@@ -4321,6 +4393,15 @@ export async function scheduleRun(
 
 		run = await readRunRecord(cwd, run.runId);
 		return run;
+	}, () => {
+		// Only a successful, physically released original lease reaches here.
+		// Consume precisely the observed wake; newer transitions stay dirty.
+		for (const [queue, generation] of hostWakeSnapshot) queue.consumeWake(generation);
+		for (const queue of liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${runId}`)?.hostWork?.values() ?? []) {
+			try { queue.startAfterLease(); }
+			catch { void queue.stop().catch(() => undefined); }
+		}
+		return undefined;
 	});
 }
 
@@ -7380,6 +7461,49 @@ async function launchPendingTaskAt(
 							}, control: lineage && launchTask.goal!.definition.goal.authority.allowedEffects.includes("candidate-write")
 								? await observeWorkflowGoalCandidate(policyInput, policyInput.preparedAdmission!, run, producer)
 								: await readArtifactGraphControl(cwd, producer) });
+				}
+				const originalHostWorkProbe = dynamicControllerTestHooks.onGoalPostProducerWork;
+				const liveHostWork = liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${run.runId}`);
+				const workId = generation && `generation-${generation.generation}`;
+				let hostQueue = liveHostWork?.hostWork?.get(compiledTask.id);
+				if (generation && (originalHostWorkProbe || (workId && hostQueue?.observe(workId)))) {
+					const prepared = policyInput.preparedAdmission!;
+					if (!liveHostWork || liveHostWork.admissions.get(compiledTask.id) !== prepared)
+						throw new Error("Post-producer work requires the original live root admission");
+					await assertWorkflowGoalPostProducerRequestsSettled(policyInput, prepared, run, compiledFlow);
+					if (!hostQueue) {
+						const lifetime = captureWorkflowGoalHostLifetime(policyInput, prepared);
+						hostQueue = createGoalHostWorkQueue({ lifetime,
+							// This fixture owns no model/driver/publication channel. Production
+							// execution must install its actual bounded cleanup, never this probe.
+							stopOwned: async () => {} });
+						(liveHostWork.hostWork ??= new Map()).set(compiledTask.id, hostQueue);
+						for (const group of liveHostWork.hostStartHolds ?? []) group.add(hostQueue.holdStarts());
+						const originalQueue = hostQueue;
+						const unregister = registerWorkflowStopFence(cwd, run.runId, () => {
+							liveHostWork.hostStopRequested = true;
+							void originalQueue.stop().catch(() => undefined); return undefined;
+						});
+						workflowGoalHostLifetimeSignal(lifetime).addEventListener("abort", unregister, { once: true });
+					}
+					const fingerprint = workflowDefinitionFingerprint({ generation: generation.generation,
+						slots: generation.slots, sources });
+					const context = Object.freeze({ cwd, runId: run.runId, policySpecId: compiledTask.id,
+						generation: generation.generation });
+					const observed = hostQueue.stage({ id: workId!, fingerprint }, async signal => {
+						await originalHostWorkProbe?.(Object.freeze({ ...context, signal }));
+						return "known";
+					});
+					if (observed.phase !== "settled") {
+						if (observed.phase !== "staged" && observed.phase !== "running")
+							throw new Error("Original host work is denied/revoked/UNKNOWN; no replay");
+						task.status = "running"; task.statusDetail = "goal_host_work_waiting";
+						task.lastMessage = "Original host preparation waits outside the scheduler lease; this is not execution approval.";
+						try { await writeRunRecord(cwd, run); }
+						catch (error) { await hostQueue.stop(); throw error; }
+						outsideRunLeaseContext(() => watchRun(cwd, run.runId, options));
+						return false;
+					}
 				}
 				if (generation && !generation.verifiers && launchTask.goal!.definition.goal.criteria.some(c => c.verifier.kind === "model-rubric")) {
 					const prepared = policyInput.preparedAdmission!;

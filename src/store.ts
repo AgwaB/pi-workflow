@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { isDeepStrictEqual } from "node:util";
+import { isDeepStrictEqual, types } from "node:util";
 import { assertWorkflowNativeHostContext, resolveWorkflowNativeHostContext } from "./workflow-native-host-context.js";
 import { constants as fsConstants, type Stats } from "node:fs";
 import {
@@ -1168,10 +1168,39 @@ export interface WorkflowStopIntentRecord {
 	reason: "user";
 }
 
+const workflowStopFences = new Map<string, Set<() => undefined>>();
+/** Original host synchronous launch fences only; saved data cannot register one.
+ * Owned async cleanup is joined by the engine, never before publishing stop intent. */
+export function registerWorkflowStopFence(cwd: string, runId: string, fence: () => undefined): () => void {
+	assertSafeRunId(runId);
+	if (typeof fence !== "function") throw new Error("Original synchronous stop fence required");
+	const key = `${resolve(cwd)}\0${runId}`, fences = workflowStopFences.get(key) ?? new Set();
+	fences.add(fence); workflowStopFences.set(key, fences);
+	return () => { fences.delete(fence); if (!fences.size && workflowStopFences.get(key) === fences) workflowStopFences.delete(key); };
+}
+
 export async function requestWorkflowStop(
 	cwd: string,
 	runId: string,
 ): Promise<WorkflowStopIntentRecord> {
+	assertSafeRunId(runId);
+	const key = `${resolve(cwd)}\0${runId}`, fences = workflowStopFences.get(key);
+	workflowStopFences.delete(key);
+	const failures: unknown[] = [];
+	for (const fence of fences ?? []) {
+		try {
+			const result: unknown = fence();
+			if (result !== undefined) {
+				if (types.isPromise(result) && Object.getPrototypeOf(result) === Promise.prototype && !Object.hasOwn(result, "constructor"))
+					void Promise.prototype.then.call(result, undefined, () => undefined);
+				throw new Error("Original stop fence must return undefined synchronously");
+			}
+		} catch (error) { failures.push(error); }
+	}
+	const finish = (intent: WorkflowStopIntentRecord) => {
+		if (failures.length) throw new AggregateError(failures, "Original stop fence failed; durable stop intent is retained");
+		return intent;
+	};
 	const intent: WorkflowStopIntentRecord = {
 		schemaVersion: 1,
 		runId,
@@ -1185,13 +1214,13 @@ export async function requestWorkflowStop(
 	const file = workflowStopIntentPath(cwd, runId);
 	if (await runLeaseContext.exit(() => writeJsonExclusive(file, intent))) {
 		await runLeaseTestHooks.onAfterStopIntentWrite?.({ file });
-		return intent;
+		return finish(intent);
 	}
 	const original = await readJson<Partial<WorkflowStopIntentRecord>>(file);
 	if (!original || original.schemaVersion !== 1 || original.runId !== runId ||
 		typeof original.requestedAt !== "string" || original.reason !== "user")
 		throw new Error(`Original workflow stop intent unavailable or invalid for ${runId}`);
-	return original as WorkflowStopIntentRecord;
+	return finish(original as WorkflowStopIntentRecord);
 }
 
 export async function readWorkflowStopIntent(
@@ -1447,10 +1476,19 @@ export function outsideRunLeaseContext<T>(action: () => T): T {
 	return runLeaseContext.exit(action);
 }
 
+/** Original host kickoff only, after successful action AND confirmed physical
+ * release. This observational callback grants no execution/write authority.
+ * It must synchronously start owned work and return undefined, never await UI
+ * or a driver. Busy, failed, lost or unconfirmed leases cannot invoke it. */
+export type RunLeaseReleasedObserver = (observation: Readonly<{
+	cwd: string; runId: string;
+}>) => undefined;
+
 export async function withRunLease<T>(
 	cwd: string,
 	runId: string,
 	action: (abortSignal: AbortSignal) => Promise<T>,
+	afterRelease?: RunLeaseReleasedObserver,
 ): Promise<T | undefined> {
 	assertSafeRunId(runId);
 	const dir = workflowRunDir(cwd, runId);
@@ -1461,7 +1499,7 @@ export async function withRunLease<T>(
 	let heartbeatInFlight: Promise<void> | undefined;
 	const lock = await acquireLock(lockFile, ownerId);
 	if (!lock) return undefined;
-	let callerOutcomeSettled = false;
+	let callerOutcomeSettled = false, actionSucceeded = false;
 	try {
 		const abortController = new AbortController();
 		const abortLease = (error: unknown): void => {
@@ -1559,6 +1597,7 @@ export async function withRunLease<T>(
 		await assertLockOwner(lockFile, ownerId);
 		assertLeaseNotAborted(abortController.signal);
 		callerOutcomeSettled = true;
+		actionSucceeded = true;
 		return result;
 	} catch (error) {
 		// Cleanup must not replace the action's result or error. The release
@@ -1571,10 +1610,20 @@ export async function withRunLease<T>(
 		heartbeatTimer = undefined;
 		await heartbeatInFlight?.catch(() => undefined);
 		heartbeatInFlight = undefined;
+		let releaseConfirmed = false;
 		try {
-			await releaseRunFileLockWithRetries(lockFile, ownerId);
+			releaseConfirmed = await releaseRunFileLockWithRetries(lockFile, ownerId);
 		} catch (releaseError) {
 			if (!callerOutcomeSettled) throw releaseError;
+		}
+		if (actionSucceeded && releaseConfirmed && afterRelease) {
+			const result: unknown = outsideRunLeaseContext(() => afterRelease(Object.freeze({ cwd, runId })));
+			if (result !== undefined) {
+				if (types.isPromise(result) && Object.getPrototypeOf(result) === Promise.prototype &&
+					!Object.hasOwn(result, "constructor"))
+					void Promise.prototype.then.call(result, undefined, () => undefined);
+				throw new Error("Post-release observer must return undefined synchronously");
+			}
 		}
 	}
 }
@@ -1845,7 +1894,7 @@ async function acquireLockWithWait(
 async function releaseRunFileLockWithRetries(
 	lockFile: string,
 	ownerId: string,
-): Promise<void> {
+): Promise<boolean> {
 	// Heartbeats are stopped and joined before this function is called; handle
 	// releases are single-flight. Keep ownership private throughout the bounded
 	// rename attempts. Advertising abandonment first would let a reclaimer
@@ -1854,9 +1903,9 @@ async function releaseRunFileLockWithRetries(
 	for (const delayMs of RUN_FILE_LEASE_RELEASE_RETRY_DELAYS_MS) {
 		if (delayMs > 0) await sleep(delayMs);
 		try {
-			await releaseLock(lockFile, ownerId);
+			const releasedOriginal = await releaseLock(lockFile, ownerId);
 			await clearRunFileLeaseAbandonment(lockFile, ownerId);
-			return;
+			return releasedOriginal;
 		} catch (error) {
 			lastError = error;
 		}
@@ -1876,9 +1925,9 @@ async function releaseRunFileLockWithRetries(
 	throw asLeaseError(lastError);
 }
 
-async function releaseLock(lockFile: string, ownerId: string): Promise<void> {
+async function releaseLock(lockFile: string, ownerId: string): Promise<boolean> {
 	const snapshot = await readLockSnapshot(lockFile);
-	if (!snapshot || snapshot.ownerId !== ownerId) return;
+	if (!snapshot || snapshot.ownerId !== ownerId) return false;
 	const releaseFile = `${lockFile}.release-${process.pid}-${randomBytes(3).toString("hex")}`;
 	await runLeaseTestHooks.onBeforeReleaseLockRename?.({
 		lockFile,
@@ -1888,16 +1937,18 @@ async function releaseLock(lockFile: string, ownerId: string): Promise<void> {
 	try {
 		await rename(lockFile, releaseFile);
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
 		throw error;
 	}
 	const claimed = await readLockSnapshot(releaseFile);
-	if (!claimed) return;
+	if (!claimed) return false;
 	if (sameLockOwnerSnapshot(snapshot, claimed)) {
-		await unlink(releaseFile).catch(() => undefined);
-		return;
+		// Preserve legacy action outcomes, but only a confirmed original unlink
+		// can admit the optional new post-release observer. Never retry unlink.
+		return unlink(releaseFile).then(() => true, () => false);
 	}
 	await restoreReclaimFile(releaseFile, lockFile);
+	return false;
 }
 
 async function assertLockOwner(

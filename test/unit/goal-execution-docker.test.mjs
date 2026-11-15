@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { PassThrough, Writable } from "node:stream";
+import { pathToFileURL } from "node:url";
 import {
   chmod,
   link,
@@ -15,14 +18,15 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { after, test } from "node:test";
-// Native TS stripping is available at the package's Node >=22.19 baseline.
-// This standalone module's tests need no ignored dependencies, build, or daemon.
-import {
-  goalDockerInputManifestDigest,
-  runGoalDockerJob,
-} from "../../src/goal-execution-docker.ts";
+// Compiled modules share the production strict JSON/bridge implementation.
+// All transports/children here are deterministic fakes, not Docker/provider calls.
+const build = resolve(process.env.GOAL_EXECUTION_TEST_BUILD_ROOT ?? ".tmp/unit");
+const { goalDockerInputManifestDigest, runGoalDockerJob, spawnDocker } =
+  await import(pathToFileURL(join(build, "goal-execution-docker.js")));
+const { createGoalExecutionBridge, GOAL_EXECUTION_BRIDGE_SCHEMA: BRIDGE_SCHEMA } =
+  await import(pathToFileURL(join(build, "goal-execution-bridge.js")));
 
 const IMAGE = `sha256:${"a".repeat(64)}`;
 const ID = "b".repeat(64);
@@ -260,6 +264,7 @@ test("exact fixed argv and scrubbed environment; binary complete evidence is sea
     });
     assert.equal(Object.isFrozen(request), true);
     assert.equal(Object.isFrozen(request.argv), true);
+    assert.equal(Object.hasOwn(request, "stdin"), false);
   }
   const create = fake.calls.find(
     (call) => call.action === "container create",
@@ -958,4 +963,252 @@ test("two executions get distinct unpredictable names and private evidence, with
     b = await runGoalDockerJob(second.options, new FakeDocker().run);
   assert.notEqual(a.containerName, b.containerName);
   assert.notEqual(a.stdout.path, b.stdout.path);
+});
+
+const bridgeLimits = { frameBytes: 2048, payloadBytes: 1024, inputBytes: 8192,
+  replyBytes: 8192, frames: 8, depth: 8, sequence: 8, wallMs: 2000, operationMs: 500 };
+const bridgeLine = (sequence, kind = "request", payload = { step: sequence }) =>
+  Buffer.from(JSON.stringify({ schema: BRIDGE_SCHEMA, sequence, kind, payload }) + "\n");
+const turn = () => new Promise(resolve => setImmediate(resolve));
+async function waitFor(check) {
+  for (let i = 0; i < 30 && !check(); i++) await turn();
+  assert.ok(check(), "bounded deterministic stream progress");
+}
+
+test("opt-in bridge uses only create/start -i, fixed isolation and two sequential typed replies", async () => {
+  const seen = [], replies = [], closed = [];
+  const { options } = await fixture({ bridge: { limits: bridgeLimits, onRequest: frame => {
+    seen.push(frame); assert(Object.isFrozen(frame.payload));
+    return { outcome: frame.sequence === 1 ? "known" : "refused", payload: { step: frame.sequence } };
+  } } });
+  const fake = new FakeDocker(async ({ action, request }, docker) => {
+    if (action !== "container start") { assert.equal(Object.hasOwn(request, "stdin"), false); return; }
+    docker.state = "running";
+    request.stdin.connect({ write: async (line, signal) => {
+      assert.equal(signal.aborted, false); replies.push(JSON.parse(line));
+    }, close: disposition => closed.push(disposition) });
+    request.onStdout(bridgeLine(1)); await waitFor(() => replies.length === 1);
+    request.onStdout(bridgeLine(2)); await waitFor(() => replies.length === 2);
+    request.onStdout(bridgeLine(3, "final", { done: true }));
+    request.onStderr(Buffer.from("actor diagnostics\n")); docker.state = "exited"; return outcome();
+  });
+  const result = await runGoalDockerJob(options, fake.run);
+  assert.equal(result.status, "completed"); assert.equal(result.bridge.phase, "completed");
+  assert.equal(result.bridge.unresolved, false); assert.deepEqual(result.bridge.limits, bridgeLimits);
+  assert.deepEqual(replies.map(r => [r.sequence, r.outcome]), [[1, "known"], [2, "refused"]]);
+  assert.deepEqual(seen.map(f => f.sequence), [1, 2]); assert.deepEqual(closed, ["final"]);
+  const create = fake.calls.find(c => c.action === "container create").args;
+  assert.deepEqual(create.slice(0, 4), ["container", "create", "-i", "--pull=never"]);
+  for (const flag of ["--network=none", "--read-only", "--cap-drop=ALL", "no-new-privileges", "65534:65534"])
+    assert(create.includes(flag));
+  assert.equal(create.includes("-t"), false); assert.equal(create.includes("--tty"), false);
+  assert.deepEqual(fake.calls.find(c => c.action === "container start").args,
+    ["container", "start", "--attach", "-i", ID]);
+  assert.deepEqual(await readFile(result.stdout.path), Buffer.concat([
+    bridgeLine(1), bridgeLine(2), bridgeLine(3, "final", { done: true })]));
+  assert.equal(result.stdout.complete, true); await evidenceMatches(result);
+});
+
+for (const mode of ["abort", "timeout", "job-timeout", "overflow", "partial", "eof",
+  "duplicate", "trailing", "malformed", "unknown", "nonzero", "late-transport"]) {
+  test(`bridge ${mode} cannot become successful completion or trigger late writes`, async () => {
+    const stop = new AbortController(); let release, calls = 0, writes = 0, late;
+    const pending = new Promise(resolve => { release = resolve; });
+    const waiting = ["abort", "timeout", "job-timeout", "eof", "late-transport"];
+    const { options } = await fixture({ signal: stop.signal, bridge: {
+      limits: { ...bridgeLimits, operationMs: mode === "timeout" ? 15 : 500 },
+      onRequest: () => { calls++; return waiting.includes(mode) ? pending :
+        { outcome: mode === "unknown" ? "unknown" : "known", payload: null }; },
+    } });
+    if (mode === "job-timeout") options.limits.wallMs = 100;
+    const fake = new FakeDocker(async ({ action, request }, docker) => {
+      if (action !== "container start") return;
+      docker.state = "running";
+      request.stdin.connect({ write: async () => { writes++; }, close: () => {} }); late = request;
+      if (mode === "partial") request.onStdout(bridgeLine(1).subarray(0, -1));
+      else if (mode === "malformed") request.onStdout(Buffer.from("malformed\n"));
+      else if (mode === "overflow") request.onStdout(Buffer.alloc(5000, 120));
+      else {
+        request.onStdout(bridgeLine(1)); await turn();
+        if (mode === "abort") stop.abort();
+        if (["duplicate", "nonzero", "trailing"].includes(mode)) {
+          await waitFor(() => writes === 1);
+          request.onStdout(bridgeLine(mode === "duplicate" ? 1 : 2,
+            mode === "duplicate" ? "request" : "final"));
+          if (mode === "trailing") request.onStdout(Buffer.from("{"));
+        }
+      }
+      if (["abort", "timeout", "job-timeout", "unknown", "late-transport"].includes(mode)) {
+        if (mode === "late-transport") stop.abort(); await untilAborted(request.signal);
+      }
+      docker.state = "exited"; if (mode === "nonzero") docker.code = 1;
+      return outcome(mode === "nonzero" ? 1 : 0);
+    });
+    const result = await runGoalDockerJob(options, fake.run);
+    assert.notEqual(result.status, "completed", mode); assert.equal(result.stdout.complete, false, mode);
+    assert.equal(result.cleanup.status, "removed", mode);
+    assert.equal(result.bridge.phase, mode === "nonzero" ? "completed" : "failed", mode);
+    const before = { calls, writes, evidence: JSON.stringify(result.bridge) };
+    release({ outcome: "known", payload: "too late" }); late.onStdout(bridgeLine(99)); await turn();
+    assert.deepEqual({ calls, writes, evidence: JSON.stringify(result.bridge) }, before, mode);
+    assert(calls <= 1); assert(writes <= 1);
+    if (mode === "job-timeout") assert.equal(result.status, "timed-out");
+    if (waiting.includes(mode)) {
+      assert.equal(result.settled, false); assert.equal(result.bridge.unresolved, true);
+      assert.equal(result.bridge.operations[0].outcome, "unknown"); assert.equal(writes, 0);
+    }
+    await evidenceMatches(result);
+  });
+}
+
+// Actual production pump, but fake child streams: no executable is started.
+function childFixture({ bridgeEnabled = true, onRequest, delayed = true, ownsProcess = true, observe } = {}) {
+  const controller = new AbortController(), child = new EventEmitter();
+  child.pid = 4242; child.exitCode = null; child.signalCode = null;
+  child.stdout = new PassThrough(); child.stderr = new PassThrough();
+  const written = [], callbacks = [], kills = [], launches = [];
+  child.stdin = new Writable({ highWaterMark: 1, write(chunk, _encoding, callback) {
+    written.push(Buffer.from(chunk)); if (delayed) callbacks.push(callback); else callback();
+  } });
+  child.kill = signal => { kills.push(signal); queueMicrotask(() => child.emit("close", null, "SIGKILL")); return true; };
+  const bridge = bridgeEnabled ? createGoalExecutionBridge({ limits: bridgeLimits,
+    onRequest: onRequest ?? (frame => ({ outcome: "known", payload: { sequence: frame.sequence } })),
+  }, controller.signal) : undefined;
+  const request = { executable: "/trusted/bin/docker", argv: ["container", "start", "--attach", ...(bridge ? ["-i"] : []), ID],
+    cwd: "/trusted/config", env: { PATH: "/usr/bin:/bin" }, signal: controller.signal,
+    onStdout: chunk => bridge?.receive(chunk), onStderr: () => {},
+    ...(bridge ? { stdin: { connect: bridge.connect, end: bridge.end, abort: bridge.abort } } : {}),
+  };
+  const result = spawnDocker(request, (executable, argv, options) => {
+    launches.push({ executable, argv, options }); return child;
+  }, async () => ({ identity: (observe ? await observe() : ownsProcess
+    ? { pid: 4242, parentPid: process.pid, group: 4242, birth: "fixture-original-birth" } : null) ?? null,
+    settled: true, observerPid: null }));
+  return { controller, child, bridge, written, callbacks, kills, launches, result };
+}
+
+test("production spawn opts into pipe only for bridge, uses shell:false and waits for backpressure", async () => {
+  const f = childFixture();
+  assert.equal(f.launches[0].options.shell, false);
+  assert.deepEqual(f.launches[0].options.stdio, ["pipe", "pipe", "pipe"]);
+  assert.equal(f.launches[0].executable, "/trusted/bin/docker");
+  for (let sequence = 1; sequence <= 2; sequence++) {
+    f.child.stdout.write(bridgeLine(sequence)); await waitFor(() => f.callbacks.length === sequence);
+    assert.equal(f.bridge.status().phase, "writing");
+    assert.equal(f.bridge.status().operations[sequence - 1].replyWritten, false);
+    f.callbacks[sequence - 1](); await waitFor(() => f.bridge.status().phase === "open");
+  }
+  f.child.stdout.write(bridgeLine(3, "final", { done: true })); assert.equal(f.child.stdin.writableEnded, true);
+  f.child.stdout.end(); await turn(); f.child.emit("close", 0, null);
+  assert.equal((await f.result).closed, true); assert.equal((await f.bridge.drain()).phase, "completed");
+  assert.deepEqual(f.written.map(bytes => JSON.parse(bytes).sequence), [1, 2]);
+  assert.equal(f.child.stdin.listenerCount("drain"), 0); assert.equal(f.child.stdin.listenerCount("close"), 0);
+  const plain = childFixture({ bridgeEnabled: false });
+  assert.deepEqual(plain.launches[0].options.stdio, ["ignore", "pipe", "pipe"]);
+  plain.child.emit("close", 0, null); assert.equal((await plain.result).exitCode, 0); assert.deepEqual(plain.written, []);
+});
+
+test("production pipe pump fences cancellation and late write callbacks before command settlement", async () => {
+  const f = childFixture(); f.child.stdout.write(bridgeLine(1)); await waitFor(() => f.callbacks.length === 1);
+  f.controller.abort(); const result = await f.result, status = await f.bridge.drain();
+  assert.equal(result.closed, true); assert.equal(status.phase, "failed");
+  assert.equal(status.operations[0].replyWritten, false); assert.equal(status.operations[0].outcome, "unknown");
+  assert.equal(f.child.stdin.destroyed, true); assert.deepEqual(f.kills, ["SIGKILL"]);
+  f.callbacks[0](); f.child.stdout.emit("data", bridgeLine(2)); await turn();
+  assert.equal(f.written.length, 1); assert.deepEqual(f.bridge.status(), status);
+  assert.equal(f.child.stdin.listenerCount("drain"), 0);
+});
+
+test("production command close/EOF fences unresolved handler, with no late stdin write", async () => {
+  for (const mode of ["close", "eof"]) {
+    let release; const f = childFixture({ onRequest: () => new Promise(resolve => { release = resolve; }) });
+    f.child.stdout.write(bridgeLine(1)); await waitFor(() => !!release);
+    if (mode === "eof") { f.child.stdout.end(); await turn(); }
+    f.child.emit("close", 0, null); await f.result; const status = await f.bridge.drain();
+    assert.equal(status.phase, "failed"); assert.equal(status.unresolved, true);
+    release({ outcome: "known", payload: null }); await turn();
+    assert.deepEqual(f.written, []); assert.deepEqual(f.bridge.status(), status);
+  }
+});
+
+test("production stdin error cannot certify a reply or leave pipe work alive", async () => {
+  const f = childFixture(); f.child.stdout.write(bridgeLine(1)); await waitFor(() => f.callbacks.length === 1);
+  f.child.stdin.emit("error", new Error("deterministic pipe failure"));
+  const result = await f.result, status = await f.bridge.drain();
+  assert.equal(result.error, "Docker CLI output stream failed"); assert.equal(status.phase, "failed");
+  assert.equal(status.operations[0].outcome, "unknown"); f.callbacks[0](); await turn();
+  assert.equal(f.written.length, 1);
+});
+
+test("Docker integration uses production backpressured child pipe for the same multi-step bridge", async () => {
+  const replies = [], launchOptions = [], observed = [];
+  const { options } = await fixture({ bridge: { limits: bridgeLimits, onRequest: frame => {
+    observed.push(frame.sequence); return { outcome: "known", payload: frame.payload };
+  } } });
+  const original = options.bridge.onRequest;
+  const fake = new FakeDocker(async ({ action, request }, docker) => {
+    if (action === "image inspect") { options.bridge.onRequest = () => assert.fail("replaced callback"); return; }
+    if (action !== "container start") return;
+    docker.state = "running";
+    const child = new EventEmitter(); child.stdout = new PassThrough(); child.stderr = new PassThrough();
+    child.pid = 4243; child.exitCode = null; child.signalCode = null;
+    child.stdin = new Writable({ highWaterMark: 1, write(chunk, _encoding, callback) {
+      replies.push(JSON.parse(chunk)); queueMicrotask(callback);
+    } });
+    child.kill = () => { queueMicrotask(() => child.emit("close", null, "SIGKILL")); return true; };
+    const pending = spawnDocker(request, (_exe, _argv, opts) => { launchOptions.push(opts); return child; },
+      async () => ({ identity: { pid: 4243, parentPid: process.pid, group: 4243, birth: "fixture-original-birth" },
+        settled: true, observerPid: null }));
+    for (let sequence = 1; sequence <= 2; sequence++) {
+      child.stdout.write(bridgeLine(sequence)); await waitFor(() => replies.length === sequence);
+    }
+    child.stdout.write(bridgeLine(3, "final", { done: true })); assert.equal(child.stdin.writableEnded, true);
+    child.stdout.end(); await turn(); docker.state = "exited"; child.emit("close", 0, null); return pending;
+  });
+  const result = await runGoalDockerJob(options, fake.run);
+  assert.notEqual(options.bridge.onRequest, original); assert.equal(result.status, "completed");
+  assert.equal(result.bridge.phase, "completed"); assert.equal(result.settled, true);
+  assert.deepEqual(observed, [1, 2]); assert.deepEqual(replies.map(r => r.sequence), [1, 2]);
+  assert.deepEqual(launchOptions[0].stdio, ["pipe", "pipe", "pipe"]);
+  assert.equal(launchOptions[0].shell, false); await evidenceMatches(result);
+});
+
+test("process without original PID/birth/group cannot be signalled", async () => {
+  const f = childFixture({ ownsProcess: false });
+  f.controller.abort(); f.child.emit("close", 0, null);
+  const result = await f.result;
+  assert.deepEqual(f.kills, []); assert.match(result.signalRefused, /original PID\/birth\/group/);
+});
+
+for (const change of ["birth", "group", "parent", "missing", "async"]) {
+  test(`changed ${change} process observation refuses signalling`, async () => {
+    let count = 0;
+    const original = { pid: 4242, parentPid: process.pid, group: 4242, birth: "fixture-original-birth" };
+    const f = childFixture({ observe: () => {
+      if (++count === 1) return original;
+      if (change === "missing") return undefined;
+      if (change === "async") return Promise.reject(new Error("invalid async observer"));
+      return { ...original, ...(change === "birth" ? { birth: "reused" } :
+        change === "group" ? { group: 4244 } : { parentPid: process.pid + 1 }) };
+    } });
+    await waitFor(() => count === 1); await turn();
+    f.controller.abort();
+    await waitFor(() => count === 2);
+    f.child.emit("close", 0, null);
+    const result = await f.result; await turn();
+    assert.deepEqual(f.kills, []); assert(result.signalRefused);
+    assert.deepEqual(result.processIdentity, original);
+    assert.equal(f.launches[0].options.detached, true);
+  });
+}
+
+test("reentrant abort signalling remains one-shot on the original owned handle", async () => {
+  let f, count = 0;
+  f = childFixture({ observe: () => {
+    if (++count > 1) f.controller.abort();
+    return { pid: 4242, parentPid: process.pid, group: 4242, birth: "fixture-original-birth" };
+  } });
+  await waitFor(() => count === 1); await turn();
+  f.controller.abort(); await f.result;
+  assert.deepEqual(f.kills, ["SIGKILL"]); assert.equal(count, 2);
 });
