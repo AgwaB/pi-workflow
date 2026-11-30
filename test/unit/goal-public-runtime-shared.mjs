@@ -34,6 +34,9 @@ import { goalCommandSandboxAvailable } from "../../.tmp/unit/goal-command-verifi
 // Loaded by goal-public-runtime-N.test.mjs (one shard each) and by
 // goal-public-runtime-all.mjs (every test, used by the producer subprocesses).
 const test = (name, ...rest) => goalRuntimeShardAdmits(name) ? nodeTest(name, ...rest) : undefined;
+// These scenarios answer the Run dialog themselves, so they keep approval required.
+// Optional approval (the default) is covered in goal-draft.test.mjs.
+process.env.PI_WORKFLOW_GOAL_APPROVAL = "required";
 
 // The Goal runtime unrefs its background timers (stop polling, channel
 // retirement) so they never keep a Pi host alive. A real host stays alive while
