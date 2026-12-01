@@ -29,7 +29,9 @@ import { captureWorkflowGoalSdkModel, describeWorkflowGoalSdkModel, workflowGoal
 import { goalPaidLaneApprovalView, goalPaidLaneBindingKind, goalPaidLaneFrameExecutor, goalPaidLaneRootFrameGuard, observeGoalExtensionProvider, openGoalPaidLane,
   goalPaidExtensionLaneProfile, goalPaidExtensionLaneProfileHash, isGoalPaidExtensionLaneProfile,
   type GoalPaidLaneBinding, type GoalPaidLanePublication } from "./goal-execution-extension-paid-lane.js";
-import type { ScienceRequestPlan, ScienceRefusal } from "./goal-execution-science-request-plan.js";
+import { codeToolsPlanBudgetCurrent, codeToolsPlanFromRelease, qualifyCodeToolsDefinition } from "./goal-execution-code-tools-host.js";
+import { runReleasedWorkflowGoalCodeTools } from "./goal-execution-code-tools-frames.js";
+import type { ScienceCodeToolsPlan, ScienceRequestPlan, ScienceRefusal } from "./goal-execution-science-request-plan.js";
 import { goalPaidUnknownEvidenceOf, recordGoalPaidUnknownEvidence } from "./goal-paid-unknown-evidence.js";
 import { goalPaidAnswerTextOf, recordGoalPaidAnswerTexts } from "./goal-paid-answer-text.js";
 import { assertWorkflowGoalHostLifetimeCurrent, assertWorkflowGoalHostPostProducerGenerationCurrent,
@@ -240,6 +242,15 @@ function paidViewQualification(context: ReturnType<typeof workflowGoalHostExecut
   if (typeof imageId !== "string" || !/^sha256:[a-f0-9]{64}$/.test(imageId)) fail("PAID_VIEW_IMAGE_UNQUALIFIED");
   const bundleHash = sealed.commitment.manifestSha256;
   if (typeof bundleHash !== "string" || !/^[a-f0-9]{64}$/.test(bundleHash) || sealed.expectedManifestSha256 !== bundleHash) fail("PAID_VIEW_BUNDLE_DRIFT");
+  if (sealed.commitment.codeToolsPlan || (context.execution.requestPlan && "kind" in context.execution.requestPlan)) {
+    const committed = sealed.commitment.codeToolsPlan;
+    if (!committed || committed.definitionHash !== context.definitionHash || committed.imageId !== imageId) fail("PAID_CODE_TOOLS_VIEW_DRIFT");
+    const plan = codeToolsPlanFromRelease(capture, { operationId: sealed.commitment.operationId, snapshotHash: snapshot.snapshotHash, planHash: committed.hash });
+    const spec = qualifyCodeToolsDefinition(context.execution, plan, context.requestCap);
+    if (goalJson(spec) !== goalJson(committed.spec) || plan.totals.maxModelTurns > maximumRequests) fail("PAID_CODE_TOOLS_VIEW_DRIFT");
+    // A stock/extension profile and consent are not proof of tool serialization or physical usage.
+    return fail("PAID_CODE_TOOLS_NO_QUALIFIED_INSTALLED_BINDING");
+  }
   const committed = sealed.commitment.requestPlan;
   if (!committed || sealed.requestPlan === undefined || sealedPlanDigest(sealed.requestPlan) !== committed.hash) fail("PAID_VIEW_PLAN_DRIFT");
   const plan = sealed.requestPlan as ScienceRequestPlan;
@@ -345,11 +356,15 @@ const PAID_PROFILE_ID = "paid-native-v3";
  * paid release record. Absent plan, digest drift, a foreign/other-capture plan or
  * a snapshot/release mismatch is a whole-plan refusal (no frame, no reservation). */
 function paidRequestPlan(capture: CapturedExecutionInputs,
-  release: Readonly<{ snapshotHash: string; planHash: string | null }>): ScienceRequestPlan | ScienceRefusal {
+  release: Readonly<{ operationId?: string; snapshotHash: string; planHash: string | null }>): ScienceRequestPlan | ScienceCodeToolsPlan | ScienceRefusal {
   const refuse = (code: string, detail: string) => Object.freeze({ ok: false as const, code, detail });
   let sealed: ReturnType<typeof goalExecutionDockerInputs>, snapshotHash: string;
   try { sealed = goalExecutionDockerInputs(capture); snapshotHash = goalExecutionCapturedSnapshot(capture).snapshotHash; }
   catch { return refuse("plan-source-unbound", "no original sealed capture"); }
+  if (sealed.commitment.codeToolsPlan) {
+    try { return codeToolsPlanFromRelease(capture, { ...release, operationId: release.operationId ?? "" }); }
+    catch { return refuse("code-tools-release-mismatch", "v2 plan is not bound to this release"); }
+  }
   const committed = sealed.commitment.requestPlan;
   if (!committed || sealed.requestPlan === undefined) return refuse("plan-source-unbound", "no request plan sealed in the consented capture");
   if (snapshotHash !== release.snapshotHash) return refuse("plan-snapshot-mismatch", "capture is not the released snapshot");
@@ -383,7 +398,8 @@ function paidPlanBinding(plan: ScienceRequestPlan | ScienceRefusal,
 /** EM-F2: the sealed plan carries no volatile used count; immediately before
  * frame 0 the CURRENT settled count must still leave the whole plan + headroom
  * inside the sealed limit (and the current limit). */
-function paidPlanBudgetCurrent(plan: ScienceRequestPlan, used: number, limit: number): void {
+function paidPlanBudgetCurrent(plan: ScienceRequestPlan | ScienceCodeToolsPlan, used: number, limit: number): void {
+  if (plan.schema === "science-request-plan-v2") return codeToolsPlanBudgetCurrent(plan, used, limit);
   if (!Number.isSafeInteger(used) || used < 0 || !Number.isSafeInteger(limit)) fail("PAID_PLAN_BUDGET_UNKNOWN");
   const check = plan.budgetCheck;
   if (limit !== check.limit || used + check.planned + check.headroom > Math.min(limit, check.limit)) fail("PAID_PLAN_BUDGET_EXCEEDED");
@@ -620,6 +636,8 @@ function reserveWorkflowGoalPaidNativeFactory(lifetime: PreparedWorkflowGoalHost
   if (paidPhaseA.has(lifetime)) fail("PAID_ORIGINAL_RESERVATION_UNAVAILABLE_NO_REOPEN");
   paidPhaseA.add(lifetime);
   const context = workflowGoalHostExecutionContext(lifetime);
+  // No phase-A observation or Goal work for a real v2 request in this release.
+  if (context.execution.requestPlan && "kind" in context.execution.requestPlan) fail("PAID_CODE_TOOLS_NO_QUALIFIED_INSTALLED_BINDING");
   if ((context.execution as { mode?: unknown }).mode !== undefined || context.execution.paidApproval !== "required" ||
       !context.allowedEffects.includes("request-benchmark")) fail("PAID_ORIGINAL_ADMISSION_REQUIRED");
   if (context.requestCap === undefined || context.requestCap > PAID_ROOT_REQUEST_LEDGER ||
@@ -680,9 +698,10 @@ function reserveWorkflowGoalPaidNativeFactory(lifetime: PreparedWorkflowGoalHost
         // HF: nothing consumed from the whole-Goal Root ledger since staging.
         paidRequestsUnchangedSinceView(entry.requestLedger, workflowGoalHostRequestBudget(lifetime).ceilingSnapshot().used);
         assertGoalExecutionCaptureBinding(capture, lifetime, 0, entry.operationId);
+        const committed = goalExecutionDockerInputs(capture).commitment;
         const next: PaidRelease = Object.freeze({ operationId: request.operationId, requestFingerprint: request.requestFingerprint,
           snapshotHash: goalExecutionCapturedSnapshotHash(goalExecutionCapturedSnapshot(capture)),
-          planHash: goalExecutionDockerInputs(capture).commitment.requestPlan?.hash ?? null });
+          planHash: committed.codeToolsPlan?.hash ?? committed.requestPlan?.hash ?? null });
         if (phaseBUsed || (release !== undefined && goalJson(release) !== goalJson(next))) fail("PAID_RELEASE_REPLACED");
         release = next;
       },
@@ -710,6 +729,16 @@ function reserveWorkflowGoalPaidNativeFactory(lifetime: PreparedWorkflowGoalHost
           await workflowGoalHostExecutionBudgetSnapshot(lifetime)); live();
         paidRequestsUnchangedSinceView(entry.requestLedger, ledger.used);
         if (ledger.maximumRequests !== maximumRequests) fail("PAID_GOAL_REQUESTS_CONSUMED_AFTER_VIEW");
+        // Released v2 never enters the v1 ports/frame path, even if qualification fails.
+        if (goalExecutionDockerInputs(capture).commitment.codeToolsPlan || (context.execution.requestPlan && "kind" in context.execution.requestPlan)) {
+          const plan = paidRequestPlan(capture, released);
+          if (!plan.ok || plan.schema !== "science-request-plan-v2") return fail("PAID_CODE_TOOLS_RELEASE_DRIFT");
+          paidPlanBudgetCurrent(plan, ledger.used, Math.min(context.requestCap!, context.execution.limits.campaignRequests));
+          paidViewQualification(context, workflowGoalHostExecutionContext(lifetime), capture, nativePlan, profile, maximumRequests, ledger.remaining);
+          // No installed execution port exists. The detached fixture supplies the only qualified port to this branch.
+          const summary = await runReleasedWorkflowGoalCodeTools(plan);
+          return summary.status === "unknown" ? { kind: "unknown" } : { kind: "known", output: summary as unknown as GoalExecutionData };
+        }
         try { paidViewQualification(context, workflowGoalHostExecutionContext(lifetime), capture, nativePlan, profile, maximumRequests, ledger.remaining); }
         catch (error) { fail(`PAID_FRAME_OUTSIDE_CONSENT:${String((error as Error)?.message ?? error).replace(/^.*GOAL_NATIVE_FACTORY_/, "").slice(0, 80)}`); }
         signal.throwIfAborted();
@@ -728,6 +757,7 @@ function reserveWorkflowGoalPaidNativeFactory(lifetime: PreparedWorkflowGoalHost
           // EM-F8/F1/F2: plan source, plan<->binding identity and current budget are
           // checked BEFORE the wire/observation/credential path is opened.
           const plan = paidRequestPlan(capture, released);
+          if (plan.ok && plan.schema === "science-request-plan-v2") return fail("PAID_CODE_TOOLS_WRONG_DISPATCH");
           let bindingId: string;
           try {
             bindingId = paidPlanBinding(plan, (profile as { bindings?: Parameters<typeof paidPlanBinding>[1] }).bindings,
