@@ -4969,6 +4969,7 @@ async function goalCampaignLiveTerms(ctx: ExtensionContext, api: ExtensionAPI, b
 	readonly partition?: import("./goal-campaign.js").GoalCampaignPartition;
 	readonly reclassified?: import("./goal-campaign.js").GoalCampaignReclassification;
 	readonly preStartRelease?: import("./goal-campaign.js").GoalCampaignPreStartRelease;
+	readonly interruptedReleaseStopSeq?: number;
 	readonly unknownBound?: import("./goal-campaign.js").GoalCampaignUnknownBoundRule },
 	plan: import("./goal-campaign.js").GoalCampaignPlan) {
 	const campaign = await import("./goal-campaign.js");
@@ -4990,6 +4991,7 @@ async function goalCampaignLiveTerms(ctx: ExtensionContext, api: ExtensionAPI, b
 		// KP: a continuation's consented unknown-trial reclassification is part of its binding as well.
 		...(binding.reclassified !== undefined ? { reclassified: binding.reclassified } : {}),
 		...(binding.preStartRelease !== undefined ? { preStartRelease: binding.preStartRelease } : {}),
+		...(binding.interruptedReleaseStopSeq !== undefined ? { interruptedReleaseStopSeq: binding.interruptedReleaseStopSeq } : {}),
 		// LD: a continuation's consented corrected unknown-trial bound rule is part of its binding as well.
 		...(binding.unknownBound !== undefined ? { unknownBound: binding.unknownBound } : {}) };
 }
@@ -5157,9 +5159,9 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 			run.status === "interrupted" ? await campaign.goalCampaignTableJournal(store) : [], runId);
 		// JK: an UNKNOWN run whose own records show it failed in Goal setup before its paid lane started (sealed restart rule).
 		// KF: or one whose only failure is Goal requests that provably never left the process (every receipt sentCount 0).
-		const outcome = status.status !== "unknown" ? status
-			: await campaign.goalCampaignOrchestrationOnlyFailure(ctx.cwd, runId) ? { ...status, orchestrationOnly: true }
-			: await campaign.goalCampaignUnsentOnlyFailure(ctx.cwd, runId) ? { ...status, unsentOnly: true } : status;
+		const outcome = (status.status === "interrupted" || (status.status === "unknown" && run.status !== "interrupted"))
+			&& await campaign.goalCampaignOrchestrationOnlyFailure(ctx.cwd, runId) ? { ...status, orchestrationOnly: true as const }
+			: status.status === "unknown" && await campaign.goalCampaignUnsentOnlyFailure(ctx.cwd, runId) ? { ...status, unsentOnly: true as const } : status;
 		// JT: the settled cost includes the run's paid frames (its own paid receipts at the host catalogue price, the registry the
 		// consent bound uses); a paid cost that is not known counts at one run's worst case (the consent's in-flight bound).
 		const index = campaign.goalCampaignLedgerIndexOfRun((await store.readLedger()).runs, runId); // A9 review RUN-01: also restarted attempts
@@ -5294,7 +5296,10 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 		// (no paid frame sent). The records are re-derived first; then a NEW consent (Run) under the amended rules (infra-restart v3).
 		const verified = await campaign.verifyGoalCampaignLedger(store, port);
 		if (verified.kind === "stopped") { emit(ctx, `Campaign ${store.campaignId} cannot continue: ${verified.reason}.`, "warning"); return; }
-		if (verified.ledger.state === "paused" && store.consent.binding.unknownTrials?.schema === "goal-campaign-unknown-trials-v2") {
+		const paused = verified.ledger.state === "paused";
+		const adoption = paused && store.consent.binding.partition ? await campaign.goalCampaignTableStopReleaseCheck(store, port) : undefined;
+		const adoptInterrupted = adoption?.ok && adoption.plan.interruptedBeforePaid;
+		if (paused && !adoptInterrupted && store.consent.binding.unknownTrials?.schema === "goal-campaign-unknown-trials-v2") {
 			// LD (parent decision after a8 run 240): a paused worker whose K is already amended continues with its recorded
 			// unknown-trial cells re-bounded under the corrected bound rule (journaled; no other rule changes).
 			if (continueStopLineMicros !== undefined) { emit(ctx, "--stop-line is only for the unknown-trial (K) amendment.", "warning"); return; }
@@ -5309,7 +5314,7 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 			if (!await askCampaignConsent(plan, terms, store.campaignId, header)) return;
 			store = await campaign.continueGoalCampaignWithBoundAmendment(ctx.cwd, plan, terms, Date.now(), store, port,
 				`${campaign.GOAL_CAMPAIGN_UNKNOWN_BOUND_REASON}: re-bound ${amend.rebounds.map((r) => `run ${r.index} ${r.fromMicros} -> ${r.toMicros} micros`).join(", ") || "none"}`);
-		} else if (verified.ledger.state === "paused") {
+		} else if (paused && !adoptInterrupted) {
 			// LA (owner decision 2026-11-25): a paused worker continues under the amended unknown-trial allowance (K v1 -> v2);
 			// only that rule changes; its orphaned open runs are settled first by the continuation (UNKNOWN, bounded -> unknown-trial).
 			const plan = await campaign.readGoalCampaignPlan(store.consent.planPath);
@@ -5330,23 +5335,26 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 		if (continueStopLineMicros !== undefined) { emit(ctx, "--stop-line is only for continuing a paused campaign under the unknown-trial amendment.", "warning"); return; }
 		// a9r: a one-worker campaign stopped by an UNKNOWN before the fix has no table stop yet; record it (idempotent).
 		await campaign.goalCampaignRecordUnpartitionedUnknownStop(store);
-		const check = await campaign.goalCampaignTableStopReleaseCheck(store, port);
+		const check = adoptInterrupted ? adoption : await campaign.goalCampaignTableStopReleaseCheck(store, port);
 		if (!check.ok) { emit(ctx, `Campaign ${store.campaignId} cannot continue the table: ${check.reason}.`, "warning"); return; }
 		const plan = await campaign.readGoalCampaignPlan(store.consent.planPath);
 		const trial = check.plan.unknownTrial;
 		const preStart = check.plan.preStart;
-		const toRule = trial || preStart ? store.consent.binding.infraRestart ?? null : campaign.goalCampaignInfraRestartRuleV4(plan);
+		const interrupted = check.plan.interruptedBeforePaid;
+		const toRule = trial || preStart || interrupted ? store.consent.binding.infraRestart ?? null : campaign.goalCampaignInfraRestartRuleV4(plan);
 		if (!toRule) { emit(ctx, "Campaign cannot continue: the plan has no cost estimate (no restart rule).", "warning"); return; }
 		const { infraRestart: _old, reclassified: _prior, ...kept } = store.consent.binding;
+		const releaseTerms = interrupted ? { interruptedReleaseStopSeq: check.plan.stopSeq, preStartRelease: undefined } : {};
 		// KP: an unknown-trial release keeps every sealed rule; the new consent carries the reclassification of the stopping run.
-		const terms = await goalCampaignLiveTerms(ctx, api, { ...kept, infraRestart: toRule, ...(preStart ? { preStartRelease: preStart } : {}), ...(trial ? { reclassified: {
+		const terms = await goalCampaignLiveTerms(ctx, api, { ...kept, ...releaseTerms, infraRestart: toRule, ...(preStart ? { preStartRelease: preStart } : {}), ...(trial ? { reclassified: {
 			schema: "goal-campaign-unknown-trial-reclassification-v1" as const, stopSeq: check.plan.stopSeq, index: check.plan.index,
 			goalRunId: check.plan.goalRunId, settledCostMicros: trial.settledCostMicros } } : {}) }, plan);
 		if (terms.signIn.startsWith("refused")) { emit(ctx, `Campaign not continued: sign-in ${terms.signIn}.`, "warning"); return; }
 		const view = await campaign.readGoalCampaignTableView(ctx.cwd, plan.tableSha256, store.consent.binding.inFlightBoundMicros ?? 0);
 		const header = campaign.formatGoalCampaignContinuation(store, await store.readLedger(), view, check.plan, toRule, width);
 		if (!await askCampaignConsent(plan, terms, store.campaignId, header)) return;
-		store = await campaign.continueGoalCampaignAfterTableStop(ctx.cwd, plan, terms, Date.now(), store, port, preStart ? "pre-start failure; zero-cost sealed v4 restart" : trial
+		store = await campaign.continueGoalCampaignAfterTableStop(ctx.cwd, plan, terms, Date.now(), store, port, preStart ? "pre-start failure; zero-cost sealed v4 restart" : interrupted
+			? "interrupted before paid lane; sealed v4 Goal-work worst-charge restart (no K used)" : trial
 			? `code fix KP: table stop ${check.plan.stopSeq}: run ${check.plan.index} (${check.plan.goalRunId}) is a started run that ended UNKNOWN; ` +
 				"its cost was left unbounded by a Pi defect (no unknown-trial cell). Recorded as unknown-trial " +
 				`${trial.cellNumber}/${trial.max} at its bounded cost ${trial.settledCostMicros} micros under the sealed K rule (unchanged).`
