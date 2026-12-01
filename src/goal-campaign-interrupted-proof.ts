@@ -42,7 +42,10 @@ async function setupWorker(dir: string, mirror: string, run: Row, task: Row): Pr
 		|| !absent(task, "resumeEvents outputRetry launchRetry foreachBatch foreachGenerated dispatchMap goal goalRoot")) return false;
 	// Terminal materialization clears the live handle. Use the retained launch
 	// barrier and check the terminal artifact and mirror against its identity.
-	if (!absent(task, "backendHandle backendFiles pid launchToken")) return false;
+	// KI r3 (live run 64): terminal materialization keeps the numeric worker `pid` on completed and interrupted tasks
+	// (every real run does); the live handle, backend files and launch token must still be gone.
+	if (!absent(task, "backendHandle backendFiles launchToken")
+		|| (task.pid !== undefined && !(typeof task.pid === "number" && Number.isSafeInteger(task.pid) && task.pid > 0))) return false;
 	const barrier = task.durableLaunchBarrier;
 	if (!row(barrier) || barrier.version !== 2 || !Array.isArray(barrier.records) || barrier.records.length !== 1) return false;
 	const b: unknown = barrier.records[0];

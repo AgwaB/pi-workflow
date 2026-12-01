@@ -240,6 +240,9 @@ async function staleResult(t, { n = 3, rule = 'v4', runs = n, previous = 0, befo
   const dir = join(cwd, '.pi', 'workflows', id);
   const run = await staleGoal(engine, cwd, id, rootInterrupted);
   const save = () => writeFileSync(join(dir, 'run.json'), JSON.stringify(run));
+  // as every real run (live run 64): terminal headless tasks keep their numeric worker pid after materialization
+  for (const task of run.tasks) if (task.kind !== 'goal' && task.pid === undefined) task.pid = 4242;
+  save();
   const fallback = p.observe;
   p.observe = async runId => runId !== id ? fallback(runId) : { ...interrupted, orchestrationOnly: await c.goalCampaignOrchestrationOnlyFailure(cwd, runId) };
   let blocked;
@@ -468,6 +471,9 @@ test('KI-02: missing, mismatched and extra setup evidence never substitutes for 
     ['paid text', add('tasks/task-3/goal-paid-text')], ['paid receipt', add('tasks/task-3/goal-paid', dir => writeFileSync(join(dir, '0.json'), '{}'))],
     ['foreign mirror attempt', async () => { const dir = join(mirrorAttempts, 'extra'); mkdirSync(dir); return () => rmSync(dir, { recursive: true }); }],
     // KI r2: an active/left-over SDK lock or a symlinked lock directory is not the normal empty registry directory
+    // KI r3: a numeric worker pid is normal; a non-numeric one or a live handle is not
+    ['non-numeric worker pid', alter(f.run.tasks.find(task => task.specId === 'goal.$rootPlanner.main'), 'pid', 'x')],
+    ['live backend handle', alter(f.run.tasks.find(task => task.specId === 'goal.$rootPlanner.main'), 'backendHandle', { pid: 1 })],
     ['non-empty SDK lock directory', async () => { const file = join(mirror, '.locks', 'x.lock'); writeFileSync(file, '1'); return () => rmSync(file); }],
     ['symlinked SDK lock directory', async () => { const d = join(mirror, '.locks'); renameSync(d, `${d}.saved`); symlinkSync(f.cwd, d);
       return () => { rmSync(d); renameSync(`${d}.saved`, d); }; }],
