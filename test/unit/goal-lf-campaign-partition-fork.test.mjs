@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -78,6 +78,7 @@ async function fixture({ runs = 50, kp = true, restarts = 0 } = {}) {
   const outcomes = new Map(), started = [];
   let clock = 1_000_000;
   const time = () => clock;
+  const advance = ms => { clock += ms; };
   const open = id => c.openGoalCampaign(cwd, id);
   const port = (store, outcome = () => OK, waitGate = () => {}) => {
     const live = async () => c.goalCampaignBinding(plan, store.consent.binding).bindingSha256;
@@ -130,7 +131,7 @@ async function fixture({ runs = 50, kp = true, restarts = 0 } = {}) {
     await store.requestControl('resume');
     return { store, adapter, step: () => c.stepGoalCampaign(store, adapter, time) };
   };
-  return { head, cwd, plan, terms, port, outcomes, started, time, open, fork, resume, journal, journalDir, view };
+  return { head, cwd, plan, terms, port, outcomes, started, time, advance, open, fork, resume, journal, journalDir, view };
 }
 
 test('LF: KP head forks into three workers; inherited outcomes and cost count once after cross-worker completion', async () => {
@@ -157,7 +158,7 @@ test('LF: KP head forks into three workers; inherited outcomes and cost count on
   }
   for (let active = workers; active.length;) {
     const result = await Promise.all(active.map(w => w.step()));
-    assert.ok(result.every(step => step.kind === 'ran' || step.kind === 'complete'));
+    assert.ok(result.every(step => step.kind === 'ran' || step.kind === 'complete' || (step.kind === 'waiting' && step.settlement)));
     active = active.filter((_w, i) => result[i].kind !== 'complete');
   }
   for (const id of ids) {
@@ -176,7 +177,7 @@ test('LF: KP head forks into three workers; inherited outcomes and cost count on
 });
 
 test('LF: every durable fork publication boundary can be interrupted and retried; unfinished workers are inert', async t => {
-  const boundaries = ['retired.json', 'consent:1', 'ledger:1', 'consent:2', 'ledger:2', 'consent:3', 'ledger:3', 'source-ledger', 'journal'];
+  const boundaries = ['partition-fork-intent.json', 'retired.json', 'consent:1', 'ledger:1', 'consent:2', 'ledger:2', 'consent:3', 'ledger:3', 'source-ledger', 'journal'];
   for (const boundary of boundaries) await t.test(boundary, async () => {
     const f = await fixture({ runs: 9, kp: false });
     const workersRoot = join(f.cwd, '.pi', 'workflow-campaigns');
@@ -186,7 +187,7 @@ test('LF: every durable fork publication boundary can be interrupted and retried
         const name = basename(file);
         if ((name === 'consent.json' && `consent:${++worker}` === boundary)
           || (name === 'ledger.json' && `ledger:${worker}` === boundary)
-          || (name === 'retired.json' && boundary === name)
+          || (['partition-fork-intent.json', 'retired.json'].includes(name) && boundary === name)
           || (file.startsWith(join(f.journalDir, 'entries')) && boundary === 'journal')) throw new Error('injected fork write failure');
       },
       onBeforeAtomicRename({ file }) {
@@ -204,7 +205,7 @@ test('LF: every durable fork publication boundary can be interrupted and retried
     }
     assert.equal(f.started.length, 0);
     const reopened = await f.open(f.head.campaignId);
-    if (boundary !== 'retired.json') {
+    if (boundary !== 'partition-fork-intent.json') {
       assert.equal(await c.confirmGoalCampaignResume(reopened, f.port(reopened), () => assert.fail('source asked after intent')), 'superseded');
       await assert.rejects(c.forkGoalCampaign(reopened, 2, f.port(reopened), f.time), /already recorded for 3 workers/);
     }
@@ -231,7 +232,7 @@ test('LF: a detached paused source with a running shard cannot be forked', async
   assert.equal(await c.goalCampaignSuccessor(f.head), null);
 });
 
-test('LF: a source resume cannot race fork publication from an independently opened store', { timeout: 10_000 }, async () => {
+test('A9R-6/LF: an independently opened store waits for the same campaign mutation and sees the retirement', { timeout: 10_000 }, async () => {
   const f = await fixture({ runs: 9, kp: false });
   const reopened = await f.open(f.head.campaignId);
   await reopened.requestControl('resume');
@@ -242,11 +243,15 @@ test('LF: a source resume cannot race fork publication from an independently ope
     if (file === join(f.head.dir, 'retired.json')) { entered(); await continueWrite; }
   } });
   const fork = f.fork();
+  let step, settled = false;
   try {
     await Promise.race([intentWrite, fork]);
-    await assert.rejects(c.stepGoalCampaign(reopened, f.port(reopened), f.time), /being changed by another Pi/);
+    step = c.stepGoalCampaign(reopened, f.port(reopened), f.time).finally(() => { settled = true; });
+    await Promise.race([step, new Promise(resolve => setTimeout(resolve, 30))]);
+    assert.equal(settled, false, 'the second mutation waits, rather than returning or rejecting');
   } finally { release(); setRunLeaseTestHooksForTests(); }
   assert.equal((await fork).length, 3);
+  assert.deepEqual(await step, { kind: 'stopped', reason: 'superseded' });
   assert.equal(f.started.length, 0);
 });
 
@@ -292,4 +297,279 @@ test('LF: a forked head cannot resume or continue, and neither the head nor a wo
   const w = await f.open(ids[0]);
   await assert.rejects(c.forkGoalCampaign(w, 2, f.port(w)), /requires an unpartitioned/);
   assert.equal(f.started.length, 3);
+});
+
+function gate() {
+  let enter, release;
+  const entered = new Promise(resolve => { enter = resolve; });
+  const open = new Promise(resolve => { release = resolve; });
+  return { entered, release, hold: async () => { enter(); await open; } };
+}
+const entriesPath = f => join(f.journalDir, 'entries');
+const kpTerms = (store, release) => ({ ...store.consent.binding, reclassified: {
+  schema: 'goal-campaign-unknown-trial-reclassification-v1', stopSeq: release.stopSeq,
+  index: release.index, goalRunId: release.goalRunId, settledCostMicros: release.unknownTrial.settledCostMicros,
+} });
+
+for (const boundary of ['before ledger', 'before terminal', 'before stop annotation']) {
+  test(`STOP-01: fourth bounded UNKNOWN (K=3) fences siblings ${boundary}`, async () => {
+    const f = await fixture({ runs: 180 });
+    assert.equal(f.terms.unknownTrials.max, 3);
+    const ids = await f.fork(), w = await f.resume(ids[0], () => BOUNDED);
+    for (let i = 0; i < 2; i++) assert.equal((await w.step()).status, 'unknown-trial');
+    const g = gate();
+    const last = c.stepGoalCampaign(w.store, f.port(w.store, () => BOUNDED, g.hold), f.time);
+    await Promise.race([g.entered, last]);
+    let links = 0;
+    setRunLeaseTestHooksForTests({
+      onBeforeAtomicRename({ file }) {
+        if (boundary === 'before ledger' && file === join(w.store.dir, 'ledger.json')) throw new Error('injected STOP-01');
+      },
+      onBeforeExclusiveLink({ file }) {
+        if (!file.startsWith(entriesPath(f))) return;
+        if (++links === (boundary === 'before terminal' ? 2 : boundary === 'before stop annotation' ? 3 : -1)) throw new Error('injected STOP-01');
+      },
+    });
+    try {
+      g.release();
+      if (boundary === 'before stop annotation') assert.deepEqual(await last, { kind: 'stopped', reason: 'unknown' });
+      else await assert.rejects(last, /injected STOP-01/);
+    } finally { setRunLeaseTestHooksForTests(); }
+    const journalBefore = await f.journal(), startedBefore = f.started.length;
+    assert.equal(journalBefore.some(e => e.type === 'table-stop' && e.campaignId === w.store.campaignId), false);
+    for (const id of ids.slice(1)) {
+      const sibling = await f.resume(id), blocked = await sibling.step();
+      if (boundary === 'before ledger') assert.ok(blocked.kind === 'waiting' && blocked.settlement);
+      else assert.deepEqual(blocked, { kind: 'stopped', reason: 'table-stopped' });
+    }
+    assert.equal(f.started.length, startedBefore);
+    assert.equal((await f.journal()).filter(e => e.type === 'claim').length, journalBefore.filter(e => e.type === 'claim').length);
+    assert.equal(c.goalCampaignUnknownTrialCount(await f.journal()), 3);
+    if (boundary !== 'before ledger') assert.equal((await f.view()).tableStop.reason, 'unknown');
+  });
+}
+
+test('STOP-01: retry before a missing UNKNOWN terminal is recovered does not create a second stop', async () => {
+  const f = await fixture({ kp: false }), ids = await f.fork(), g = gate();
+  const w = await f.resume(ids[0], () => UNKNOWN, g.hold), operation = w.step();
+  await Promise.race([g.entered, operation]);
+  let links = 0;
+  setRunLeaseTestHooksForTests({ onBeforeExclusiveLink({ file }) {
+    if (file.startsWith(entriesPath(f)) && ++links === 2) throw new Error('injected terminal failure');
+  } });
+  try { g.release(); await assert.rejects(operation, /terminal failure/); }
+  finally { setRunLeaseTestHooksForTests(); }
+  assert.equal((await w.step()).reason, 'unknown');
+  const sibling = await f.resume(ids[1]);
+  assert.equal((await sibling.step()).reason, 'table-stopped');
+  f.outcomes.set('fake-1-0', BOUNDED);
+  const check = await c.goalCampaignTableStopReleaseCheck(w.store, w.adapter);
+  assert.ok(check.ok, check.reason);
+  await c.continueGoalCampaignAfterTableStop(f.cwd, f.plan, kpTerms(w.store, check.plan), f.time(), w.store, w.adapter, 'KP after terminal repair');
+  assert.equal((await f.view()).tableStop, null);
+});
+
+// Gate the actual journal CAS, after the first predicate check. Its retry sees the stopping terminal fact.
+test('STOP-02: stop wins claim CAS; local shard and claim are released and KP remains possible', { timeout: 15_000 }, async () => {
+  const f = await fixture({ kp: false }), ids = await f.fork();
+  const w1 = await f.resume(ids[0], () => UNKNOWN), w2 = await f.resume(ids[1]);
+  const shutdown = gate(), w1step = c.stepGoalCampaign(w1.store, f.port(w1.store, () => UNKNOWN, shutdown.hold), f.time);
+  await Promise.race([shutdown.entered, w1step]);
+  const blocked = gate();
+  let hooked = false;
+  setRunLeaseTestHooksForTests({ async onBeforeExclusiveLink({ file }) {
+    if (!hooked && file.startsWith(entriesPath(f))) { hooked = true; await blocked.hold(); }
+  } });
+  const w2step = w2.step();
+  try {
+    await Promise.race([blocked.entered, w2step]);
+    shutdown.release();
+    assert.deepEqual(await w1step, { kind: 'stopped', reason: 'unknown' });
+  } finally { shutdown.release(); blocked.release(); setRunLeaseTestHooksForTests(); }
+  assert.deepEqual(await w2step, { kind: 'stopped', reason: 'table-stopped' });
+  assert.equal((await w2.store.readLedger()).runs[1].status, 'pending');
+  assert.equal(existsSync(join(f.journalDir, 'shards', '2.claim.json')), false);
+  assert.deepEqual((await f.journal()).filter(e => e.type === 'claim').map(e => e.index), [1]);
+  f.outcomes.set('fake-1-0', BOUNDED);
+  const check = await c.goalCampaignTableStopReleaseCheck(w1.store, w1.adapter);
+  assert.ok(check.ok, check.reason);
+  await c.continueGoalCampaignAfterTableStop(f.cwd, f.plan, kpTerms(w1.store, check.plan), f.time(), w1.store, w1.adapter, 'KP');
+  assert.equal((await f.view()).tableStop, null);
+});
+
+for (const kind of ['unknown-trial', 'restart']) for (const boundary of ['slot', 'ledger', 'journal']) {
+  test(`C3-01: ${kind} interrupted after ${boundary}; no omission or double accounting`, async () => {
+    const restart = kind === 'restart', outcome = (_index, attempt) => attempt ? OK : restart ? ORCH : BOUNDED;
+    const f = await fixture({ runs: 50, kp: false }), ids = await f.fork();
+    const g = gate(), w = await f.resume(ids[0], outcome, g.hold);
+    const operation = w.step();
+    await Promise.race([g.entered, operation]);
+    let links = 0;
+    setRunLeaseTestHooksForTests({ onBeforeExclusiveLink({ file }) {
+      if (boundary === 'slot' && file.startsWith(join(f.journalDir, 'settlements'))) throw new Error('injected C3-01');
+      if (boundary === 'ledger' && file.startsWith(entriesPath(f)) && ++links === 2) throw new Error('injected C3-01');
+    } });
+    try {
+      g.release();
+      if (boundary === 'journal') assert.equal((await operation).status, restart ? 'infra-failed' : 'unknown-trial');
+      else await assert.rejects(operation, /injected C3-01/);
+    } finally { setRunLeaseTestHooksForTests(); }
+    const sibling = await f.resume(ids[1]);
+    assert.ok(existsSync(join(f.journalDir, 'slots', `${kind}-1.json`)));
+    if (boundary === 'slot') {
+      assert.deepEqual((await f.view()).pendingSettlements, [1]);
+      const paused = await sibling.step();
+      assert.ok(paused.kind === 'waiting' && paused.settlement);
+      assert.equal(f.started.length, 1);
+      const reopened = await f.resume(ids[0], outcome);
+      assert.equal((await reopened.step()).status, restart ? 'infra-failed' : 'unknown-trial');
+    }
+    if (boundary === 'ledger') assert.deepEqual((await f.view()).pendingSettlements, [1]);
+    const other = await f.resume(ids[2]);
+    for (const worker of [sibling, other]) {
+      let step;
+      do { step = await worker.step(); } while (step.kind === 'waiting');
+      assert.equal(step.status, 'achieved');
+    }
+    const [view, journal] = [await f.view(), await f.journal()];
+    assert.deepEqual(view.pendingSettlements, []);
+    assert.equal(view.done, restart ? 2 : 3);
+    assert.equal(view.restarts, restart ? 1 : 0);
+    const charge = restart ? f.terms.infraRestart.chargeMicros : BOUNDED.settledCostMicros;
+    assert.equal(view.settledCostMicros, 2 * OK.settledCostMicros + charge);
+    assert.equal(c.goalCampaignUnknownTrialCount(journal), restart ? 0 : 1);
+    assert.equal(journal.filter(e => e.type === 'run' && e.index === 1 && e.status === (restart ? 'infra-failed' : 'unknown-trial')).length, 1);
+    if (restart) {
+      f.advance(f.terms.infraRestart.backoffMs[0]);
+      const reopened = await f.resume(ids[0], outcome);
+      assert.equal((await reopened.step()).status, 'achieved');
+      assert.equal(f.started.at(-1).attempt, 1);
+      assert.equal((await f.view()).settledCostMicros, 3 * OK.settledCostMicros + charge);
+      assert.equal((await f.view()).restarts, 1);
+    }
+  });
+}
+
+test('LF-01/LF-02: incomplete fork survives failed observation and excludes a competing JP worker ID', async () => {
+  const f = await fixture();
+  const sourceLedger = join(f.head.dir, 'ledger.json'), snapshot = readFileSync(sourceLedger, 'utf8');
+  const part = c.goalCampaignPartition(2, 3), { reclassified: _r, ...base } = f.head.consent.binding;
+  const g = gate();
+  setRunLeaseTestHooksForTests({ async onBeforeExclusiveLink({ file }) {
+    if (basename(file) === 'consent.json') { await g.hold(); throw new Error('interrupted fork'); }
+  } });
+  const operation = f.fork();
+  let jp;
+  try {
+    await Promise.race([g.entered, operation]);
+    jp = assert.rejects(c.createGoalCampaign(f.cwd, f.plan, { ...base, partition: part }, f.time()), /reserved by a partition fork/);
+  } finally { g.release(); }
+  try { await assert.rejects(operation, /interrupted fork/); await jp; }
+  finally { setRunLeaseTestHooksForTests(); }
+  const marker = JSON.parse(readFileSync(join(f.head.dir, 'retired.json'), 'utf8'));
+  assert.ok(!existsSync(join(f.cwd, '.pi', 'workflow-campaigns', marker.successors[1], 'consent.json')));
+  const reopen = await f.open(f.head.campaignId), flaky = f.port(reopen);
+  const observe = flaky.observe;
+  flaky.observe = async id => { if (id === 'fake-1-0') throw new Error('transient observe'); return await observe(id); };
+  await assert.rejects(c.formatGoalCampaignPartitionFork(reopen, 3, flaky), /source ledger cannot fork/);
+  await assert.rejects(c.forkGoalCampaign(reopen, 3, flaky, f.time), /source ledger cannot fork/);
+  assert.equal(readFileSync(sourceLedger, 'utf8'), snapshot);
+  assert.deepEqual(await c.forkGoalCampaign(reopen, 3, f.port(reopen), f.time), marker.successors);
+  assert.equal((await f.journal()).filter(e => e.type === 'fork').length, 1);
+});
+
+test('CONT-01: sibling with a wrong fallback cannot price the first KP release, and then adopts the owner price', async () => {
+  const f = await fixture({ runs: 100, kp: false }), ids = await f.fork();
+  const w1 = await f.resume(ids[0], () => UNKNOWN);
+  assert.equal((await w1.step()).reason, 'unknown');
+  const siblings = await Promise.all(ids.slice(1).map(id => f.resume(id)));
+  f.outcomes.set('fake-1-0', { ...BOUNDED, settledCostMicros: 450_000 });
+  let foreignReads = 0;
+  for (const w of siblings) {
+    assert.equal((await w.step()).reason, 'table-stopped');
+    w.adapter.observe = async id => {
+      const index = c.goalCampaignLedgerIndexOfRun((await w.store.readLedger()).runs, id);
+      if (index === undefined) { foreignReads++; return BOUNDED; }
+      return f.outcomes.get(id);
+    };
+    const check = await c.goalCampaignTableStopReleaseCheck(w.store, w.adapter);
+    assert.match(check.reason, /only the stopping worker/);
+  }
+  assert.equal((await f.journal()).filter(e => e.type === 'table-stop-release').length, 0);
+  for (const w of [w1, ...siblings]) {
+    const check = await c.goalCampaignTableStopReleaseCheck(w.store, w.adapter);
+    assert.ok(check.ok, check.reason);
+    assert.equal(check.plan.unknownTrial.settledCostMicros, 450_000);
+    const next = await c.continueGoalCampaignAfterTableStop(f.cwd, f.plan, kpTerms(w.store, check.plan), f.time(), w.store, w.adapter, 'owner-priced KP');
+    assert.equal(next.consent.binding.reclassified.settledCostMicros, 450_000);
+  }
+  assert.equal(foreignReads, 0);
+  assert.deepEqual((await f.journal()).filter(e => e.type === 'table-stop-release').map(e => e.settledCostMicros), [450_000]);
+});
+
+test('CONT-02: restart to same v4 binding refuses before reserving a slot or journaling release', async () => {
+  const f = await fixture({ kp: false }), ids = await f.fork(), w = await f.resume(ids[0], () => UNKNOWN);
+  assert.equal((await w.step()).reason, 'unknown');
+  f.outcomes.set('fake-1-0', ORCH);
+  const check = await c.goalCampaignTableStopReleaseCheck(w.store, w.adapter);
+  assert.ok(check.ok, check.reason);
+  const before = await f.journal();
+  await assert.rejects(c.continueGoalCampaignAfterTableStop(f.cwd, f.plan, w.store.consent.binding, f.time(), w.store, w.adapter, 'KF same binding'), /same campaign ID/);
+  assert.deepEqual(await f.journal(), before);
+  assert.equal(existsSync(join(f.journalDir, 'slots')), false);
+  assert.equal((await f.view()).tableStop.campaignId, w.store.campaignId);
+});
+
+test('LA-01: simultaneous K=3→9 on separate workers seals only one stop line', { timeout: 15_000 }, async () => {
+  const f = await fixture({ runs: 180, kp: false }), ids = await f.fork();
+  const workers = await Promise.all(ids.map(f.open)), adapters = workers.map(w => f.port(w));
+  for (let i = 0; i < workers.length; i++) assert.equal((await c.verifyGoalCampaignLedger(workers[i], adapters[i])).kind, 'verified');
+  const to = c.goalCampaignUnknownTrialRuleV2(f.plan);
+  assert.deepEqual([f.terms.unknownTrials.max, to.max], [3, 9]);
+  const amend = (i, stopLineMicros) => c.continueGoalCampaignWithUnknownTrialAmendment(f.cwd, f.plan,
+    { ...workers[i].consent.binding, unknownTrials: to, stopLineMicros }, f.time(), workers[i], adapters[i], 'LA');
+  const race = rendezvous(2), seq = (await f.journal()).length, target = join(entriesPath(f), `${String(seq).padStart(8, '0')}.json`);
+  setRunLeaseTestHooksForTests({ async onBeforeExclusiveLink({ file }) { if (file === target) await race(); } });
+  let decisions;
+  try { decisions = await Promise.allSettled([amend(0, 1_100_000_000), amend(1, 1_200_000_000)]); }
+  finally { setRunLeaseTestHooksForTests(); }
+  const winner = decisions.find(d => d.status === 'fulfilled').value;
+  assert.equal(decisions.filter(d => d.status === 'fulfilled').length, 1);
+  const loser = decisions.findIndex(d => d.status === 'rejected');
+  assert.match(decisions[loser].reason.message, /shared stop line differs/);
+  const line = winner.consent.binding.stopLineMicros;
+  const all = [winner, await amend(loser, line), await amend(2, line)];
+  assert.ok(all.every(s => s.consent.binding.stopLineMicros === line && s.consent.binding.unknownTrials.max === 9));
+  assert.equal((await f.journal()).filter(e => e.type === 'rules-amendment').length, 1);
+});
+
+test('UI-01: fork distinguishes caps, and sequential LD uses live table cell cost and per-partition resume', async () => {
+  const f = await fixture({ runs: 50 });
+  const forkText = await c.formatGoalCampaignPartitionFork(f.head, 3, f.port(f.head), 1000);
+  assert.match(forkText, /estimates, not hard cost caps.*enforced.*80-request ceiling/);
+  const ids = await f.fork();
+  // Make the display delta visible at the formatter's precision. The same ID appears in all three inherited ledgers.
+  const corrected = { ...BOUNDED, settledCostMicros: 64_000, legacyBoundMicros: BOUNDED.settledCostMicros };
+  f.outcomes.set('fake-3-0', corrected);
+  const to = c.goalCampaignUnknownTrialRuleV2(f.plan);
+  for (let i = 0; i < ids.length; i++) {
+    const worker = await f.open(ids[i]), adapter = f.port(worker);
+    assert.equal((await c.verifyGoalCampaignLedger(worker, adapter)).kind, 'verified');
+    const la = await c.continueGoalCampaignWithUnknownTrialAmendment(f.cwd, f.plan, { ...worker.consent.binding, unknownTrials: to }, f.time(), worker, adapter, 'LA');
+    await la.requestControl('pause');
+    assert.equal((await c.stepGoalCampaign(la, f.port(la), f.time)).kind, 'paused');
+    const ld = await c.goalCampaignBoundAmendmentCheck(la, adapter);
+    assert.ok(ld.ok, ld.reason);
+    const text = c.formatGoalCampaignBoundAmendment(la, await la.readLedger(), await f.view(), ld.rebounds, 1000);
+    assert.match(text, i === 0 ? /table-wide \$0\.0006 -> \$0\.0643/ : /table-wide \$0\.0643 -> \$0\.0643/);
+    const next = await c.continueGoalCampaignWithBoundAmendment(f.cwd, f.plan, { ...la.consent.binding, unknownBound: c.GOAL_CAMPAIGN_UNKNOWN_BOUND_RULE_LD }, f.time(), la, adapter, 'LD');
+    const reopened = await f.open(next.campaignId), p = f.port(reopened);
+    assert.equal(await c.confirmGoalCampaignResume(reopened, p, resume => {
+      assert.match(resume, new RegExp(`1/${i === 2 ? 16 : 17} runs done \\(worker ${i + 1}/3\\)`));
+      assert.match(resume, new RegExp(`Next: run ${i + 4}\\.`));
+      assert.match(resume, /includes inherited cost/);
+      return true;
+    }, f.time), 'resumed');
+  }
+  assert.equal((await f.view()).settledCostMicros, 64_300);
 });

@@ -1,0 +1,141 @@
+{
+  "summary": "BLOCKED — 실측 Pi 교체와 3-worker 시작을 보류해야 한다. 제시된 상태의 KP 후속 head는 정상 경로에서 3분할할 수 있고, 상속 원장의 비용과 기존 unknown-trial 1개도 표에서 세 번 계산되지 않는다. 배포를 막는 이유는 분할 자체보다 중단 후의 동작이다. 특히 한 worker가 K를 초과한 bounded UNKNOWN으로 정지한 뒤 table-stop 기록이 빠지면, 다른 두 worker가 계속 유료 run을 시작할 수 있다.",
+  "changedFiles": [
+    "src/extension.ts",
+    "src/goal-campaign.ts",
+    "src/store.ts",
+    "test/unit/goal-lf-campaign-partition-fork.test.mjs"
+  ],
+  "verification": {
+    "status": "읽기 전용 정적 검토 완료. 배포 승인 안 함.",
+    "evidence": [
+      "저장소 HEAD가 가리키는 master ref는 2becec69e09bef9d1a2b45f5a1f32348bb83c9ab이다. LF.diff의 변경과 해당 소스, 변경되지 않은 검증·표 집계·continue 경로까지 읽었다.",
+      "src/goal-campaign.ts:947–977, 1152–1317: v1은 단일 successor를 그대로 반환하고 v2는 순서가 있는 ID 목록을 표시 문자열로 반환한다. 현재 호출부는 이를 퇴역 여부 또는 안내에 사용한다. worker 검증은 자기 ID와 continues 조상만 journalDifference에 넣고, 상속 run의 동의 기록은 조상에서 찾는다. 형제의 후속 run이 자기 원장에 없어도 차이가 아니다.",
+      "src/goal-campaign.ts:1019–1076, 1323–1348, 1780–1801: 표 비용은 worker 원장의 합이 아니라 journal의 shard별 최종 상태와 restart charge로 계산한다. 상속 run의 비용 재검증에는 worker의 반올림된 bound 대신 H의 binding을 쓴다. 기존 셀 1개는 슬롯 1에 해당하고 새 후보들은 2번부터 같은 배타적 파일을 겨룬다. 같은 run의 예약은 재사용하며 슬롯 수와 journal 수를 더하지 않는다. 비분할 경로는 슬롯을 만들지 않는다.",
+      "신규 테스트에는 KP 후속 head의 3분할·완주, fork 파일 게시 전 실패 주입과 재시도, 마지막 셀·restart 슬롯의 경쟁이 있다. 경쟁 테스트는 서로 다른 store를 쓰지만 같은 프로세스의 Promise 경쟁이며, 표 정지가 기록된 뒤에 세 번째 worker를 시작한다.",
+      "parent-tests.txt에 기록된 결과는 LF+A9R 27 pass/0 fail/3 skip, 캠페인 관련 350 pass/0 fail/7 skip이다. 이는 부모의 실행 결과이며 독립 재실행 결과가 아니다."
+    ]
+  },
+  "blockers": [
+    "STOP-01: 정상 종료 중단 또는 append 실패로 표 정지의 근거가 사라질 수 있다.",
+    "STOP-02: 표 정지와 다른 worker의 claim이 순서화되지 않아 KP 해제까지 막힐 수 있다.",
+    "C3-01: 슬롯은 한도를 보호하지만 ledger와 journal 사이에서 유실된 정산을 복구하지 않는다.",
+    "LF-01: 미완료 fork를 검증하는 과정 자체가 H를 복구 불가능한 상태로 바꿀 수 있다.",
+    "LF-02: fork용 후속 ID와 기존 JP 생성 경로 사이에 공통 예약이 없다.",
+    "CONT-01/02: 분할 후 첫 KP 해제의 비용 근거와 v4→v4 restart 해제의 후속 ID가 안전하지 않다.",
+    "LA-01: 여러 Pi가 동시에 LA 개정을 승인하면 서로 다른 표 공통 중지선을 채택할 수 있다."
+  ],
+  "limitations": [
+    "명령 실행·파일 변경·네트워크·다른 에이전트 사용 없이 검토했다. SHA256SUMS는 읽었으나 해시를 독립 재계산하지 않았다. 전체 유닛 결과는 패킷 작성 시점에 미완료다.",
+    "실측 작업 폴더를 읽지 않았다. 실제 journal 완전성, host 가격·launch facts 일치, 후보 ID 충돌, 파일 소유권·ACL은 확인하지 않았다.",
+    "아래 실패 시나리오는 코드 경로에서 도출한 것으로, 실측 중 이미 발생했다는 뜻은 아니다. 기존 JP/continue 코드에서 물려받은 문제와 LF가 새로 만든 문제를 구분했다."
+  ],
+  "details": {
+    "verdict": "BLOCKED",
+    "findings": [
+      {
+        "id": "STOP-01",
+        "severity": "blocker",
+        "fileLine": "src/goal-campaign.ts:1078–1099, 1353–1366, 1371–1378, 1550–1558",
+        "scenario": "마지막 K 슬롯의 패자가 bounded UNKNOWN으로 정지한다. 그 run의 ledger와 journal은 쓰였지만 별도 table-stop append 직전에 Pi가 종료되거나 append만 실패한다. propagateTableStop은 실패를 삼킨다.",
+        "impact": "표에는 비용이 있는 최종 unknown이므로 unknownCostRuns는 0이고 tableStop도 null이다. 중지선 미만이면 형제들이 계속 시작한다. 정지한 worker의 resume은 over이고, 누락 stop을 보충하는 A9R 함수는 비분할 전용이다. 단순한 정지 알림 누락이 아니다.",
+        "minimalFix": "표 정지를 유발하는 결과와 정지 사실을 하나의 durable journal 전이로 만들거나, 정산 의도가 남아 있으면 모든 신규 admission을 막고 그 전이를 멱등 완료하라. 소유 Pi의 재시작에만 의존하지 않아야 한다.",
+        "regressionTest": "K=3의 네 번째 bounded UNKNOWN에서 ledger 후·run journal 후·table-stop append 실패를 각각 주입한다. 정지한 Pi를 재시작하지 않아도 나머지 두 Pi의 신규 claim과 start가 0이어야 한다."
+      },
+      {
+        "id": "STOP-02",
+        "severity": "major",
+        "fileLine": "src/goal-campaign.ts:1454–1483, 2110–2140, 2257–2258",
+        "scenario": "B가 sharedStartCheck를 통과한 직후 A가 해제 가능한 UNKNOWN table-stop을 게시하고, 그 뒤 B가 claim을 append한다. claim append의 재시도에는 stop 조건이 없고 최종 run confirm도 표 정지를 검사하지 않는다.",
+        "impact": "중지선의 추정 초과와 달리, journal상 stop 뒤에 새 claim이 생긴다. B가 실제로 시작할 수 있고, 이후 KP/KB 검사도 'a run was started after the table stop'으로 해제를 거절한다. 같은 worker를 두 Pi에서 운영할 필요가 없는 경쟁이다.",
+        "minimalFix": "표 stop과 신규 admission을 같은 순서로 선형화하라. claim 게시를 재시도할 때마다 최신 stop을 확인하고, 거절된 미승인 shard의 로컬 starting 상태와 claim 파일도 복구 가능하게 하라.",
+        "regressionTest": "두 worker에서 B를 start check 직후 대기시키고 A의 stop을 확정한 뒤 B를 진행한다. stop 뒤의 claim·유료 start가 없고 A의 정상 KP 해제가 가능해야 한다."
+      },
+      {
+        "id": "C3-01",
+        "severity": "major",
+        "fileLine": "src/goal-campaign.ts:781–796, 1035–1070, 1174–1198, 1323–1348, 1553–1557",
+        "scenario": "restart 슬롯 확보와 ledger의 pending+restarts 저장은 성공했지만 infra-failed journal append 전 프로세스가 종료된다. 재개 검증은 이전 running 항목의 ID가 ledger.restarts에 있으면 통과한다. 다음 attempt의 claim이 이전 running을 덮는다.",
+        "impact": "슬롯 때문에 restart 수의 상한은 넘지 않지만, 표 journal에는 이전 restart charge가 끝내 없다. 형제의 $1000 검사에서 그 비용이 빠진다. 셀도 ledger에만 확정되면 표에서는 계속 in-flight로 보이고 K 현황과 정산이 어긋난다. 이는 단순히 미사용 슬롯 하나를 보수적으로 잃는 경우와 다르다.",
+        "minimalFix": "슬롯에 정산을 재구성할 근거를 두거나 검증된 ledger와 대조해, 같은 run/attempt의 누락 terminal 항목을 다음 admission 전에 정확히 한 번 완성하라. 미해결 건은 표에서 명시적으로 막거나 보수적으로 회계 처리하라.",
+        "regressionTest": "셀과 restart 각각 슬롯 직후, ledger 직후, journal 직후에 중단한다. 재개 후 표의 done·K·restart·비용이 원장과 일치하고, 다음 attempt가 이전 charge를 없애지 않는지 확인한다."
+      },
+      {
+        "id": "LF-01",
+        "severity": "major",
+        "fileLine": "src/goal-campaign.ts:841–854, 1293–1316, 1831–1847",
+        "scenario": "retired.json 의도 기록 후 commit 전에 중단한다. 같은 N으로 재시도할 때 상속된 완료 run 하나의 observe가 일시 실패하면 verifyLedgerRecords가 H를 stopped/tampered로 쓴다.",
+        "impact": "다음에 모든 run이 정상 재검증되어도 fork는 paused 또는 stopped/superseded만 받는다. H는 marker 때문에 resume할 수 없고 worker는 commit이 없어 시작할 수 없다. 정상 읽기 실패 한 번이 영구 봉쇄로 바뀐다.",
+        "minimalFix": "fork 계획·복구의 검증 실패는 H를 변경하지 않고 거부하라. 의도 기록 뒤에는 봉인된 snapshot과 재검증 결과를 기준으로만 재시도를 완료하라.",
+        "regressionTest": "부분 fork에 대해 첫 복구에서는 완료 run 하나의 observe를 실패시키고 다음 복구에서는 성공시킨다. H snapshot이 보존되고 같은 세 ID로 한 번만 commit되어야 한다."
+      },
+      {
+        "id": "LF-02",
+        "severity": "major",
+        "fileLine": "src/goal-campaign.ts:1708–1715, 1764–1776, 1848–1855, 1891–1903",
+        "scenario": "후속 ID 충돌을 검사한 뒤 그 worker의 consent.json을 게시하기 전에, 정상 JP 명령으로 같은 binding의 --worker k/3을 생성한다. 일반 생성은 H의 lease나 fork 의도를 확인하지 않는다.",
+        "impact": "일반 JP consent가 먼저 생기면 partitionFork 표지가 없어 commit 검사를 받지 않는다. 이미 시작된 shard라면 claim에서 막히더라도 LF 재시도는 서로 다른 consent 파일 때문에 영구 실패한다. 아직 소유 shard가 시작되지 않은 표에서는 commit 전 start도 가능하다.",
+        "minimalFix": "일반 JP 생성과 LF의 후속 ID 예약을 같은 표 단위 생성 잠금/예약 아래 두고, 미완료 fork가 소유한 ID로는 일반 campaign을 만들지 못하게 하라.",
+        "regressionTest": "H 의도와 W2 consent 게시 사이에 별도 store의 일반 JP 생성을 겹친다. 일반 생성은 부작용 없이 거절되고 fork는 같은 N으로 완료되어야 한다."
+      },
+      {
+        "id": "CONT-01",
+        "severity": "major",
+        "fileLine": "src/extension.ts:5113–5126, 5138–5149, 5161–5174; src/goal-campaign.ts:2259–2289, 2439–2456",
+        "scenario": "W1의 시작된 UNKNOWN이 표를 멈추고 W2가 먼저 continue한다. W2 원장에는 해당 post-fork run ID가 없다. 실제 observe 어댑터는 현재 store의 원장으로 shard를 찾아서, 다른 worker의 run에는 paid 가격·frame 근거가 빠지거나 fallback bound를 쓴다. 최초 release의 run-consent 검사는 소유 worker인 경우에만 수행된다.",
+        "impact": "상황에 따라 거절되거나, W1이 계산할 값과 다른 bounded cost로 W2가 표를 먼저 해제한다. 후자의 경우 W1은 이미 journal에 적힌 값과 자기 run의 값이 달라 후속 캠페인을 만들지 못한다. C3 슬롯은 금액의 출처를 검증하지 않는다.",
+        "minimalFix": "최초 KP release는 stopping worker가 자기 lineage·attempt·가격을 검증한 뒤에만 쓰게 하고, 형제는 확정된 release만 채택하게 하라. 또는 journal의 소유자 store로 명시적으로 라우팅하라.",
+        "regressionTest": "실제 어댑터와 같은 shard 조회를 사용해, paid 근거가 있는 W1의 run을 W2가 먼저 continue한다. 잘못된 금액이나 조기 release가 없어야 하고 최종적으로 세 worker 모두 같은 release를 채택해야 한다."
+      },
+      {
+        "id": "CONT-02",
+        "severity": "major",
+        "fileLine": "src/extension.ts:5331–5350; src/goal-campaign.ts:2393–2420, 1708–1715",
+        "scenario": "이 fork의 자식은 이미 infra-restart v4이고 reclassified가 없다. 처음에는 비용 없이 UNKNOWN으로 멈췄지만 뒤의 관찰로 KB/KF 대상임이 확인되어 cap에 여유가 있는 경우, 같은 launch facts에서 v4로 continue하면 binding이 그대로다.",
+        "impact": "restart 슬롯·amendment·release를 쓴 뒤 createLocked가 기존 자기 ID에 consent를 배타 생성하려다 실패한다. 표는 풀렸지만 소유 worker의 successor가 없다. KP와 달리 이 restart release에는 새 binding을 구별하는 사건 ID가 없다.",
+        "minimalFix": "release 사건으로 후속 consent를 구별하고 crash 후 재사용할 수 있게 하라. 최소한 후속 ID 동등성·충돌은 표에 어떤 release도 쓰기 전에 거절해야 한다.",
+        "regressionTest": "LF v4 worker의 wait는 비용 없는 UNKNOWN, 재관찰은 unsentOnly로 설정한다. 동일 v4→v4에서 자기 ID 충돌 뒤 표만 해제되는 일이 없어야 한다. KB/KF의 기존 v2/v3→v4 성공도 유지한다."
+      },
+      {
+        "id": "LA-01",
+        "severity": "major",
+        "fileLine": "src/goal-campaign.ts:2547–2554, 2593–2620",
+        "scenario": "서로 다른 paused worker 두 개에서 LA continue를 동시에 승인한다. 둘 다 alreadyAmended=false를 본 뒤 각각 rules-amendment를 append할 수 있다. append 시의 최신 journal에는 중복 방지 조건이 없고, 두 --stop-line 값도 다를 수 있다.",
+        "impact": "표 하나의 K 3→9 개정이 복수 기록되며, 서로 다른 중지선을 봉인한 활성 worker가 생길 수 있다. 각 worker의 sharedStartCheck는 자기 ledger.stopLineMicros를 사용한다.",
+        "minimalFix": "표·from/to 규칙별로 첫 개정을 배타 확정하고, 모든 후속자가 실제 승리한 개정의 K와 stop line을 다시 대조한 뒤 생성되게 하라.",
+        "regressionTest": "세 paused LF worker 중 둘이 동일 K·상이한 stop line으로 동시에 continue한다. 개정은 하나, 불일치 동의는 거절, 모든 활성 후속자의 표 중지선은 같아야 한다."
+      },
+      {
+        "id": "UI-01",
+        "severity": "minor",
+        "fileLine": "src/goal-campaign.ts:1858–1872, 1929–1946, 2649–2664, 2679–2690",
+        "scenario": "fork 동의는 N과 비용 bound를 보여 주지만 금액이 강제 상한이 아닌 추정치라는 기존 JP 설명은 빠졌다. LA/KP/LD 후속 consent에는 partitionFork 플래그가 없어 다음 resume 화면이 다시 전체 180개에서 next를 찾는다. LD는 복제된 상속 셀을 각 worker에서 다시 rebound 대상으로 삼는다.",
+        "impact": "실제 scheduling은 partition을 지키지만 동의 화면의 다음 shard·분모가 틀릴 수 있다. 상속 셀의 두 번째 LD 표시에서는 다른 worker가 이미 표 비용에 반영한 delta를 다시 더해 보여 줄 수 있다. 표 집계 자체는 shard별 최종값이므로 그 delta가 세 번 청구되는 것은 아니다.",
+        "minimalFix": "진행률과 next는 binding.partition 기준으로 계산하고, 상속 여부는 계보에서 얻어라. LD의 표 표시 delta는 현재 journal의 셀 값 대비로 계산하고 fork 동의에 추정 초과액과 강제되는 request ceiling을 구별하라.",
+        "regressionTest": "같은 상속 셀이 있는 세 worker의 순차 LD 및 이후 resume 화면에서 표 비용·소유 shard·분모가 실제 다음 step과 맞는지 비교한다."
+      }
+    ],
+    "forkWalkthrough": {
+      "steps": [
+        "H=campaign-hard-cmp-a9r-1feb7a54896c에 대한 정상 명령은 /workflow goal campaign continue <H> --workers 3이다. 대화상자 승인 전 계획 검증, 승인 후 lease 아래 재검증을 거친다. fork 명령 자체는 유료 runner를 시작하지 않는다.",
+        "H의 KP reclassified는 이미 일어난 사건이므로 새 binding에서 제외하고 그 효과는 원장·조상 journal에 남긴다. 나머지 봉인값은 partition과 cost estimate에서 계산한 inFlightBoundMicros 외에 달라지면 거절한다. 180개에 대해 각 worker는 60개 위치를 소유한다.",
+        "H가 paused이고 pending·완료·unknown-trial 외 미해결 run이 없으며, journal의 active stop·in-flight·unknown cost가 없고 완료 수·비용·restart·셀 수가 H와 일치해야 한다. 기존 KP가 해제된 기록과 셀 1개는 이 조건에 어긋나지 않는다.",
+        "정상 게시 순서는 H의 retired-v2 의도 → 세 worker 각각의 consent와 paused ledger → H의 stopped/superseded ledger → 전체 successor 배열을 담은 fork journal 하나다. LF로 게시된 자식은 부모 marker와 동일한 commit, 자기 ordinal을 확인한 뒤에만 resume 가능하다. commit 후 같은 N 재시도는 진행한 worker 원장을 덮지 않는다.",
+        "정상 commit 뒤 각 Pi의 resume에서 다시 Run을 선택해야 한다. 과거 shard는 복사만 하고 재시작하지 않는다. K=3 중 기존 1개를 제외한 두 슬롯, v4의 shard당 3회·표 전체 10회 restart 한도, $1000 공통 중지선을 사용한다. 중지선 검사는 표 settled + 이미 going인 run의 추정 bound 기준이지 결제액의 hard cap이 아니다.",
+        "표의 두 번째 셀 도달은 자동 pause 사건이 아니다. 이때 개정하려면 세 worker ID 각각에 pause를 요청해 진행 중 run의 정산을 기다려야 한다. 표가 아직 정지하지 않았고 각 원장이 paused이면 worker별 LA continue와 새 동의로 K 3→9가 가능하다. 한 worker 개정이 나머지 두 consent를 바꾸지 않는다. 이미 K 초과 bounded UNKNOWN으로 stopped가 되면 pause로 되돌릴 수 없고, LA는 active stop을 거부하며 KP도 이미 bounded인 초과 run을 구제하지 않는다."
+      ],
+      "wouldSucceed": true,
+      "risks": [
+        "true는 사용자가 설명한 상태와 정상적인 기록·권한·가격표·미충돌 조건에서 fork 자체가 성립한다는 판정이다. 현재 빌드로 유료 작업을 시작해도 된다는 뜻이 아니다.",
+        "통상적인 단일 UNKNOWN stop이 journal에 완전히 기록되면 형제의 기존 run은 마무리되고 다음 start는 table-stopped가 된다. 복수 worker가 각각 독립적인 UNKNOWN stop을 쓰면 기존 release 검사는 열린 stop이 둘 이상이라는 이유로 거절한다.",
+        "예약 직후 ledger 쓰기 전 중단은 같은 goalRunId로 예약을 재사용할 수 있고, 끝내 완료되지 않은 예약은 한도를 보수적으로 소모한다. 예약 뒤 ledger만 앞선 경우는 이 설명으로 해결되지 않는다.",
+        "다른 OS 계정에 대해서는 프로젝트와 상위 디렉터리가 비신뢰 계정에 쓰기 불가여야 한다. writeJsonExclusive와 디렉터리 생성은 기본 권한·umask에 의존하며 LF가 배포 경로의 소유권·ACL을 검증하지 않는다. 구버전 Pi를 함께 쓰지 않는 것도 전제다."
+      ]
+    },
+    "notReviewed": [
+      "실측 디렉터리의 개별 run·journal·동의값 및 실제 어댑터 가격 재산출",
+      "실제 세 OS 프로세스의 경합, 전원 손실·파일시스템별 fsync 복구, 전체 유닛 최종 결과",
+      "캠페인 변경 범위 밖 엔진·모델 실행 환경 전체의 보안 감사"
+    ]
+  }
+}

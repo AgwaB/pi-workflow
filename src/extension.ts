@@ -5395,8 +5395,9 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 			const last = await campaign.runGoalCampaign(running, port, Date.now,
 				(step) => {
 					if (step.kind === "ran" && !runSignal.aborted) emit(ctx, `Campaign ${running.campaignId}: run ${step.index} ${step.status}.`, "info");
-					if (step.kind === "waiting" && !runSignal.aborted) emit(ctx, `Campaign ${running.campaignId}: run ${step.index} waits for its infra-restart ` +
-						`backoff until ${new Date(step.until).toISOString()} (nothing else of this worker to start).`, "info");
+					if (step.kind === "waiting" && !runSignal.aborted) emit(ctx, step.settlement
+						? `Campaign ${running.campaignId}: no new run can start while table settlement for run ${step.index} is incomplete.`
+						: `Campaign ${running.campaignId}: run ${step.index} waits for its infra-restart backoff until ${new Date(step.until).toISOString()} (nothing else of this worker to start).`, "info");
 				});
 			if (runSignal.aborted) return;
 			emit(ctx, campaign.formatGoalCampaignStatus(await running.readLedger()), last.kind === "complete" ? "info" : "warning");

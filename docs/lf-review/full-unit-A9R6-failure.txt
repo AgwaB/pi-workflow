@@ -1,0 +1,15 @@
+304:✖ A9R-6 (engine review R3): two stores backfilling the same stop at once write exactly one table stop (1160.930541ms)
+305-✔ A9R-7 (engine review R4): a release journaled before its successor failed is completed by the next continue (one cell) (1123.497625ms)
+306-✔ A9R-8 (engine review R4): a one-worker stop is never released as a restart (KB/KF), and nothing is journaled (1331.971333ms)
+307-✔ A9R-9 (engine review R5/R7): the worst case comes only from the consented cost estimate; the consent text names the basis (798.59425ms)
+308-✔ A9R-10 (engine review F1): completing a journaled release re-checks the run consent and the same bounded observation (772.610125ms)
+309-✔ A9R-11 (engine review F2): the pending-release tolerance never covers a successor ledger that lost its cell (1236.278167ms)
+310-✔ A9R-12 (engine review F5): a transient verify failure (tamper mark) does not block the later, fully re-verified release (1201.170625ms)
+311-✔ A9R-13 (engine review F6): two continues of one stop in one process: one amendment, one release, one successor (915.393542ms)
+312-✔ A9R-14 (engine review F4): the sealed per-run cap also comes only from the consented cost estimate (86.183708ms)
+313-✔ Ed25519 SSH host keys preserve zero-prefixed public octets (119.372208ms)
+314-✔ authenticated local SSH uses one pinned Unix socket through result and ACK (11.880791ms)
+315-✔ candidate UNKNOWN replay survives authority mutation without changing its receipt (197.978166ms)
+316-✔ invalid envelope identity is rejected before request transmission (4.04425ms)
+--
+full unit (parent, LF 2becec6): 4633 tests / 4625 pass / 1 fail (A9R-6) / 7 skip
