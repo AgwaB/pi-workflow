@@ -46,7 +46,7 @@ export interface GoalCodeToolsTranscriptCheck {
 }
 
 export type GoalCodeToolsCollection =
-  | { readonly status: 'evidence-mismatch' | 'pending' }
+  | { readonly status: 'evidence-mismatch' }
   | { readonly status: 'unscored'; readonly outcome: Exclude<GoalPaidToolOutcome['kind'], 'complete'> }
   | { readonly status: 'collected'; readonly text: string; readonly finalSha256: string; readonly scope: GoalPaidToolScope;
       readonly modelTurns: number; readonly toolSlots: number };
@@ -124,15 +124,18 @@ export interface GoalCodeToolsScoringPlan {
   readonly approvals: readonly { readonly reproSha256: string; readonly decision: 'approved-nonsecurity' | 'out-of-scope' }[];
   readonly finalSha256: string;
 }
+const planKeys = 'schema packetPlanSha256 manifestSha256 answerSchemaSha256 bridgeSha256 buildSha256 imageSha256 rulesSha256 maxAnswerBytes maxFindings maxReproBytes maxExecutions maxWallMs timeoutSeconds approvals finalSha256'.split(' ');
+const exactKeys = (v: object, keys: readonly string[]) => v && Object.keys(v).length === keys.length && keys.every(k => Object.hasOwn(v, k));
 export function goalCodeToolsScoringPlanSha256(p: GoalCodeToolsScoringPlan): string {
-  if (p.schema !== 'goal-code-tools-07h-scoring-v1' || ![p.packetPlanSha256, p.manifestSha256, p.answerSchemaSha256,
+  if (!exactKeys(p, planKeys) || p.schema !== 'goal-code-tools-07h-scoring-v1' || ![p.packetPlanSha256, p.manifestSha256, p.answerSchemaSha256,
     p.bridgeSha256, p.buildSha256, p.imageSha256, p.rulesSha256, p.finalSha256].every(hex)
     || !count(p.maxAnswerBytes, 512 * 1024, 1) || !count(p.maxFindings, 25) || !count(p.maxReproBytes, 16_384, 1)
     || !count(p.maxExecutions, 25 * 3 * 128) || !count(p.maxWallMs, 24 * 60 * 60 * 1000, 1) || !count(p.timeoutSeconds, 20, 1)
     || !Array.isArray(p.approvals) || p.approvals.length > p.maxFindings) throw new Error('07h-scoring-plan');
   let last = '';
   const approvals = p.approvals.map(a => {
-    if (!hex(a.reproSha256) || a.reproSha256 <= last || !['approved-nonsecurity', 'out-of-scope'].includes(a.decision)) throw new Error('07h-scoring-plan');
+    if (!exactKeys(a, ['reproSha256', 'decision']) || !hex(a.reproSha256) || a.reproSha256 <= last
+      || !['approved-nonsecurity', 'out-of-scope'].includes(a.decision)) throw new Error('07h-scoring-plan');
     last = a.reproSha256;
     return [a.reproSha256, a.decision];
   });
@@ -170,7 +173,8 @@ export async function scoreGoalCodeToolsAnswer(pointer: GoalCodeToolsEvidencePoi
   const { finalSha256 } = answer;
   let plan: GoalCodeToolsScoringPlan;
   try {
-    plan = { ...scoringPlan, approvals: scoringPlan.approvals.map(a => ({ ...a })) };
+    if (!Array.isArray(scoringPlan.approvals) || scoringPlan.approvals.length > 25) return { status: 'approval-mismatch' };
+    plan = { ...scoringPlan, approvals: [...scoringPlan.approvals].map(a => ({ ...a })) };
     if (!hex(expectedScoringPlanSha256) || goalCodeToolsScoringPlanSha256(plan) !== expectedScoringPlanSha256
       || plan.bridgeSha256 !== bridge.bridgeSha256 || plan.packetPlanSha256 !== answer.scope.planSha256
       || plan.manifestSha256 !== answer.scope.manifestSha256 || plan.answerSchemaSha256 !== answer.scope.answerSchemaSha256

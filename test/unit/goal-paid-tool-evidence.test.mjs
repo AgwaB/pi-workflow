@@ -83,13 +83,15 @@ function trace(f, options = {}) {
   const stdout = payload('test'), stderr = payload('');
   const result = payload(JSON.stringify({ callId: options.wrongResult ? 'foreign_call' : callId, stdout: 'test' }));
   const stream = (data, extra) => ({ prefix: data.ref, observedBytesAtLeast: data.ref.bytes + extra, complete: extra === 0, truncated: extra > 0 });
-  w.append({ kind: 'tool-end', ...slot, disposition: 'ran', outcome: 'exit', exitCode: 1, signal: null, elapsedMs: 2,
-    stdout: stream(stdout, 900), stderr: stream(stderr, 0), result: result.ref }, [stdout, stderr, result]);
+  w.append({ kind: 'tool-end', ...slot, disposition: 'ran', outcome: options.timeout ? 'timeout' : 'exit',
+    exitCode: options.timeout ? null : 1, signal: null, elapsedMs: 2, stdout: stream(stdout, 900),
+    stderr: { ...stream(stderr, 0), complete: !options.timeout }, result: result.ref }, [stdout, stderr, result]);
+  const cleanup = { kind: 'role-cleanup', frame: 1, role: slot.role, nonce, containerId: digest('b'), disposition: 'confirmed' };
+  if (options.timeout && !options.skipCleanup) w.append(cleanup);
   const final = payload(answerText), finalPosition = position(1, 1);
   modelEnd(request(1, 1, handoffs, [[callId, assistant.data.toString(), result.data.toString()]], false, options.wrongContext ? ' ' : ''),
     { kind: 'text', text: final.ref }, final, [final]);
-  const cleanup = { kind: 'role-cleanup', frame: 1, role: finalPosition.role, nonce, containerId: digest('b'), disposition: 'confirmed' };
-  if (!options.skipCleanup) w.append(cleanup);
+  if (!options.timeout && !options.skipCleanup) w.append(cleanup);
   if (options.skipCleanup) return { cleanup };
   const seal = w.seal({ kind: 'complete' });
   const pointer = { path, scope, sealSha256: seal.sha256, final: { ...finalPosition, text: final.ref }, receipts, cleanup: [cleanup] };
@@ -159,6 +161,31 @@ test('a final text before confirmed role cleanup cannot be sealed complete', t =
   assert.equal(verify(f.path, f.scope).pendingEffect, 'role-cleanup');
   assert.throws(() => f.w.seal({ kind: 'complete' }), /state/);
   assert.throws(() => f.w.seal({ kind: 'uncertain', cause: 'cleanup' }), /state/);
+});
+
+test('a timeout requires confirmed teardown before the next no-tool model turn', t => {
+  const missing = fixture(t);
+  assert.throws(() => trace(missing, { timeout: true, skipCleanup: true }), /state/);
+  assert.equal(verify(missing.path, missing.scope).pendingEffect, 'role-cleanup');
+  const confirmed = fixture(t);
+  const { pointer, codec } = trace(confirmed, { timeout: true });
+  assert.equal(collectGoalCodeToolsAnswer(pointer, codec).status, 'collected');
+});
+
+test('a known malformed response preserves usage and bounded prefix without promoting it', t => {
+  const f = fixture(t, { structure: 'S0' });
+  const ctx = payload('context'), p = f.position(0, 0), prefix = payload('sample prefix'), receipt = payload('settled original receipt');
+  const knownUsage = { ...usage, output: limits.maxOutputTokens + 12 };
+  f.w.append({ kind: 'model-intent', ...p, context: ctx.ref, toolsEnabled: false }, [ctx]);
+  f.w.append({ kind: 'model-end', ...p, disposition: 'known', contextSha256: ctx.ref.sha256, usage: knownUsage,
+    stopReason: 'stop', receipt: receipt.ref, output: { kind: 'format-failure', cause: 'output-cap', response:
+      { prefix: prefix.ref, observedBytesAtLeast: 9000, truncated: true, complete: false } } }, [prefix, receipt]);
+  const seal = f.w.seal({ kind: 'format-failure', cause: 'output-cap' });
+  const checked = verify(f.path, f.scope, seal.sha256);
+  assert.equal(checked.kind, 'sealed');
+  assert.deepEqual(checked.events[1].usage, knownUsage);
+  assert.deepEqual(checked.readBlob(prefix.ref), prefix.data);
+  assert.equal(seal.final, null);
 });
 
 for (const kind of ['same-size blob mutation', 'missing blob', 'missing event', 'missing seal', 'foreign attempt', 'wrong seal hash',
@@ -253,6 +280,7 @@ test('collect → fake existing-07h bridge → gated score; drift, missing appro
       return { resultSha256: digest('e'), executionCount: 9, primary: 0.5, precision: 1 }; } };
   const run = (p, expected = goalCodeToolsScoringPlanSha256(p), impl = bridge) => scoreGoalCodeToolsAnswer(pointer, codec, p, expected, impl);
   assert.equal((await run({ ...plan, imageSha256: digest('d') }, goalCodeToolsScoringPlanSha256(plan))).status, 'approval-mismatch');
+  assert.equal((await run({ ...plan, unsealedOption: true }, goalCodeToolsScoringPlanSha256(plan))).status, 'approval-mismatch');
   assert.equal(extraction, 0);
   const pending = await run({ ...plan, approvals: [] });
   assert.equal(pending.status, 'review-pending');

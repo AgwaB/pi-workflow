@@ -53,7 +53,7 @@ export type GoalPaidToolFormat = 'length' | 'empty-text' | 'tool-envelope' | 'to
 type ModelOutput =
   | { readonly kind: 'text'; readonly text: GoalPaidToolBlob }
   | { readonly kind: 'tool-call'; readonly callId: string; readonly assistant: GoalPaidToolBlob; readonly arguments: GoalPaidToolBlob }
-  | { readonly kind: 'format-failure'; readonly cause: GoalPaidToolFormat; readonly response: GoalPaidToolBlob | null }
+  | { readonly kind: 'format-failure'; readonly cause: GoalPaidToolFormat; readonly response: GoalPaidToolStream | null }
   | { readonly kind: 'provider-refusal' };
 type ModelEnd =
   | { readonly disposition: 'known'; readonly receipt: GoalPaidToolBlob; readonly contextSha256: string;
@@ -178,11 +178,12 @@ function blob(v: GoalPaidToolBlob, cap: number, list: GoalPaidToolBlob[], min = 
   check(v.bytes <= cap && v.bytes >= min, 'cap');
   list.push(v);
 }
-function stream(v: GoalPaidToolStream, cap: number, list: GoalPaidToolBlob[], exited: boolean): void {
+function stream(v: GoalPaidToolStream, cap: number, list: GoalPaidToolBlob[], exited?: boolean): void {
   fields(v, 'prefix observedBytesAtLeast truncated complete');
   blob(v.prefix, cap, list);
   check(num(v.observedBytesAtLeast, Number.MAX_SAFE_INTEGER, v.prefix.bytes) && v.truncated === (v.observedBytesAtLeast > v.prefix.bytes)
-    && v.complete === (exited && !v.truncated));
+    && typeof v.complete === 'boolean' && (!v.complete || !v.truncated)
+    && (exited === undefined || v.complete === (exited && !v.truncated)));
 }
 const POS = 'frame role turn requestId', SLOT = `${POS} slot callId`;
 function refs(e: GoalPaidToolEvent, l: ScienceCodeToolsLimits): GoalPaidToolBlob[] {
@@ -210,8 +211,9 @@ function refs(e: GoalPaidToolEvent, l: ScienceCodeToolsLimits): GoalPaidToolBlob
       blob(e.receipt, META, list, 1);
       check(hex(e.contextSha256) && one(e.stopReason, 'stop', 'toolUse', 'length', 'refusal', 'other'));
       fields(e.usage, 'input output cacheRead cacheWrite');
-      check(Object.values(e.usage).every(n => num(n)) && e.usage.output <= l.maxOutputTokens);
+      check(Object.values(e.usage).every(n => num(n)));
       check(e.output && typeof e.output === 'object');
+      if (e.output.kind === 'text' || e.output.kind === 'tool-call') check(e.usage.output <= l.maxOutputTokens, 'cap');
       switch (e.output.kind) {
         case 'text':
           fields(e.output, 'kind text'); check(e.stopReason === 'stop'); blob(e.output.text, l.maxRoleOutputBytes, list, 1); break;
@@ -221,7 +223,7 @@ function refs(e: GoalPaidToolEvent, l: ScienceCodeToolsLimits): GoalPaidToolBlob
         case 'format-failure':
           fields(e.output, 'kind cause response'); check(format(e.output.cause) && e.stopReason !== 'refusal'
             && (e.stopReason === 'length') === (e.output.cause === 'length'));
-          if (e.output.response !== null) blob(e.output.response, l.maxRoleOutputBytes, list);
+          if (e.output.response !== null) stream(e.output.response, l.maxRoleOutputBytes, list);
           break;
         case 'provider-refusal': fields(e.output, 'kind'); check(e.stopReason === 'refusal'); break;
         default: check(false);
@@ -271,6 +273,7 @@ class Trace {
   command: GoalPaidToolBlob | null = null;
   roleNonce?: string;
   cleanup?: 'confirmed' | 'uncertain';
+  closeBeforeNext = false;
   readonly seenCalls = new Set<string>();
   readonly seenReceipts = new Set<string>();
   readonly seenNonces = new Set<string>();
@@ -284,7 +287,7 @@ class Trace {
     return this.roleNonce && this.cleanup !== 'confirmed' ? 'role-cleanup' : null;
   }
   advance(): void {
-    this.frame++; this.turn = 0; this.phase = 'request'; this.roleNonce = undefined; this.cleanup = undefined;
+    this.frame++; this.turn = 0; this.phase = 'request'; this.roleNonce = undefined; this.cleanup = undefined; this.closeBeforeNext = false;
   }
   apply(e: GoalPaidToolEvent): void {
     const f = this.scope.frames[this.frame];
@@ -299,7 +302,8 @@ class Trace {
     if (this.cleanup === 'uncertain') check(e.kind === 'model-end' || e.kind === 'tool-end', 'state');
     switch (e.kind) {
       case 'model-intent':
-        check(this.phase === 'request' && this.turn <= f.toolSlots && (!e.toolsEnabled || (this.turn < f.toolSlots && !this.cleanup))
+        check(this.phase === 'request' && this.turn <= f.toolSlots && (!this.closeBeforeNext || this.cleanup === 'confirmed')
+          && (!e.toolsEnabled || (this.turn < f.toolSlots && !this.cleanup))
           && f.handoffsFrom.every(r => { const t = this.texts.get(r); return t && t.bytes <= this.scope.limits.maxHandoffBytesPerEdge; }), 'state');
         this.intent = e; this.phase = 'model-terminal'; break;
       case 'model-end':
@@ -338,6 +342,7 @@ class Trace {
         check(this.phase === 'tool-terminal' && e.slot === this.turn && e.callId === this.tool?.callId, 'state');
         if (e.disposition === 'ran' || e.disposition === 'rejected') {
           check((this.command !== null) === (e.disposition === 'ran'), 'state');
+          this.closeBeforeNext = e.disposition === 'ran' && e.outcome !== 'exit';
           if (e.result === null) this.phase = 'halt'; else { this.phase = 'request'; this.turn++; }
         } else {
           this.phase = 'halt';
@@ -357,7 +362,7 @@ class Trace {
       case 'provider-refusal': case 'not-dispatched':
         fields(outcome, 'kind'); check(!pendingEffect && this.failure?.kind === outcome.kind, 'state'); break;
       case 'format-failure':
-        fields(outcome, 'kind'); check(!pendingEffect && format(outcome.cause) && (json(this.failure ?? null) === json(outcome)
+        fields(outcome, 'kind cause'); check(!pendingEffect && format(outcome.cause) && (json(this.failure ?? null) === json(outcome)
           || (!this.failure && this.phase === 'request' && this.frame < this.scope.frames.length && one(outcome.cause, 'context-cap', 'handoff-cap'))), 'state');
         break;
       case 'stopped':
