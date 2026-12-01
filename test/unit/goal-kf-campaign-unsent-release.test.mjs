@@ -281,6 +281,11 @@ test('interrupted release: stale result, pause, resume refusal and stop; v3 refu
   const policy = f.run.tasks.find(task => task.specId === 'goal.main');
   assert.ok(policy.startedAt);
   assert.deepEqual(policy.dependsOn, ['goal.result']);
+  const result = f.run.tasks.find(task => task.specId === 'goal.result');
+  const { readDynamicEvents } = await import(U + 'dynamic-events.js');
+  const events = await readDynamicEvents(f.cwd, f.id);
+  assert.deepEqual(events.map(e => [e.type, e.controllerSpecId, e.payload.taskId]), [['task.generated', 'goal.main', result.specId]]);
+  assert.equal(JSON.parse(readFileSync(join(f.dir, 'tasks', result.taskId, 'result.json'))).failureKind, 'stale');
   const generation = policy.goalRoot.generations[0];
   policy.goalRoot.generations.push({ ...generation, generation: 1 }); f.save();
   assert.equal((await f.check()).ok, false);
@@ -288,6 +293,7 @@ test('interrupted release: stale result, pause, resume refusal and stop; v3 refu
   const observe = f.p.observe;
   f.p.observe = async () => ({ ...interrupted, unsentOnly: true });
   assert.equal((await f.check()).ok, false, 'zero sends are not proof the lane never began');
+  assert.equal(f.journal().some(e => e.type === 'table-stop-release'), false);
   f.p.observe = async () => ({ ...interrupted, orchestrationOnly: true, knownPaidMicros: 1 });
   assert.equal((await f.check()).ok, false);
   f.p.observe = observe;
@@ -450,6 +456,8 @@ test('KI-02: missing, mismatched and extra setup evidence never substitutes for 
     ['incorrect dependency', alter(policy, 'dependsOn', ['goal.$rootPlanner.main'])],
     ['foreign slot', alter(gen, 'slots', { result: 'goal.other' })], ['child reservation', alter(gen, 'children', { child: {} })],
     ['second launch', alter(result.durableLaunchBarrier, 'records', [...result.durableLaunchBarrier.records, {}])],
+    ['damaged launch bootstrap', alter(result.launchBootstrap, 'records', [{}])],
+    ['unrecorded barrier', add('tasks/task-3/.launch-barrier-foreign')],
     ['unexpected task', add('tasks/task-4')], ['paid session', add('goal-native-control/sessions')],
     ['paid text', add('tasks/task-3/goal-paid-text')], ['paid receipt', add('tasks/task-3/goal-paid', dir => writeFileSync(join(dir, '0.json'), '{}'))],
     ['foreign mirror attempt', async () => { const dir = join(mirrorAttempts, 'extra'); mkdirSync(dir); return () => rmSync(dir, { recursive: true }); }],

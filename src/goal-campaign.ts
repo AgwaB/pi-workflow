@@ -3047,7 +3047,8 @@ async function tableStopReleaseCheck(store: GoalCampaignStore, port: Pick<GoalCa
 	if (!owner && !released) return no("only the stopping worker can verify its restart attempt and first release this stop");
 	if (owner) {
 		const own = ledger.runs[run.index! - 1];
-		if (!own || own.status !== "unknown" || own.goalRunId !== run.goalRunId || own.settledCostMicros !== undefined
+		if (!goalCampaignOwns(partition, run.index!) || (await store.readControl()).cancel
+			|| !own || own.status !== "unknown" || own.goalRunId !== run.goalRunId || own.settledCostMicros !== undefined
 			|| attemptOf(own) !== priorRestarts || (run.attempt !== undefined && run.attempt !== priorRestarts)
 			|| !await runRecordIn(store, run.index!, priorRestarts))
 			return no("the stopping worker's ledger or run consent does not match the restart attempt");
@@ -3232,7 +3233,8 @@ async function continuePreStart(cwd: string, plan: GoalCampaignPlan, terms: Goal
 	if (resolve(cwd) !== resolve(cwdOf(previous)) || binding.tableSha256 !== b.tableSha256 || binding.shardListSha256 !== b.shardListSha256 ||
 		canonical(binding.partition ?? null) !== canonical(b.partition ?? null) || canonical(binding.infraRestart) !== canonical(rule) ||
 		canonical(binding.unknownTrials ?? null) !== canonical(b.unknownTrials ?? null) || canonical(binding.unknownBound ?? null) !== canonical(b.unknownBound ?? null) ||
-		binding.stopLineMicros !== b.stopLineMicros || terms.reclassified !== undefined || canonical(terms.preStartRelease ?? null) !== canonical(proof))
+		binding.stopLineMicros !== b.stopLineMicros || terms.reclassified !== undefined || terms.interruptedReleaseStopSeq !== undefined ||
+		terms.restartReleaseStopSeq !== undefined || canonical(terms.preStartRelease ?? null) !== canonical(proof))
 		return refuse("pre-start continuation must consent to this void and keep the sealed rules, table, worker and stop line");
 	const id = `campaign-${plan.tableId}-${bindingSha256.slice(0, 12)}`;
 	await assertNewContinuationId(cwd, id, previous);
@@ -3381,8 +3383,9 @@ export async function continueGoalCampaignAfterTableStop(cwd: string, plan: Goal
 			return refuse("the restart release must continue the same table and worker partition");
 		const interrupted = check.plan.interruptedBeforePaid;
 		const b = previous.consent.binding;
-		if (!interrupted && (canonical(binding.infraRestart) === canonical(b.infraRestart ?? null) || binding.restartReleaseStopSeq !== undefined)
-			&& binding.restartReleaseStopSeq !== check.plan.stopSeq)
+		if (!interrupted && (binding.interruptedReleaseStopSeq !== undefined || binding.preStartRelease !== undefined
+			|| ((canonical(binding.infraRestart) === canonical(b.infraRestart ?? null) || binding.restartReleaseStopSeq !== undefined)
+				&& binding.restartReleaseStopSeq !== check.plan.stopSeq)))
 			return refuse("a same-rule restart continuation must bind this table stop, not reuse the same campaign ID or a prior release");
 		if (interrupted && (resolve(cwd) !== resolve(cwdOf(previous)) || binding.interruptedReleaseStopSeq !== check.plan.stopSeq
 			|| canonical(binding.infraRestart) !== canonical(b.infraRestart) || canonical(binding.unknownTrials ?? null) !== canonical(b.unknownTrials ?? null)
