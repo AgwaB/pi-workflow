@@ -636,12 +636,12 @@ function reserveWorkflowGoalPaidNativeFactory(lifetime: PreparedWorkflowGoalHost
   if (paidPhaseA.has(lifetime)) fail("PAID_ORIGINAL_RESERVATION_UNAVAILABLE_NO_REOPEN");
   paidPhaseA.add(lifetime);
   const context = workflowGoalHostExecutionContext(lifetime);
-  // No phase-A observation or Goal work for a real v2 request in this release.
-  if (context.execution.requestPlan && "kind" in context.execution.requestPlan) fail("PAID_CODE_TOOLS_NO_QUALIFIED_INSTALLED_BINDING");
   if ((context.execution as { mode?: unknown }).mode !== undefined || context.execution.paidApproval !== "required" ||
       !context.allowedEffects.includes("request-benchmark")) fail("PAID_ORIGINAL_ADMISSION_REQUIRED");
   if (context.requestCap === undefined || context.requestCap > PAID_ROOT_REQUEST_LEDGER ||
       context.execution.limits.campaignRequests > PAID_ROOT_REQUEST_LEDGER) fail("PAID_ROOT_LEDGER_CEILING");
+  // No phase-A observation or Goal work for a real v2 request in this release.
+  if (context.execution.requestPlan && "kind" in context.execution.requestPlan) fail("PAID_CODE_TOOLS_NO_QUALIFIED_INSTALLED_BINDING");
   let release: PaidRelease | undefined, phaseBUsed = false, ports: WorkflowGoalPaidFixedPorts | undefined;
   const generations = new Map<number, PaidGeneration>();
   let closing: Promise<void> | undefined, retired = false;
@@ -698,10 +698,11 @@ function reserveWorkflowGoalPaidNativeFactory(lifetime: PreparedWorkflowGoalHost
         // HF: nothing consumed from the whole-Goal Root ledger since staging.
         paidRequestsUnchangedSinceView(entry.requestLedger, workflowGoalHostRequestBudget(lifetime).ceilingSnapshot().used);
         assertGoalExecutionCaptureBinding(capture, lifetime, 0, entry.operationId);
-        const committed = goalExecutionDockerInputs(capture).commitment;
+        const codeToolsPlan = goalExecutionDockerInputs(capture).commitment.codeToolsPlan;
         const next: PaidRelease = Object.freeze({ operationId: request.operationId, requestFingerprint: request.requestFingerprint,
           snapshotHash: goalExecutionCapturedSnapshotHash(goalExecutionCapturedSnapshot(capture)),
-          planHash: committed.codeToolsPlan?.hash ?? committed.requestPlan?.hash ?? null });
+          planHash: goalExecutionDockerInputs(capture).commitment.requestPlan?.hash ?? null,
+          ...(codeToolsPlan ? { planHash: codeToolsPlan.hash } : {}) });
         if (phaseBUsed || (release !== undefined && goalJson(release) !== goalJson(next))) fail("PAID_RELEASE_REPLACED");
         release = next;
       },

@@ -18,9 +18,16 @@ interface OfflineInput extends Pick<CodeToolsRunnerInput, 'binding' | 'ledger' |
   readonly docker: Omit<CodeToolsDockerOptions, 'commandSeconds' | 'controlTimeoutMs'>;
 }
 const launched = new WeakSet<CapturedExecutionInputs>();
+// An unresolved owned object fences that local executor in this process. The
+// production recovery/administrative reset belongs to the durable custody layer.
+const failedLocalEndpoints = new Set<string>();
+const failedMockExecutors = new WeakSet<NonNullable<CodeToolsDockerOptions['spawn']>>();
 
 export async function runWorkflowGoalCodeToolsOffline(input: OfflineInput) {
   const { capture, owner, release, definition, consent } = input;
+  const { endpoint, spawn } = input.docker;
+  const dockerFenced = () => spawn ? failedMockExecutors.has(spawn) : failedLocalEndpoints.has(endpoint);
+  if (dockerFenced()) throw new Error('GOAL_CODE_TOOLS_DOCKER_FENCED');
   assertGoalExecutionCaptureBinding(capture, owner, 0, release.operationId);
   if (launched.has(capture)) throw new Error('GOAL_CODE_TOOLS_NO_REPLAY');
   launched.add(capture);
@@ -42,6 +49,7 @@ export async function runWorkflowGoalCodeToolsOffline(input: OfflineInput) {
   const deadline = Math.min(input.deadline, performance.now() + bound.jobTimeoutMs);
   const live = async () => {
     input.signal.throwIfAborted();
+    if (dockerFenced()) throw new Error('GOAL_CODE_TOOLS_DOCKER_FENCED');
     if (performance.now() >= deadline) throw new Error('GOAL_CODE_TOOLS_DEADLINE');
     await input.mayStart();
     await assertGoalExecutionCaptureCurrent(capture);
@@ -64,9 +72,14 @@ export async function runWorkflowGoalCodeToolsOffline(input: OfflineInput) {
   const broker = await createCodeToolsDockerBroker({ ...input.docker, commandSeconds: CODE_TOOLS_COMMAND_SECONDS, controlTimeoutMs: CODE_TOOLS_CONTROL_MS });
   await live();
   if (!(await broker.supportCheckCodeTools()).ok) throw new Error('GOAL_CODE_TOOLS_DOCKER_SUPPORT');
-  return runReleasedWorkflowGoalCodeTools(plan, { spec, binding: input.binding, scope: goalJson({ snapshot, release, consent: consent.bindingSha256 }),
+  const summary = await runReleasedWorkflowGoalCodeTools(plan, { spec, binding: input.binding, scope: goalJson({ snapshot, release, consent: consent.bindingSha256 }),
     maximumRequests: plan.totals.maxModelTurns, viewedUsed: input.viewedUsed, deadline, signal: input.signal, ledger: input.ledger,
     evidence: input.evidence, mayStart: live,
     openRole: frame => broker.openRole({ trialId: plan.trialId, actor: frame.role, toolSlots: frame.toolSlots,
       input: staged, manifestSha256: plan.task.candidateManifestSha256 }) });
+  if (summary.cleanupUnconfirmed) {
+    if (spawn) failedMockExecutors.add(spawn);
+    else failedLocalEndpoints.add(endpoint);
+  }
+  return summary;
 }

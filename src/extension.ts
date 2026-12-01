@@ -5080,6 +5080,7 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 			throw new Error("Usage: /workflow goal campaign <plan> [--stop-line <usd>] [--worker <k>/<n>]");
 		const partition = workerText ? campaign.goalCampaignPartition(Number(workerText.split("/")[0]), Number(workerText.split("/")[1])) : undefined;
 		const plan = await campaign.readGoalCampaignPlan(resolvePath(ctx.cwd, sub));
+		if (plan.codeTools) throw new Error("Code-tools plans are for offline review only; this command cannot start a run.");
 		stopText ??= (await ctx.ui.input("Stop line in USD (no next run starts once settled cost reaches it)"))?.trim();
 		const stopUsd = Number(String(stopText ?? "").replace(/^\$/u, "").replace(/,/gu, ""));
 		if (!stopText || !Number.isFinite(stopUsd) || stopUsd <= 0) { emit(ctx, "Campaign not started: a stop line is needed.", "info"); return; }

@@ -52,8 +52,8 @@ import { parseGoalNativeScoreDataText } from "./goal-execution-native-score.js";
 import { parseGoalNativeOutputPublication, prepareGoalNativePublicationOutputs } from "./goal-execution-publication.js";
 import { arr, digest, goalHash, id, obj, parse, str } from "./goal-json.js";
 import { captureGoalExecutionInputs, type CapturedExecutionInputs } from "./goal-execution-capture.js";
-import { parseCodeToolsManifest, qualifyCodeToolsDefinition } from "./goal-execution-code-tools-host.js";
-import { compileScienceRequestPlanV1, compileScienceCodeToolsPlanV2, type ScienceCodeToolsPlan, type ScienceRequestPlan, type ScienceRefusal, type ScienceStructure } from "./goal-execution-science-request-plan.js";
+import { parseCodeToolsManifest, qualifyCodeToolsDefinition, sealWorkflowGoalCodeToolsPlan } from "./goal-execution-code-tools-host.js";
+import { compileScienceRequestPlanV1, type ScienceCodeToolsPlan, type ScienceRequestPlan, type ScienceRefusal, type ScienceStructure } from "./goal-execution-science-request-plan.js";
 import type { GoalExecutionRequestPlanDeclaration } from "./goal-execution-policy.js";
 import { createTaskRunRecord, deriveRunStatus, fromProjectPath, queueRunLeaseAfterRelease, readCompiledWorkflow, readJson, readRunRecord, readWorkflowStopIntent, taskDir, toProjectPath, workflowRunDir, type RunLeaseAfterReleaseWait } from "./store.js";
 import { hashDynamicRequest, readDynamicEvents } from "./dynamic-events.js";
@@ -8671,18 +8671,7 @@ export async function captureWorkflowGoalExecutionInputs(handle: PreparedWorkflo
  * number supplies generationsUsed (EN-F7; absent = UNKNOWN, never 0). */
 function sealWorkflowGoalRequestPlan(declared: GoalExecutionRequestPlanDeclaration,
   files: readonly { path: string; bytes: Uint8Array }[], budget: { cap: number; used: number; generationsUsed?: number } | undefined): ScienceRequestPlan | ScienceCodeToolsPlan | ScienceRefusal {
-  if ("kind" in declared) {
-    const { host: _host, goalHeadroomRequests, generationLimit, plannedGenerations, ...spec } = declared;
-    const sources = [];
-    for (const [path, sha256] of [[spec.task.packetPath, spec.task.packetSha256], [spec.task.answerSchemaPath, spec.task.answerSchemaSha256]] as const) {
-      const file = files.find(entry => entry.path === path);
-      if (!file) return Object.freeze({ ok: false as const, code: "source-not-captured", detail: path });
-      sources.push({ path, sha256, bytes: Uint8Array.from(file.bytes) });
-    }
-    return compileScienceCodeToolsPlanV2({ ...spec, sources, budget: { requestLimit: budget?.cap ?? 0,
-      requestsUsed: budget?.used ?? "UNKNOWN", generationsUsed: budget?.generationsUsed ?? "UNKNOWN",
-      goalHeadroomRequests, generationLimit, plannedGenerations } });
-  }
+  if ("kind" in declared) return sealWorkflowGoalCodeToolsPlan(declared, files, budget);
   const sources = [];
   for (const source of declared.sources) {
     const file = files.find(entry => entry.path === source.path);

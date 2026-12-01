@@ -1,11 +1,25 @@
 // Read-only v2 host qualification. Neither reviewed data nor a capture can dispatch a request.
-import { CODE_TOOLS_IMAGE_ID, codeToolsSha256, parseGoalCodeToolsHostSpec } from './goal-execution-code-tools-contract.js';
+import { CODE_TOOLS_IMAGE_ID, parseGoalCodeToolsHostSpec } from './goal-execution-code-tools-contract.js';
 import { codeToolsInputManifestSha256, type CodeToolsInputManifest } from './goal-execution-code-tools-docker.js';
 import { goalExecutionCapturedSnapshot, goalExecutionDockerInputs, type CapturedExecutionInputs } from './goal-execution-capture.js';
-import type { GoalExecutionAuthority } from './goal-execution-policy.js';
+import type { GoalExecutionAuthority, GoalExecutionCodeToolsRequestPlanDeclaration } from './goal-execution-policy.js';
 import type { GoalCampaignNativePlanData } from './goal-execution-native-options.js';
-import { SCIENCE_CODE_TOOLS_REQUEST_CEILING, scienceCodeToolsRoles, type ScienceCodeToolsPlan } from './goal-execution-science-request-plan.js';
+import { SCIENCE_CODE_TOOLS_REQUEST_CEILING, compileScienceCodeToolsPlanV2, scienceCodeToolsRoles, type ScienceCodeToolsPlan, type ScienceRefusal } from './goal-execution-science-request-plan.js';
 import { goalJson } from './goal-json.js';
+
+export function sealWorkflowGoalCodeToolsPlan(declared: GoalExecutionCodeToolsRequestPlanDeclaration,
+  files: readonly { path: string; bytes: Uint8Array }[], budget?: { cap: number; used: number; generationsUsed?: number }): ScienceCodeToolsPlan | ScienceRefusal {
+  const { host: _host, goalHeadroomRequests, generationLimit, plannedGenerations, ...spec } = declared;
+  const sources = [];
+  for (const [path, sha256] of [[spec.task.packetPath, spec.task.packetSha256], [spec.task.answerSchemaPath, spec.task.answerSchemaSha256]] as const) {
+    const file = files.find(entry => entry.path === path);
+    if (!file) return Object.freeze({ ok: false, code: 'source-not-captured', detail: path });
+    sources.push({ path, sha256, bytes: Uint8Array.from(file.bytes) });
+  }
+  return compileScienceCodeToolsPlanV2({ ...spec, sources, budget: { requestLimit: budget?.cap ?? 0,
+    requestsUsed: budget?.used ?? 'UNKNOWN', generationsUsed: budget?.generationsUsed ?? 'UNKNOWN',
+    goalHeadroomRequests, generationLimit, plannedGenerations } });
+}
 
 export function parseCodeToolsManifest(bytes: Uint8Array, expected: string): CodeToolsInputManifest {
   if (bytes.byteLength > 2 * 1024 * 1024) throw new Error('GOAL_CODE_TOOLS_MANIFEST_SIZE');
@@ -22,6 +36,7 @@ export function qualifyCodeToolsDefinition(authority: GoalExecutionAuthority, pl
     || authority.limits.trials !== 1 || authority.limits.jobs !== 1 || authority.limits.campaignConcurrency !== 1
     || authority.limits.memoryMiB !== 512 || authority.limits.pids !== 128 || authority.limits.scratchMiB !== 64
     || plan.limits.maxOutputTokens !== authority.limits.outputTokensPerRequest || decl.goalHeadroomRequests !== plan.budgetCheck.headroom
+    || decl.resultRule !== plan.resultRule || decl.retentionRule !== plan.retentionRule
     || decl.plannedGenerations !== plan.totals.generations || decl.approvalId !== plan.approvalId || decl.structure !== plan.structure
     || ![ [decl.shard, plan.shard], [decl.profile, plan.profile], [decl.task, plan.task], [decl.limits, plan.limits] ].every(([a, b]) => goalJson(a) === goalJson(b)))
     throw new Error('GOAL_CODE_TOOLS_DEFINITION_DRIFT');
@@ -44,7 +59,9 @@ export function qualifyCodeToolsNativePlan(nativePlan: GoalCampaignNativePlanDat
     || cell.requestsPerTrial !== plan.totals.maxModelTurns || cell.toolsPerTrial !== plan.totals.toolSlots
     || cell.tokensPerTrial !== plan.totals.maxModelTurns * (plan.limits.maxContextTokens + plan.limits.maxOutputTokens)
     || cell.agents.length !== plan.frames.length || cell.agents.some((agent, i) => agent.role !== plan.frames[i]!.role || agent.profileId !== p.id
-      || agent.requests !== plan.frames[i]!.maxModelTurns || agent.tools !== plan.frames[i]!.toolSlots)
+      || agent.requests !== plan.frames[i]!.maxModelTurns || agent.tools !== plan.frames[i]!.toolSlots
+      || agent.tokens !== agent.requests * (plan.limits.maxContextTokens + plan.limits.maxOutputTokens)
+      || goalJson(agent.after.map(id => cell.agents.find(a => a.id === id)?.role ?? null)) !== goalJson(plan.frames[i]!.handoffsFrom))
     || campaign.protocol.concurrency !== 1)
     throw new Error('GOAL_CODE_TOOLS_NATIVE_PLAN_DRIFT');
 }
@@ -91,5 +108,3 @@ export function codeToolsVerifyCaptureManifest(capture: CapturedExecutionInputs,
   if (paths.length !== files.size) throw new Error('GOAL_CODE_TOOLS_CAPTURE_CENSUS_DRIFT');
   return paths;
 }
-
-export const codeToolsContextDigest = codeToolsSha256;
