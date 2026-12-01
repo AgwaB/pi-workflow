@@ -11,7 +11,7 @@ import { captureGoalExecutionInputs, goalExecutionCapturedSnapshot, goalExecutio
 import { CODE_TOOLS_IMAGE_ID, CODE_TOOLS_OFFLINE_BINDING, CODE_TOOLS_HELPER_SHA256, CODE_TOOLS_TOOL_SHA256 } from '../../.tmp/unit/goal-execution-code-tools-contract.js';
 import { codeToolsInputManifestSha256 } from '../../.tmp/unit/goal-execution-code-tools-docker.js';
 import { createOfflineCodeToolsBinding, runReleasedWorkflowGoalCodeTools } from '../../.tmp/unit/goal-execution-code-tools-frames.js';
-import { sealWorkflowGoalCodeToolsPlan } from '../../.tmp/unit/goal-execution-code-tools-host.js';
+import { offlineCodeToolsProfileHash, sealWorkflowGoalCodeToolsPlan } from '../../.tmp/unit/goal-execution-code-tools-host.js';
 import { runWorkflowGoalCodeToolsOffline } from '../../.tmp/unit/goal-execution-code-tools-offline.js';
 import { compileScienceCodeToolsShardPlanV2, compileScienceCodeToolsShardTableV2, compileScienceShardTableV1 } from '../../.tmp/unit/goal-execution-science-shard-table.js';
 import { compileScienceRequestPlanV1 } from '../../.tmp/unit/goal-execution-science-request-plan.js';
@@ -149,7 +149,7 @@ async function fixture(t, { structure = 'S0', model, dockerMode, faults = {}, us
     goalDefinition: pin(def), nativePlan: pin(nativeSource), oracleTest: pin(oracle), packet: pin(packet), answerSchema: pin(schema), candidateManifest: pin(manifestSource) }] };
   const planPath = join(root, 'plan.json'); await writeFile(planPath, JSON.stringify(raw));
   const reviewed = await readGoalCampaignPlan(planPath), { bindingSha256 } = goalCampaignBinding(reviewed, terms);
-  const profileHash = goalHash({ profile, host }), candidateHash = 'b'.repeat(64);
+  const profileHash = offlineCodeToolsProfileHash(plan, host), candidateHash = 'b'.repeat(64);
   const capture = await captureGoalExecutionInputs({ root: join(root, 'capture'), owner, ownerId: 'fixture', epoch: 0, operationId,
     expectedCandidateHash: candidateHash, profileHash, writePaths: paths, readPaths: [], files: files.map(({ path, bytes }) => ({ path, bytes, mode: 0o644 })),
     assertSourceCurrent: () => {}, maxBytes: 10000, requestPlan: plan, codeToolsHost: { definitionHash, imageId: CODE_TOOLS_IMAGE_ID, spec: host } });

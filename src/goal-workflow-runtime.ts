@@ -52,7 +52,7 @@ import { parseGoalNativeScoreDataText } from "./goal-execution-native-score.js";
 import { parseGoalNativeOutputPublication, prepareGoalNativePublicationOutputs } from "./goal-execution-publication.js";
 import { arr, digest, goalHash, id, obj, parse, str } from "./goal-json.js";
 import { captureGoalExecutionInputs, type CapturedExecutionInputs } from "./goal-execution-capture.js";
-import { parseCodeToolsManifest, qualifyCodeToolsDefinition, sealWorkflowGoalCodeToolsPlan } from "./goal-execution-code-tools-host.js";
+import { offlineCodeToolsProfileHash, parseCodeToolsManifest, qualifyCodeToolsDefinition, sealWorkflowGoalCodeToolsPlan } from "./goal-execution-code-tools-host.js";
 import { compileScienceRequestPlanV1, type ScienceCodeToolsPlan, type ScienceRequestPlan, type ScienceRefusal, type ScienceStructure } from "./goal-execution-science-request-plan.js";
 import type { GoalExecutionRequestPlanDeclaration } from "./goal-execution-policy.js";
 import { createTaskRunRecord, deriveRunStatus, fromProjectPath, queueRunLeaseAfterRelease, readCompiledWorkflow, readJson, readRunRecord, readWorkflowStopIntent, taskDir, toProjectPath, workflowRunDir, type RunLeaseAfterReleaseWait } from "./store.js";
@@ -8644,6 +8644,7 @@ export async function captureWorkflowGoalExecutionInputs(handle: PreparedWorkflo
       if (!requestPlan.ok) throw new Error(`GOAL_CODE_TOOLS_PLAN_REFUSED:${requestPlan.code}`);
       if (requestPlan.schema !== "science-request-plan-v2") throw new Error("GOAL_CODE_TOOLS_CAPTURE_SCHEMA");
       const spec = qualifyCodeToolsDefinition(context.execution, requestPlan, context.requestCap);
+      if (captured.profileHash !== offlineCodeToolsProfileHash(requestPlan, spec)) throw new Error("GOAL_CODE_TOOLS_PROFILE_DRIFT");
       const manifestBytes = observed.files.find(file => file.path === spec.manifestPath)?.bytes;
       if (!manifestBytes) throw new Error("GOAL_CODE_TOOLS_MANIFEST_MISSING");
       parseCodeToolsManifest(manifestBytes, requestPlan.task.candidateManifestSha256);

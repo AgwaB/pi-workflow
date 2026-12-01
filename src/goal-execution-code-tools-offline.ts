@@ -5,7 +5,7 @@ import { assertGoalExecutionCaptureBinding, assertGoalExecutionCaptureCurrent, g
 import { CODE_TOOLS_COMMAND_SECONDS, CODE_TOOLS_CONTROL_MS, codeToolsSha256 } from './goal-execution-code-tools-contract.js';
 import { createCodeToolsDockerBroker, materializeCodeToolsInput, type CodeToolsDockerOptions } from './goal-execution-code-tools-docker.js';
 import { assertOfflineCodeToolsBinding, runReleasedWorkflowGoalCodeTools, type CodeToolsRunnerInput } from './goal-execution-code-tools-frames.js';
-import { codeToolsPlanBudgetCurrent, codeToolsPlanFromRelease, codeToolsVerifyCaptureManifest, parseCodeToolsManifest,
+import { codeToolsPlanBudgetCurrent, codeToolsPlanFromRelease, codeToolsVerifyCaptureManifest, offlineCodeToolsProfileHash, parseCodeToolsManifest,
   qualifyCodeToolsDefinition, qualifyCodeToolsNativePlan, type CodeToolsRelease } from './goal-execution-code-tools-host.js';
 import { goalJson, goalWorkflowInput } from './goal-json.js';
 import { parseGoalCampaignNativePlan } from './goal-execution-native-options.js';
@@ -40,7 +40,8 @@ export async function runWorkflowGoalCodeToolsOffline(input: OfflineInput) {
     || bound.imageId !== committed.codeToolsPlan.imageId || snapshot.profileHash !== input.profileHash
     || definition.limits.jobTimeoutMs !== bound.jobTimeoutMs) throw new Error('GOAL_CODE_TOOLS_OFFLINE_CONSENT_DRIFT');
   const spec = qualifyCodeToolsDefinition(definition, plan, reviewed.perRunCeiling);
-  if (goalJson(spec) !== goalJson(committed.codeToolsPlan.spec) || goalJson(spec) !== goalJson(bound.host))
+  if (offlineCodeToolsProfileHash(plan, spec) !== snapshot.profileHash
+    || goalJson(spec) !== goalJson(committed.codeToolsPlan.spec) || goalJson(spec) !== goalJson(bound.host))
     throw new Error('GOAL_CODE_TOOLS_HOST_DRIFT');
   assertOfflineCodeToolsBinding(input.binding, { planSha256: plan.planSha256, profile: plan.profile, spec });
   const initial = input.ledger.snapshot();

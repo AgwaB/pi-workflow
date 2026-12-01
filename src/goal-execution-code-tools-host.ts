@@ -5,7 +5,13 @@ import { goalExecutionCapturedSnapshot, goalExecutionDockerInputs, type Captured
 import type { GoalExecutionAuthority, GoalExecutionCodeToolsRequestPlanDeclaration } from './goal-execution-policy.js';
 import type { GoalCampaignNativePlanData } from './goal-execution-native-options.js';
 import { SCIENCE_CODE_TOOLS_REQUEST_CEILING, compileScienceCodeToolsPlanV2, scienceCodeToolsRoles, type ScienceCodeToolsPlan, type ScienceRefusal } from './goal-execution-science-request-plan.js';
-import { goalJson } from './goal-json.js';
+import { goalHash, goalJson } from './goal-json.js';
+
+/** Profile identity for the one exact fixture wire, never a native profile hash. */
+export function offlineCodeToolsProfileHash(plan: Pick<ScienceCodeToolsPlan, 'profile' | 'limits'>,
+  spec: ReturnType<typeof parseGoalCodeToolsHostSpec>): string {
+  return goalHash({ schema: spec.binding, profile: plan.profile, limits: plan.limits, spec });
+}
 
 export function sealWorkflowGoalCodeToolsPlan(declared: GoalExecutionCodeToolsRequestPlanDeclaration,
   files: readonly { path: string; bytes: Uint8Array }[], budget?: { cap: number; used: number; generationsUsed?: number }): ScienceCodeToolsPlan | ScienceRefusal {
@@ -55,6 +61,7 @@ export function qualifyCodeToolsNativePlan(nativePlan: GoalCampaignNativePlanDat
     || need.some(path => !campaign.inputPaths.includes(path)) || campaign.inputPaths.some(path => path.startsWith(candidatePrefix) && !need.includes(path))
     || campaign.profiles.length !== 1 || !p || p.id !== plan.profile.id || p.provider !== plan.profile.provider || p.model !== plan.profile.model || p.effort !== plan.profile.effort
     || nativePlan.modelInputs.length !== 1 || nativePlan.modelInputs[0]?.maxTokens !== plan.limits.maxOutputTokens
+    || nativePlan.declaration.sdkOptions[0]?.temperature.kind !== 'omitted'
     || campaign.cells.length !== 1 || !cell || cell.taskKind !== 'code' || cell.task !== plan.task.id || cell.structure !== plan.structure || cell.repeats !== 1
     || cell.requestsPerTrial !== plan.totals.maxModelTurns || cell.toolsPerTrial !== plan.totals.toolSlots
     || cell.tokensPerTrial !== plan.totals.maxModelTurns * (plan.limits.maxContextTokens + plan.limits.maxOutputTokens)
