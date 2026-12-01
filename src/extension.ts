@@ -5004,7 +5004,7 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 	const commands = await import("./goal-workflow-commands.js");
 	const consentText = await import("./goal-consent-summary.js");
 	const [sub, ...rest] = args.split(/\s+/u).filter(Boolean);
-	if (!sub) throw new Error("Usage: /workflow goal campaign <shard plan .json> [--stop-line <usd>] [--worker <k>/<n>] | resume|continue|pause|cancel <campaign-id> (continue: [--stop-line <usd>])");
+	if (!sub) throw new Error("Usage: /workflow goal campaign <shard plan .json> [--stop-line <usd>] [--worker <k>/<n>] | resume|continue|pause|cancel <campaign-id> (continue: [--stop-line <usd> | --workers <2-8>])");
 	if (!goalProduct) throw new Error("Goal interactive workflow session unavailable.");
 	const signal = workflowUiSignalForCwd(ctx.cwd);
 	if (sub === "pause" || sub === "cancel") {
@@ -5054,15 +5054,19 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 		return true;
 	};
 	// LA-S (owner decision 2026-11-25): `continue <id> --stop-line <usd>` raises the shared stop line with the unknown-trial amendment.
-	let continueStopLineMicros: number | undefined;
+	let continueStopLineMicros: number | undefined, forkWorkers: number | undefined;
 	if (sub === "resume" || sub === "continue") {
+		if (sub === "continue" && rest.length === 3 && rest[1] === "--workers" && /^[0-9]+$/u.test(rest[2]!)) {
+			forkWorkers = campaign.goalCampaignPartition(1, Number(rest[2])).workers;
+			rest.splice(1, 2);
+		}
 		if (sub === "continue" && rest.length === 3 && rest[1] === "--stop-line") {
 			const usd = Number(String(rest[2]).replace(/^\$/u, "").replace(/,/gu, ""));
 			if (!Number.isFinite(usd) || usd <= 0) throw new Error("Usage: /workflow goal campaign continue <campaign-id> [--stop-line <usd>]");
 			continueStopLineMicros = Math.round(usd * 1_000_000);
 			rest.splice(1, 2);
 		}
-		if (rest.length !== 1) throw new Error(`Usage: /workflow goal campaign ${sub} <campaign-id>${sub === "continue" ? " [--stop-line <usd>]" : ""}`);
+		if (rest.length !== 1) throw new Error(`Usage: /workflow goal campaign ${sub} <campaign-id>${sub === "continue" ? " [--stop-line <usd> | --workers <2-8>]" : ""}`);
 		// KD (a5, 2026-11-22): the reopened ledger is re-derived from the runs' own records BEFORE anything else in this command,
 		// and a run's paid cost is priced with the host catalogue (goalHostModelCost). In a fresh Pi that catalogue was only
 		// recorded later, at Goal preparation (goalCampaignLiveTerms), so every paid run read "unknown cost" (one run's worst
@@ -5116,7 +5120,7 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 			...(outcome.orphaned === true && shard ? { orphanPaidFrames: shard.paidFrames } : {}) };
 		// LD: capped by the run's sealed per-run bound (its claim bound = the consent's in-flight bound, else the plan's worst run);
 		// the superseded KQ bound of the same records is kept beside it (a cell recorded under KQ verifies until re-bounded).
-		const runBoundMicros = campaign.goalCampaignSealedRunBoundMicros(store.consent.binding, plan);
+		const runBoundMicros = campaign.goalCampaignSealedRunBoundMicros(await campaign.goalCampaignRunCostBinding(store, runId), plan);
 		const bound = await campaign.goalCampaignStartedUnknownBoundMicros(ctx.cwd, runId, { ...boundInput, ...(runBoundMicros !== undefined ? { runBoundMicros } : {}) });
 		const legacy = await campaign.goalCampaignStartedUnknownBoundMicros(ctx.cwd, runId, { ...boundInput, legacyKq: true });
 		return campaign.goalCampaignBoundedUnknownOutcome(outcome, bound, legacy);
@@ -5139,7 +5143,7 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 			catch { orchestration = null; }
 			const evidence = await campaign.goalCampaignRunPaidUnknownEvidence(ctx.cwd, runId, goalHostModelCost(shard.provider, shard.model));
 			// a9r (engine review R5): the run's worst case only from the cost estimate the consent bound (else unknown cost, stops)
-			const runWorstMicros = campaign.goalCampaignConsentedRunWorstMicros(store.consent.binding, plan);
+			const runWorstMicros = campaign.goalCampaignConsentedRunWorstMicros(await campaign.goalCampaignRunCostBinding(store, runId), plan);
 			if (runWorstMicros === null) return null;
 			return campaign.goalCampaignUnknownRunOutcome({ orchestrationMicros: orchestration, orchestrationWorstMicros: plan.cost.orchestrationWorstRunMicros,
 				evidence, runWorstMicros });
@@ -5163,7 +5167,8 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 			: { known: false, micros: 0, frames: 0 };
 		if (paid.known) return campaign.goalCampaignOutcomeWithPaidCost(outcome, paid, 0); // the worst case is not used
 		// a9r (engine review R5/F9): one run's worst case only from the cost estimate the consent bound, read only when needed; never 0.
-		const worst = campaign.goalCampaignConsentedRunWorstMicros(store.consent.binding, (store.consent.binding.inFlightBoundMicros ?? 0) >= 1 ? null
+		const costBinding = await campaign.goalCampaignRunCostBinding(store, runId);
+		const worst = campaign.goalCampaignConsentedRunWorstMicros(costBinding, (costBinding.inFlightBoundMicros ?? 0) >= 1 ? null
 			: await campaign.readGoalCampaignPlan(store.consent.planPath).catch(() => null));
 		if (worst === null) return { ...outcome, settledCostMicros: null };
 		return campaign.goalCampaignOutcomeWithPaidCost(outcome, paid, worst);
@@ -5265,6 +5270,17 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 			return (await readRunRecord(ctx.cwd, runId)).status === "running";
 		},
 	};
+	if (forkWorkers !== undefined) {
+		const text = await campaign.formatGoalCampaignPartitionFork(store, forkWorkers, port, width);
+		const choice = await (await import("./goal-consent-dialog.js")).showGoalConsentDialog(ctx, "Fork this campaign into workers?", text,
+			[consentText.GOAL_CONSENT_RUN, consentText.GOAL_CONSENT_CANCEL], signal);
+		signal.throwIfAborted();
+		if (choice !== consentText.GOAL_CONSENT_RUN) { emit(ctx, "Campaign not forked.", "info"); return; }
+		const ids = await campaign.forkGoalCampaign(store, forkWorkers, port);
+		emit(ctx, `Campaign ${store.campaignId} retired. In ${ids.length} separate Pi processes in this project, choose Run on each worker's resume dialog:\n` +
+			ids.map((id, i) => `  Worker ${i + 1}/${ids.length}: /workflow goal campaign resume ${id}`).join("\n"), "info");
+		return;
+	}
 	if (sub === "continue") {
 		// KB (parent decision B): sanctioned continuation of the SAME table after a table stop whose cause is orchestration-only
 		// (no paid frame sent). The records are re-derived first; then a NEW consent (Run) under the amended rules (infra-restart v3).
@@ -5343,7 +5359,7 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 		if (resumed !== "resumed") {
 			if (resumed === "over") { emit(ctx, campaign.formatGoalCampaignStatus(await store.readLedger()), "info"); return; }
 			emit(ctx, resumed === "tampered" ? `Campaign ${store.campaignId} stopped: its records were changed outside Pi or do not match the runs.`
-				: resumed === "superseded" ? `Campaign ${store.campaignId} was continued by ${await campaign.goalCampaignSuccessor(store)} and cannot be resumed; resume that one instead.`
+				: resumed === "superseded" ? `Campaign ${store.campaignId} was continued by ${await campaign.goalCampaignSuccessor(store)} and cannot be resumed; resume its successor(s) instead.`
 				: `Campaign ${store.campaignId} not resumed.`, resumed === "declined" ? "info" : "warning");
 			return;
 		}

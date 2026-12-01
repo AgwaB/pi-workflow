@@ -1348,6 +1348,11 @@ export async function acquireWorkflowTopologyLease(
 	);
 }
 
+/** Serialize mutations of a single unpartitioned campaign across Pi processes. */
+export async function acquireGoalCampaignMutationLease(cwd: string, campaignId: string, dir: string): Promise<RunFileLease | undefined> {
+	return acquireFileLeaseInDirectory(cwd, campaignId, "campaign-mutation", dir, 0);
+}
+
 async function acquireFileLeaseInDirectory(
 	cwd: string,
 	runId: string,

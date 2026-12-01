@@ -27,11 +27,11 @@
 // (its own claim and run-consent record). At most perShard restarts per shard and perCampaign per campaign; any other
 // UNKNOWN still stops the campaign. A binding without the rule (older consents) never restarts anything.
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { readFile, readdir, realpath, unlink } from "node:fs/promises";
+import { mkdir, readFile, readdir, realpath, unlink } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { verifyScienceShardTable, type ScienceShardTable } from "./goal-execution-science-shard-table.js";
 import { GOAL_CONSENT_CANCEL, GOAL_CONSENT_CHANGE, GOAL_CONSENT_RUN, formatCostCap, wrapGoalConsentText } from "./goal-consent-summary.js";
-import { isWorkflowRunLeaseLive, syncFileAndDirectory, workflowRunDir, writeJsonAtomicDurable, writeJsonExclusive } from "./store.js";
+import { acquireGoalCampaignMutationLease, isWorkflowRunLeaseLive, syncFileAndDirectory, workflowRunDir, writeJsonAtomicDurable, writeJsonExclusive } from "./store.js";
 import { goalInvocationRequest } from "./goal-workflow-generated-template.js";
 import { collectWorkflowProfileStageSlots, workflowDefinitionFingerprint } from "./execution-profile.js";
 import { describeGoalProviderProvenance, resolveGoalProviderExtension } from "./goal-provider-extension.js";
@@ -212,6 +212,8 @@ export interface GoalCampaignConsentRecord {
 	readonly bindingSha256: string; readonly consentedAt: number; readonly planPath: string;
 	/** IU: a new consent after drift continues this earlier campaign's ledger (same table and shard list only). */
 	readonly continues?: string;
+	/** LF: cannot run until the predecessor's fork transaction commits. */
+	readonly partitionFork?: true;
 }
 export type GoalCampaignDecision =
 	| { readonly kind: "start"; readonly index: number }
@@ -267,6 +269,8 @@ export interface GoalCampaignStore {
 
 const HEX = /^[0-9a-f]{64}$/u;
 const SAFE_ID = /^[a-z0-9][a-z0-9.-]{0,63}$/u;
+const CAMPAIGN_ID = /^campaign-[a-z0-9.-]{1,64}-[0-9a-f]{12}$/u;
+const cwdOf = (store: GoalCampaignStore): string => dirname(dirname(dirname(store.dir)));
 const sha = (text: string | Buffer): string => createHash("sha256").update(text).digest("hex");
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const count = (value: unknown, min = 0): value is number => Number.isSafeInteger(value) && (value as number) >= min;
@@ -749,26 +753,25 @@ export function goalCampaignUnknownTrialCount(entries: readonly { readonly type:
 	return new Set(entries.filter((entry) => (entry.type === "run" || entry.type === "table-stop-release") && entry.status === "unknown-trial")
 		.map((entry) => entry.index)).size;
 }
-async function unknownTrialRoom(store: GoalCampaignStore, ledger: GoalCampaignLedger): Promise<boolean> {
+async function reserveUnknownTrial(store: GoalCampaignStore, ledger: GoalCampaignLedger, run: GoalCampaignRunEntry,
+	outcome: GoalCampaignRunOutcome | null): Promise<boolean> {
 	const rule = store.consent.binding.unknownTrials;
-	if (!rule) return false;
-	if (store.consent.binding.partition === undefined) return ledger.runs.filter((run) => run.status === "unknown-trial").length < rule.max;
-	const journal = await readJournal(journalDirOf(store), store.consent.binding.tableSha256);
-	if (!journal.ok) return false;
-	return goalCampaignUnknownTrialCount(journal.entries) < rule.max;
+	if (!rule || outcome?.status !== "unknown" || !count(outcome.settledCostMicros)) return false;
+	if (!store.consent.binding.partition) return ledger.runs.filter((entry) => entry.status === "unknown-trial").length < rule.max;
+	return typeof run.goalRunId === "string" && await reserveTableSlot(store, "unknown-trial", rule.max, run.goalRunId);
 }
 
 /** JK: the sealed rule admits a restart of this run's shard: the consent has the rule, the run's own records show an
- * orchestration-only failure (UNKNOWN before its paid lane started), no cancel, and both caps still have room. Pure. */
-function infraRestartable(binding: GoalCampaignBinding, ledger: GoalCampaignLedger, run: GoalCampaignRunEntry,
-	outcome: GoalCampaignRunOutcome | null, cancelled: boolean, tableRestarts?: number): boolean {
-	const rule = binding.infraRestart;
+ * orchestration-only failure (UNKNOWN before its paid lane started), no cancel, and both caps still have room. */
+async function reserveInfraRestart(store: GoalCampaignStore, ledger: GoalCampaignLedger, run: GoalCampaignRunEntry,
+	outcome: GoalCampaignRunOutcome | null, cancelled: boolean): Promise<boolean> {
+	const binding = store.consent.binding, rule = binding.infraRestart;
 	if (!rule || cancelled || !outcome || outcome.status !== "unknown" || typeof run.goalRunId !== "string") return false;
 	// JV-C3: v2 also admits a run whose every failed paid frame is provably unbilled (its goal-paid-unknown evidence).
 	if (outcome.orchestrationOnly !== true && !(v2plus(rule) && outcome.paidUnbilled === true) && !(v4(rule) && outcome.unsentOnly === true)) return false;
 	if (attemptOf(run) >= rule.perShard) return false;
 	// JP: with a worker partition the campaign cap is counted TABLE-WIDE (every worker's infra-failed runs in the journal).
-	if (binding.partition !== undefined) return count(tableRestarts) && tableRestarts < rule.perCampaign;
+	if (binding.partition !== undefined) return await reserveTableSlot(store, "restart", rule.perCampaign, run.goalRunId);
 	return ledger.runs.reduce((total, entry) => total + attemptOf(entry), 0) < rule.perCampaign;
 }
 
@@ -842,6 +845,8 @@ async function stopWith(store: GoalCampaignStore, fallback: GoalCampaignLedger |
 	let ledger = (trusted ? JSON.parse(trusted) : fallback) as GoalCampaignLedger | null;
 	if (!ledger && reason === "superseded") { try { ledger = await readRawLedger(store); } catch { ledger = null; } }
 	const stop = { kind: "stopped", reason } as const;
+	// LF owns the source ledger write; a denied resume must not race fork retirement.
+	if (reason === "superseded" && await readForkMarker(store.dir, store.campaignId).catch(() => null)) return stop;
 	if (!ledger) return stop;
 	if (ledger.state === "stopped" && ledger.stopReason === reason) { trustedLedger.set(store, canonical(ledger)); return stop; }
 	ledger.state = "stopped"; ledger.stopReason = reason; ledger.updatedAt = now();
@@ -856,8 +861,10 @@ async function stopWith(store: GoalCampaignStore, fallback: GoalCampaignLedger |
 // ledger is at least as far as the journal (ledger ⊇ journal); a ledger that lacks what the journal says was rolled back.
 export interface GoalCampaignJournalEntry {
 	readonly schema: "goal-campaign-journal-v1"; readonly tableSha256: string; readonly seq: number; readonly prevSha256: string;
-	readonly at: number; readonly type: "claim" | "release" | "run" | "retire" | "table-stop" | "rules-amendment" | "table-stop-release";
+	readonly at: number; readonly type: "claim" | "release" | "run" | "retire" | "fork" | "table-stop" | "rules-amendment" | "table-stop-release";
 	readonly campaignId: string; readonly index?: number;
+	/** LF: atomic commit with the complete ordered set of successors. */
+	readonly fork?: GoalCampaignForkMarker;
 	/** KB: an infra-failed (or released) run's sealed backoff end. */
 	readonly notBefore?: number;
 	/** KB rules-amendment: the restart rule before and after (canonical digests and bodies) and why. */
@@ -877,6 +884,7 @@ export interface GoalCampaignJournalEntry {
 }
 type GoalCampaignJournalBody = Omit<GoalCampaignJournalEntry, "schema" | "tableSha256" | "seq" | "prevSha256" | "at">;
 const JOURNAL_ENTRY = /^[0-9]{8}\.json$/u;
+const journalEntryPath = (dir: string, seq: number): string => join(dir, "entries", `${String(seq).padStart(8, "0")}.json`);
 /** KP: a table-stop-release that records its stopping run as an unknown-trial cell (not a restart): for the run views it is
  * that run's final entry (status unknown-trial, bounded cost). */
 const reclassifies = (entry: GoalCampaignJournalEntry): boolean => entry.type === "table-stop-release" && entry.status === "unknown-trial";
@@ -919,7 +927,7 @@ async function appendJournal(store: GoalCampaignStore, body: GoalCampaignJournal
 		const last = journal.entries.at(-1);
 		const entry: GoalCampaignJournalEntry = { schema: "goal-campaign-journal-v1", tableSha256, seq: journal.entries.length,
 			prevSha256: last ? sha(canonical(last)) : journalGenesis(tableSha256), at: now, ...body };
-		const file = join(dir, "entries", `${String(entry.seq).padStart(8, "0")}.json`);
+		const file = journalEntryPath(dir, entry.seq);
 		// a9r (engine review F6): the caller gets the entry IT wrote (never "the last entry" read again later)
 		if (await writeJsonExclusive(file, entry)) { await syncFileAndDirectory(file); return entry; }
 	}
@@ -939,7 +947,8 @@ async function claimShard(store: GoalCampaignStore, index: number, now: number, 
 async function retiredBy(store: GoalCampaignStore): Promise<string | null> {
 	try {
 		const marker: unknown = JSON.parse(await readFile(join(store.dir, "retired.json"), "utf8"));
-		return isRecord(marker) && typeof marker.successor === "string" ? marker.successor : "an unreadable successor";
+		if (isRecord(marker) && typeof marker.successor === "string") return marker.successor;
+		return isForkMarker(marker, store.campaignId) ? marker.successors.join(", ") : "an unreadable successor";
 	} catch (error) {
 		return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : "an unreadable successor";
 	}
@@ -950,7 +959,9 @@ export async function goalCampaignSuccessor(store: GoalCampaignStore): Promise<s
 	const marker = await retiredBy(store);
 	if (marker !== null) return marker;
 	const journal = await readJournal(journalDirOf(store), store.consent.binding.tableSha256);
-	return journal.entries.find((entry) => entry.type === "retire" && entry.campaignId === store.campaignId)?.successor ?? null;
+	const retirement = journal.entries.find((entry) => (entry.type === "retire" || entry.type === "fork") && entry.campaignId === store.campaignId);
+	if (retirement?.type === "fork") return isForkMarker(retirement.fork, store.campaignId) ? retirement.fork.successors.join(", ") : "an unreadable successor";
+	return retirement?.successor ?? null;
 }
 
 /** Campaign ids of this campaign and every campaign it continues (its lineage). */
@@ -1230,7 +1241,13 @@ const SETTLED: ReadonlySet<GoalCampaignRunStatus> = new Set(["achieved", "not-ac
 export async function verifyGoalCampaignLedger(store: GoalCampaignStore, port: Pick<GoalCampaignRunPort, "observe">,
 	now: () => number = Date.now): Promise<{ readonly kind: "verified"; readonly ledger: GoalCampaignLedger }
 		| { readonly kind: "stopped"; readonly reason: "tampered" | "superseded" }> {
+	await assertPartitionForkCommitted(store);
 	if (await goalCampaignSuccessor(store) !== null) return await stopWith(store, null, now, "superseded");
+	return await verifyLedgerRecords(store, port, now);
+}
+
+async function verifyLedgerRecords(store: GoalCampaignStore, port: Pick<GoalCampaignRunPort, "observe">, now: () => number):
+	ReturnType<typeof verifyGoalCampaignLedger> {
 	const ledger = await readRawLedger(store);
 	const binding = store.consent.binding;
 	let problem: string | null = null;
@@ -1300,12 +1317,35 @@ export async function verifyGoalCampaignLedger(store: GoalCampaignStore, port: P
 	return { kind: "verified", ledger };
 }
 
-/** JP: infra-failed runs of the whole table (every worker), for the table-wide restart cap; undefined without a partition. */
-async function tableRestarts(store: GoalCampaignStore): Promise<number | undefined> {
-	if (store.consent.binding.partition === undefined) return undefined;
-	const journal = await readJournal(journalDirOf(store), store.consent.binding.tableSha256);
-	if (!journal.ok) tamper("the campaign journal of this table was changed outside Pi");
-	return journal.entries.filter((entry) => (entry.type === "run" && entry.status === "infra-failed") || (entry.type === "table-stop-release" && !reclassifies(entry))).length;
+/** C3: reserve a table ordinal BEFORE writing a cell/restart. Journal-only history occupies initial ordinals;
+ * entries with a reservation already occupy their slot (never add the journal count to the slot count).
+ * Every contender for an ordinal uses the same exclusive link; a crash may burn room but never manufactures it. */
+async function reserveTableSlot(store: GoalCampaignStore, kind: "unknown-trial" | "restart", max: number, goalRunId: string): Promise<boolean> {
+	const dir = journalDirOf(store), tableSha256 = store.consent.binding.tableSha256;
+	const journal = await readJournal(dir, tableSha256);
+	if (!journal.ok) return tamper("the campaign journal of this table was changed outside Pi");
+	const used = kind === "unknown-trial" ? goalCampaignUnknownTrialCount(journal.entries)
+		: journal.entries.filter((e) => (e.type === "run" && e.status === "infra-failed") || (e.type === "table-stop-release" && !reclassifies(e))).length;
+	for (let n = 1; n <= max; n++) {
+		const file = join(dir, "slots", `${kind}-${n}.json`);
+		if (n > used && await writeJsonExclusive(file, { schema: "goal-campaign-table-slot-v1", tableSha256, kind, n, goalRunId })) {
+			await syncFileAndDirectory(file);
+			await syncFileAndDirectory(dirname(file));
+			return true;
+		}
+		// A reservation belongs to the run (including a retry of a sanctioned release), not to the caller.
+		try {
+			const slot: unknown = JSON.parse(await readFile(file, "utf8"));
+			if (!isRecord(slot) || slot.schema !== "goal-campaign-table-slot-v1" || slot.tableSha256 !== tableSha256 || slot.kind !== kind
+				|| slot.n !== n || typeof slot.goalRunId !== "string") return tamper("table quota slot damaged");
+			if (slot.goalRunId === goalRunId) {
+				await syncFileAndDirectory(file);
+				await syncFileAndDirectory(dirname(file));
+				return true;
+			}
+		} catch (error) { if (n > used || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+	}
+	return false;
 }
 
 /** JP: the start check of a worker (null = may start). Not atomic across workers: each worker has at most one run going, so
@@ -1328,10 +1368,10 @@ async function sharedStartCheck(store: GoalCampaignStore, ledger: GoalCampaignLe
 
 /** One durable campaign step. The ledger is written BEFORE a run starts (a crash then reads as UNKNOWN, never a retry). */
 export async function stepGoalCampaign(store: GoalCampaignStore, port: GoalCampaignRunPort, now: () => number = Date.now): Promise<GoalCampaignStepResult> {
-	return await withStepLock(store, async () => {
+	return await withStepLock(store, async (releaseMutation) => {
 		// IZ (review N8): a tamper found while writing (CAS, journal) stops the campaign instead of escaping as a command error.
 		let result: GoalCampaignStepResult;
-		try { result = await stepLocked(store, port, now); }
+		try { result = await stepLocked(store, port, now, releaseMutation); }
 		catch (error) { if (error instanceof GoalCampaignTamperError) result = await stopTampered(store, null, now); else throw error; }
 		// JP: UNKNOWN / drift / tamper / ... in this worker stops every worker of the table from starting new runs.
 		await propagateTableStop(store, result, now);
@@ -1339,16 +1379,24 @@ export async function stepGoalCampaign(store: GoalCampaignStore, port: GoalCampa
 	});
 }
 
-async function withStepLock<T>(store: GoalCampaignStore, fn: () => Promise<T>): Promise<T> {
+async function withStepLock<T>(store: GoalCampaignStore, fn: (releaseMutation: () => Promise<void>) => Promise<T>): Promise<T> {
 	const previous = stepLocks.get(store) ?? Promise.resolve();
 	let release!: () => void;
 	const mine = new Promise<void>((resolve) => { release = resolve; });
 	stepLocks.set(store, previous.then(() => mine, () => mine));
 	await previous.catch(() => undefined);
-	try { return await fn(); } finally { release(); }
+	try {
+		if (store.consent.binding.partition) return await fn(async () => {});
+		// LF: a different process cannot start the paused source, continue it, or snapshot it for a fork at the same time.
+		const lease = await acquireGoalCampaignMutationLease(cwdOf(store), store.campaignId, store.dir);
+		if (!lease) return refuse(`campaign ${store.campaignId} is being changed by another Pi; retry when it is idle`);
+		try { return await fn(lease.release); } finally { await lease.release(); }
+	} finally { release(); }
 }
 
-async function stepLocked(store: GoalCampaignStore, port: GoalCampaignRunPort, now: () => number): Promise<GoalCampaignStepResult> {
+async function stepLocked(store: GoalCampaignStore, port: GoalCampaignRunPort, now: () => number,
+	releaseMutation: () => Promise<void>): Promise<GoalCampaignStepResult> {
+	await assertPartitionForkCommitted(store);
 	// IZ-N1: a campaign a continuation replaced never steps again (checked under the step lock, before anything else).
 	if (await goalCampaignSuccessor(store) !== null) return await stopWith(store, null, now, "superseded");
 	if (!trustedLedger.has(store)) {
@@ -1366,6 +1414,8 @@ async function stepLocked(store: GoalCampaignStore, port: GoalCampaignRunPort, n
 		try { live = await port.currentBindingSha256(); } catch { live = null; }
 	}
 	const decision = decideGoalCampaignStep(ledger, live, control, now());
+	if (store.consent.partitionFork && !liveConsent.has(store) && (decision.kind === "start" || decision.kind === "resume-run"))
+		return refuse("partition fork worker needs Run consent on resume in this process");
 	// KB (v3): nothing startable yet (a restarted trial waits for its backoff): the ledger is unchanged; the runner waits.
 	if (decision.kind === "waiting") return decision;
 	const run = "index" in decision ? ledger.runs[decision.index - 1]! : undefined;
@@ -1373,11 +1423,11 @@ async function stepLocked(store: GoalCampaignStore, port: GoalCampaignRunPort, n
 		// Restart (or a lost wait): only the recorded Goal run may be observed; nothing is started again.
 		let outcome: GoalCampaignRunOutcome | null = null;
 		if (run.status === "running" && run.goalRunId) { try { outcome = await port.observe(run.goalRunId); } catch { outcome = null; } }
-		if (infraRestartable(store.consent.binding, ledger, run, outcome, control.cancel, await tableRestarts(store))) {
+		if (await reserveInfraRestart(store, ledger, run, outcome, control.cancel)) {
 			await recordInfraFailed(store, ledger, run, now, outcome);
 			return { kind: "ran", index: run.index, status: "infra-failed" };
 		}
-		settle(ledger, run, outcome, now(), ceiling, await unknownTrialRoom(store, ledger));
+		settle(ledger, run, outcome, now(), ceiling, await reserveUnknownTrial(store, ledger, run, outcome));
 		const after = decideGoalCampaignStep(ledger, live ?? ledger.bindingSha256, control, now());
 		if (after.kind === "stopped" || after.kind === "paused") finish(ledger, after);
 		else if (run.status === "paused") ledger.state = "paused";
@@ -1398,6 +1448,7 @@ async function stepLocked(store: GoalCampaignStore, port: GoalCampaignRunPort, n
 		}
 		run.status = "running"; ledger.updatedAt = now(); await store.writeLedger(ledger);
 		await journalRun(store, run, now());
+		await releaseMutation(); // a durable running entry is not forkable; do not lock out observation
 		return await waitRun(store, port, ledger, run, now);
 	}
 	if (decision.kind === "start" && run) {
@@ -1451,6 +1502,9 @@ async function stepLocked(store: GoalCampaignStore, port: GoalCampaignRunPort, n
 			await journalRun(store, run, now());
 			return stop;
 		}
+		// The durable "starting" entry already excludes this source from a fork. Release before publishing
+		// "running" so an independently reopened store can observe it as soon as it sees the Goal run id.
+		await releaseMutation();
 		run.goalRunId = goalRunId; run.status = "running"; ledger.updatedAt = now();
 		await store.writeLedger(ledger);
 		await journalRun(store, run, now());
@@ -1490,11 +1544,11 @@ async function waitRun(store: GoalCampaignStore, port: GoalCampaignRunPort, ledg
 	// IX-L4: a cancel during the run is reported as cancelled (the run keeps its own honest status, e.g. UNKNOWN usage).
 	const cancelled = (await store.readControl()).cancel;
 	// JK: the sealed infra-restart rule (orchestration-only failure, no paid frame) puts the same shard back for one fresh run.
-	if (infraRestartable(store.consent.binding, ledger, run, outcome, cancelled, await tableRestarts(store))) {
+	if (await reserveInfraRestart(store, ledger, run, outcome, cancelled)) {
 		await recordInfraFailed(store, ledger, run, now, outcome);
 		return { kind: "ran", index: run.index, status: "infra-failed" };
 	}
-	settle(ledger, run, outcome, now(), store.consent.binding.perRunCeiling, await unknownTrialRoom(store, ledger));
+	settle(ledger, run, outcome, now(), store.consent.binding.perRunCeiling, await reserveUnknownTrial(store, ledger, run, outcome));
 	const reason: GoalCampaignStopReason | undefined = cancelled ? "cancelled" : STOPPING[run.status];
 	if (reason) finish(ledger, { kind: "stopped", reason });
 	else if (run.status === "paused") ledger.state = "paused";
@@ -1533,7 +1587,7 @@ export function formatGoalCampaignStatus(ledger: GoalCampaignLedger, _now?: numb
 }
 
 function campaignDir(cwd: string, campaignId: string): string {
-	if (!/^campaign-[a-z0-9.-]{1,64}-[0-9a-f]{12}$/u.test(campaignId)) refuse("campaign id invalid");
+	if (!CAMPAIGN_ID.test(campaignId)) refuse("campaign id invalid");
 	return join(resolve(cwd), ".pi", "workflow-campaigns", campaignId);
 }
 
@@ -1605,8 +1659,9 @@ async function createLocked(cwd: string, plan: GoalCampaignPlan, terms: GoalCamp
 	const { binding, bindingSha256 } = goalCampaignBinding(plan, terms);
 	let carried: GoalCampaignLedger | undefined;
 	if (previous) {
+		await assertPartitionForkCommitted(previous);
 		const successor = await goalCampaignSuccessor(previous);
-		if (successor !== null) refuse(`campaign ${previous.campaignId} was already continued by ${successor}; resume that one instead`);
+		if (successor !== null) refuse(`campaign ${previous.campaignId} was already continued by ${successor}; resume its successor(s) instead`);
 		// Only a campaign paused by drift (or stopped by drift) continues, on the SAME table and shard list. Runs that ended
 		// UNKNOWN / infrastructure / interrupted are final: the campaign stays stopped; nothing is re-run.
 		// IX-M3: the carried ledger must be one this module wrote or re-derived (verifyGoalCampaignLedger), never raw disk.
@@ -1681,6 +1736,182 @@ async function createLocked(cwd: string, plan: GoalCampaignPlan, terms: GoalCamp
 	return store;
 }
 
+interface GoalCampaignForkMarker {
+	readonly schema: "goal-campaign-retired-v2";
+	readonly campaignId: string;
+	readonly bindingSha256: string;
+	readonly successors: readonly string[];
+	readonly snapshotSha256: string;
+	readonly retiredAt: number;
+}
+
+function isForkMarker(raw: unknown, campaignId: string): raw is GoalCampaignForkMarker {
+	return isRecord(raw) && raw.schema === "goal-campaign-retired-v2" && raw.campaignId === campaignId
+		&& Array.isArray(raw.successors) && raw.successors.length >= 2 && raw.successors.length <= GOAL_CAMPAIGN_MAX_WORKERS
+		&& new Set(raw.successors).size === raw.successors.length && raw.successors.every((id) => typeof id === "string" && CAMPAIGN_ID.test(id))
+		&& typeof raw.bindingSha256 === "string" && HEX.test(raw.bindingSha256)
+		&& typeof raw.snapshotSha256 === "string" && HEX.test(raw.snapshotSha256) && count(raw.retiredAt);
+}
+
+async function readForkMarker(dir: string, campaignId: string): Promise<GoalCampaignForkMarker | null> {
+	try {
+		const raw: unknown = JSON.parse(await readFile(join(dir, "retired.json"), "utf8"));
+		return isForkMarker(raw, campaignId) ? raw : null;
+	} catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+}
+
+const committedForkWorkers = new WeakSet<GoalCampaignStore>();
+async function assertPartitionForkCommitted(store: GoalCampaignStore): Promise<void> {
+	if (!store.consent.partitionFork || committedForkWorkers.has(store)) return;
+	const parent = store.consent.continues!, part = store.consent.binding.partition;
+	if (!part || !parent) return refuse("partition fork worker consent damaged");
+	const dir = campaignDir(cwdOf(store), parent), marker = await readForkMarker(dir, parent);
+	const journal = await readJournal(journalDirOf(store), store.consent.binding.tableSha256);
+	const commit = journal.entries.find((entry) => entry.type === "fork" && entry.campaignId === parent);
+	if (!marker || !journal.ok || !commit || canonical(commit.fork) !== canonical(marker)
+		|| marker.successors.length !== part.workers || marker.successors[part.worker - 1] !== store.campaignId)
+		return refuse(`partition fork from ${parent} has not committed; retry continue on the source with the same --workers`);
+	// The journal link is visible before fsync, including to a different Pi process opening this worker.
+	await syncFileAndDirectory(journalEntryPath(journalDirOf(store), commit.seq));
+	committedForkWorkers.add(store);
+}
+
+const forkSnapshot = (ledger: GoalCampaignLedger): string => sha(canonical({ runs: ledger.runs, settledCostMicros: ledger.settledCostMicros,
+	expectedRunMs: ledger.expectedRunMs }));
+
+const forkCostBases = new WeakMap<GoalCampaignStore, Promise<{ binding: GoalCampaignBinding; ids: Set<string> } | null>>();
+/** An inherited run was not admitted under the worker's rounded in-flight bound. Price/verify it at the source's bound. */
+export async function goalCampaignRunCostBinding(store: GoalCampaignStore, goalRunId: string): Promise<GoalCampaignBinding> {
+	const b = store.consent.binding;
+	if (!b.partition) return b;
+	let basis = forkCostBases.get(store);
+	if (!basis) {
+		basis = (async () => {
+			const chain = [store.consent, ...await consentChain(store)];
+			const fork = chain.findIndex((consent) => consent.partitionFork === true);
+			if (fork < 0) return null;
+			const source = chain[fork + 1] ?? refuse("partition fork source consent missing");
+			const parent = storeFor(campaignDir(cwdOf(store), source.campaignId), source, store.shards);
+			const ledger = await readRawLedger(parent);
+			return { binding: source.binding, ids: new Set(ledger.runs.flatMap((run) =>
+				[...(run.goalRunId ? [run.goalRunId] : []), ...(run.restarts ?? []).map((restart) => restart.goalRunId)])) };
+		})();
+		forkCostBases.set(store, basis);
+	}
+	const inherited = await basis;
+	return inherited?.ids.has(goalRunId) ? inherited.binding : b;
+}
+
+async function partitionForkPlan(store: GoalCampaignStore, workers: number, port: Pick<GoalCampaignRunPort, "observe">, now: () => number) {
+	goalCampaignPartition(1, workers);
+	const b = store.consent.binding;
+	if (b.partition || goalCampaignConcurrency(b) !== 1) return refuse("partition fork requires an unpartitioned, one-run-at-a-time source");
+	const plan = await readGoalCampaignPlan(store.consent.planPath);
+	// A KP release is a historical event, not another reclassification in each worker's new consent.
+	const { reclassified: _historical, ...base } = b;
+	const bindings = Array.from({ length: workers }, (_, i) => {
+		const terms = { ...base, partition: goalCampaignPartition(i + 1, workers) };
+		const next = goalCampaignBinding(plan, terms);
+		if (canonical(next.binding) !== canonical({ ...base, ...goalCampaignPartitionBinding(plan, terms) }))
+			return refuse("the source's sealed plan, cost or rules have changed");
+		return { ...next, partition: terms.partition, campaignId: `campaign-${plan.tableId}-${next.bindingSha256.slice(0, 12)}` };
+	});
+	const successors = bindings.map((worker) => worker.campaignId);
+	const marker = await readForkMarker(store.dir, store.campaignId);
+	const journal = await readJournal(journalDirOf(store), b.tableSha256);
+	if (!journal.ok) return refuse("the campaign journal of this table is damaged");
+	const commit = journal.entries.find((entry) => entry.type === "fork" && entry.campaignId === store.campaignId);
+	if (marker) {
+		if (marker.bindingSha256 !== store.consent.bindingSha256 || canonical(marker.successors) !== canonical(successors))
+			return refuse(`a partition fork is already recorded for ${marker.successors.length} workers; retry with that count`);
+		if (commit) {
+			if (canonical(commit.fork) !== canonical(marker)) return refuse("partition fork marker differs from its journal commit");
+			return { plan, bindings, marker, ledger: null, commit };
+		}
+	} else if (commit || await goalCampaignSuccessor(store) !== null) return refuse("the source campaign was already continued");
+	const verified = await verifyLedgerRecords(store, port, now);
+	if (verified.kind !== "verified") return refuse(`the source ledger cannot fork: ${verified.reason}`);
+	const ledger = verified.ledger;
+	if (!(ledger.state === "paused" || (marker && ledger.state === "stopped" && ledger.stopReason === "superseded"))
+		|| ledger.runs.some((run) => run.status !== "pending" && run.status !== "unknown-trial" && !SETTLED.has(run.status)))
+		return refuse("partition fork requires a paused source with no unresolved run");
+	if (!marker && (await store.readControl()).cancel) return refuse("the source campaign was cancelled");
+	const lineage = lineageOf(store, await consentChain(store));
+	const view = goalCampaignTableViewOf(true, journal.entries, 0);
+	if (view.tableStop || view.inFlight.length || view.unknownCostRuns || view.campaigns.some((id) => !lineage.has(id))
+		|| view.done !== ledger.runs.filter((run) => run.status !== "pending").length
+		|| view.restarts !== ledger.runs.reduce((sum, run) => sum + attemptOf(run), 0)
+		|| goalCampaignUnknownTrialCount(journal.entries) !== ledger.runs.filter((run) => run.status === "unknown-trial").length
+		|| view.settledCostMicros !== ledger.settledCostMicros)
+		return refuse("the table journal is not a fully settled account of the source lineage");
+	if (marker && marker.snapshotSha256 !== forkSnapshot(ledger)) return refuse("the source ledger changed after partition fork intent");
+	// Refuse a collision with a pre-existing JP campaign before retiring H. A collision during publication also fails closed.
+	if (!marker) for (const id of successors) {
+		try { await readFile(join(campaignDir(cwdOf(store), id), "consent.json")); }
+		catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
+		return refuse(`worker campaign ${id} already exists`);
+	}
+	return { plan, bindings, ledger, commit: null, marker: marker ?? { schema: "goal-campaign-retired-v2" as const,
+		campaignId: store.campaignId, bindingSha256: store.consent.bindingSha256, successors, snapshotSha256: forkSnapshot(ledger), retiredAt: now() } };
+}
+
+export async function formatGoalCampaignPartitionFork(store: GoalCampaignStore, workers: number, port: Pick<GoalCampaignRunPort, "observe">,
+	width = 100): Promise<string> {
+	const { bindings, ledger } = await withStepLock(store, () => partitionForkPlan(store, workers, port, Date.now));
+	const b = store.consent.binding, bound = bindings[0]!.binding.inFlightBoundMicros!;
+	return [
+		`  Fork ${store.campaignId} into ${workers} disjoint workers (one run per separate Pi process). The source is permanently retired.`,
+		...bindings.map(({ partition, campaignId }) => `    • Worker ${partition.worker}/${workers}: ${campaignId}; shard positions ${partition.worker}, ${partition.worker + workers}, … (stride ${workers}).`),
+		`    • Shared stop line ${formatCostCap(b.stopLineMicros)}; in-flight bound ${formatCostCap(bound)} per worker, ${formatCostCap(workers * bound)} total. ` +
+			`Each run at most ${b.perRunCeiling} requests.`,
+		`    • The unknown-trial and restart rules are unchanged: ${b.unknownTrials ? `K = ${b.unknownTrials.max} per table` : "no unknown-trial cells"}; ` +
+			`${b.infraRestart ? `up to ${b.infraRestart.perShard} restarts per shard and ${b.infraRestart.perCampaign} across the table (sealed backoff unchanged)` : "no restarts"}.`,
+		...(ledger ? [`    • Every worker inherits the completed runs, empty cells, and ${formatCostCap(ledger.settledCostMicros)} settled cost; counted only once for the table.`] : []),
+		"    • Timing metrics are not comparable with the earlier serial segment because workers run concurrently.",
+		"    • This consent creates workers only. Each needs its own Run consent on resume; nothing starts here.",
+	].flatMap((line) => indentWrap(line, width)).join("\n");
+}
+
+async function publishForkFile(path: string, body: unknown): Promise<void> {
+	if (!await writeJsonExclusive(path, body) && canonical(JSON.parse(await readFile(path, "utf8"))) !== canonical(body))
+		return refuse(`existing partition fork file differs: ${path}`);
+	await syncFileAndDirectory(path);
+}
+
+/** LF: after fork consent. The intent fences the source first; the journal commit enables all workers at once. */
+export async function forkGoalCampaign(store: GoalCampaignStore, workers: number, port: Pick<GoalCampaignRunPort, "observe">,
+	now: () => number = Date.now): Promise<readonly string[]> {
+	return await withStepLock(store, async () => {
+		const { plan, bindings, marker, ledger, commit } = await partitionForkPlan(store, workers, port, now);
+		if (commit) {
+			await syncFileAndDirectory(journalEntryPath(journalDirOf(store), commit.seq));
+			return marker.successors;
+		}
+		if (!ledger) return refuse("partition fork has no source ledger");
+		await publishForkFile(join(store.dir, "retired.json"), marker);
+		await syncFileAndDirectory(store.dir);
+		for (const worker of bindings) {
+			const { binding, bindingSha256, campaignId, partition } = worker, dir = campaignDir(cwdOf(store), campaignId);
+			const consent: GoalCampaignConsentRecord = { schema: "goal-campaign-consent-v1", campaignId, binding, bindingSha256,
+				consentedAt: marker.retiredAt, planPath: plan.planPath, continues: store.campaignId, partitionFork: true };
+			const child: GoalCampaignLedger = { schema: "goal-campaign-ledger-v1", campaignId, bindingSha256, partition,
+				stopLineMicros: ledger.stopLineMicros, perRunCeiling: ledger.perRunCeiling, expectedRunMs: ledger.expectedRunMs,
+				state: "paused", settledCostMicros: ledger.settledCostMicros, updatedAt: marker.retiredAt, runs: ledger.runs };
+			await publishForkFile(join(dir, "consent.json"), consent);
+			await publishForkFile(join(dir, "ledger.json"), child);
+			await syncFileAndDirectory(dir);
+		}
+		await store.writeLedger({ ...ledger, state: "stopped", stopReason: "superseded", updatedAt: marker.retiredAt });
+		const entryDir = join(journalDirOf(store), "entries");
+		// Ensure both directory links exist durably even when the source had not started a run.
+		await mkdir(entryDir, { recursive: true });
+		await syncFileAndDirectory(journalDirOf(store));
+		await syncFileAndDirectory(entryDir);
+		await appendJournal(store, { type: "fork", campaignId: store.campaignId, fork: marker }, marker.retiredAt);
+		return marker.successors;
+	});
+}
+
 /** Reopens a campaign after restart. The plan is re-read and must still match the consented digests. The reopened store
  * never auto-consents a run until a person chooses Run on its resume dialog (confirmGoalCampaignResume). */
 export async function openGoalCampaign(cwd: string, campaignId: string): Promise<GoalCampaignStore> {
@@ -1695,13 +1926,15 @@ export async function openGoalCampaign(cwd: string, campaignId: string): Promise
 /** IX-M2: the resume dialog text: what was consented, progress and cost re-derived from the runs, the stop line. */
 export function formatGoalCampaignResume(store: GoalCampaignStore, ledger: GoalCampaignLedger, width = 100): string {
 	const b = store.consent.binding;
-	const done = ledger.runs.filter((run) => TERMINAL.has(run.status) && run.status !== "refused-drift").length;
-	const opens = ledger.runs.filter((run) => run.status === "starting" || run.status === "running");
+	const own = ledger.runs.filter((run) => goalCampaignOwns(store.consent.partitionFork ? b.partition : undefined, run.index));
+	const done = own.filter((run) => TERMINAL.has(run.status) && run.status !== "refused-drift").length;
+	const opens = own.filter((run) => run.status === "starting" || run.status === "running");
 	const open = opens[0];
-	const next = ledger.runs.find((run) => run.status === "paused") ?? ledger.runs.find((run) => run.status === "pending");
+	const next = own.find((run) => run.status === "paused") ?? own.find((run) => run.status === "pending");
 	const lines = [
 		`  Campaign ${store.campaignId} (consent ${store.consent.bindingSha256.slice(0, 12)}, given ${new Date(store.consent.consentedAt).toISOString()}).`,
-		`    • ${done}/${b.runs} runs done. Settled cost ${formatCostCap(ledger.settledCostMicros)} of stop line ${formatCostCap(b.stopLineMicros)} ` +
+		`    • ${done}/${own.length} runs done${store.consent.partitionFork ? ` (worker ${b.partition!.worker}/${b.partition!.workers})` : ""}. ` +
+			`Settled cost ${formatCostCap(ledger.settledCostMicros)}${store.consent.partitionFork ? " in this ledger (includes inherited cost)" : ""} of ${b.partition ? "shared " : ""}stop line ${formatCostCap(b.stopLineMicros)} ` +
 			"(re-checked against the runs' own records and the campaign journal).",
 		// IZ (review L-N5): a run that was going when Pi stopped is read first, and its fate is said plainly.
 		...(opens.length > 1 ? [`    • Runs ${opens.map((run) => run.index).join(", ")} were going when Pi stopped. Their results are read first; if one cannot be read, ` +
@@ -1722,6 +1955,7 @@ export function formatGoalCampaignResume(store: GoalCampaignStore, ledger: GoalC
  */
 export async function confirmGoalCampaignResume(store: GoalCampaignStore, port: Pick<GoalCampaignRunPort, "observe">,
 	ask: (text: string) => Promise<boolean>, now: () => number = Date.now): Promise<"resumed" | "declined" | "tampered" | "superseded" | "over"> {
+	await assertPartitionForkCommitted(store);
 	// IZ-N1: a campaign a continuation replaced is never resumed (its successor is).
 	if (await goalCampaignSuccessor(store) !== null) { await stopWith(store, null, now, "superseded"); return "superseded"; }
 	const verified = trustedLedger.has(store) ? { kind: "verified" as const, ledger: await store.readLedger() } : await verifyGoalCampaignLedger(store, port, now);
@@ -1877,6 +2111,7 @@ export function goalCampaignRunConfirm(store: GoalCampaignStore, shard: GoalCamp
 		used = true;
 		try {
 			if (!liveConsent.has(store) || !trustedLedger.has(store)) return false;
+			await assertPartitionForkCommitted(store);
 			const view = preview as { request?: unknown; definition?: unknown };
 			if (!isRecord(preview)) return false;
 			const bytes = await readFile(await insideReal(dirname(store.consent.planPath), shard.definitionPath));
@@ -1981,6 +2216,8 @@ export async function goalCampaignTableStopReleaseCheck(store: GoalCampaignStore
 	Promise<{ readonly ok: true; readonly plan: GoalCampaignTableStopReleasePlan } | { readonly ok: false; readonly reason: string }> {
 	const no = (reason: string) => ({ ok: false as const, reason });
 	if (!trustedLedger.has(store)) return no("the campaign's records must be verified first");
+	await assertPartitionForkCommitted(store);
+	if (await goalCampaignSuccessor(store) !== null) return no("the campaign was already continued");
 	const ledger = await store.readLedger();
 	// KD (a5, 2026-11-22): "tampered" in a ledger is only ever written by this module (stopWith) as its fail-closed verdict;
 	// it is not a recorded fact and it carries no journal entry. A reopen check that could not price paid runs (host model
@@ -2159,18 +2396,22 @@ export async function continueGoalCampaignAfterTableStop(cwd: string, plan: Goal
 		if (check.plan.priorRestarts >= rule.perShard) return refuse(`run ${check.plan.index} already had ${check.plan.priorRestarts} restarts; the new rule allows ${rule.perShard}`);
 		const view = goalCampaignTableViewOf(true, (await readJournal(journalDirOf(previous), binding.tableSha256)).entries, 0);
 		if (view.restarts >= rule.perCampaign && !check.plan.alreadyReleased) return refuse("the table's restart cap is used up");
-		let releaseAt = now;
 		if (!check.plan.alreadyReleased) {
+			if (binding.partition && !await reserveTableSlot(previous, "restart", rule.perCampaign, check.plan.goalRunId))
+				return refuse("the table's restart cap is used up");
 			const from = previous.consent.binding.infraRestart ?? null;
 			const amendment = (await appendJournal(previous, { type: "rules-amendment", campaignId: previous.campaignId, fromRuleSha256: goalCampaignRuleSha256(from),
 				toRuleSha256: goalCampaignRuleSha256(rule), fromRule: from, toRule: rule, note: note.slice(0, 500) }, now))!;
 			await appendJournal(previous, { type: "table-stop-release", campaignId: check.plan.stopCampaignId, index: check.plan.index,
 				goalRunId: check.plan.goalRunId, settledCostMicros: rule.chargeMicros, notBefore: now + (rule.backoffMs?.[check.plan.priorRestarts] ?? 0),
-				stopSeq: check.plan.stopSeq, amendmentSeq: amendment.seq, amendmentSha256: sha(canonical(amendment)) }, now);
-		} else {
-			const entry = (await readJournal(journalDirOf(previous), binding.tableSha256)).entries.find((e) => e.type === "table-stop-release" && e.stopSeq === check.plan.stopSeq)!;
-			releaseAt = entry.at;
+				stopSeq: check.plan.stopSeq, amendmentSeq: amendment.seq, amendmentSha256: sha(canonical(amendment)) }, now,
+				(entries) => entries.some((e) => e.type === "table-stop-release" && e.stopSeq === check.plan.stopSeq));
 		}
+		const recorded = await readJournal(journalDirOf(previous), binding.tableSha256);
+		const entry = recorded.entries.find((e) => e.type === "table-stop-release" && e.stopSeq === check.plan.stopSeq);
+		if (!recorded.ok || !entry || reclassifies(entry) || entry.goalRunId !== check.plan.goalRunId || entry.settledCostMicros !== rule.chargeMicros)
+			return refuse("the recorded table-stop release differs from the consent");
+		const releaseAt = entry.at;
 		return await createLocked(cwd, plan, terms, now, previous, { goalRunId: check.plan.goalRunId, index: check.plan.index, at: releaseAt,
 			chargedMicros: rule.chargeMicros, notBefore: releaseAt + (rule.backoffMs?.[check.plan.priorRestarts] ?? 0),
 			...(check.plan.clearedTamperVerdict ? { clearedTamperVerdict: true as const } : {}) });
@@ -2196,18 +2437,22 @@ async function continueAsUnknownTrial(cwd: string, plan: GoalCampaignPlan, terms
 	if (canonical(terms.infraRestart ?? null) !== canonical(b.infraRestart ?? null) || canonical(terms.unknownTrials ?? null) !== canonical(b.unknownTrials ?? null))
 		return refuse("an unknown-trial release keeps the sealed rules unchanged");
 	const { binding } = goalCampaignBinding(plan, terms);
-	let releaseAt = now;
 	if (!release.alreadyReleased) {
-		const rule = b.unknownTrials ?? null;
+		const rule = b.unknownTrials!;
+		if (binding.partition && !await reserveTableSlot(previous, "unknown-trial", rule.max, release.goalRunId))
+			return refuse("the table's unknown-trial allowance is used up");
 		const amendment = (await appendJournal(previous, { type: "rules-amendment", campaignId: previous.campaignId, fromRuleSha256: goalCampaignRuleSha256(rule),
 			toRuleSha256: goalCampaignRuleSha256(rule), fromRule: rule, toRule: rule, note: note.slice(0, 500) }, now))!;
 		await appendJournal(previous, { type: "table-stop-release", campaignId: release.stopCampaignId, index: release.index,
 			goalRunId: release.goalRunId, status: "unknown-trial", settledCostMicros: trial.settledCostMicros,
-			stopSeq: release.stopSeq, amendmentSeq: amendment.seq, amendmentSha256: sha(canonical(amendment)) }, now);
-	} else {
-		const entry = (await readJournal(journalDirOf(previous), binding.tableSha256)).entries.find((e) => e.type === "table-stop-release" && e.stopSeq === release.stopSeq)!;
-		releaseAt = entry.at;
+			stopSeq: release.stopSeq, amendmentSeq: amendment.seq, amendmentSha256: sha(canonical(amendment)) }, now,
+			(entries) => entries.some((e) => e.type === "table-stop-release" && e.stopSeq === release.stopSeq));
 	}
+	const recorded = await readJournal(journalDirOf(previous), binding.tableSha256);
+	const entry = recorded.entries.find((e) => e.type === "table-stop-release" && e.stopSeq === release.stopSeq);
+	if (!recorded.ok || !entry || !reclassifies(entry) || entry.goalRunId !== release.goalRunId || entry.settledCostMicros !== trial.settledCostMicros)
+		return refuse("the recorded table-stop release differs from the consent");
+	const releaseAt = entry.at;
 	return await createLocked(cwd, plan, terms, now, previous, { goalRunId: release.goalRunId, index: release.index, at: releaseAt,
 		chargedMicros: trial.settledCostMicros, notBefore: releaseAt, unknownTrial: true,
 		...(release.clearedTamperVerdict ? { clearedTamperVerdict: true as const } : {}) });
@@ -2590,11 +2835,11 @@ async function tickConcurrentLocked(store: GoalCampaignStore, port: GoalCampaign
 	if (orphan) {
 		let outcome: GoalCampaignRunOutcome | null = null;
 		if (orphan.status === "running" && orphan.goalRunId) { try { outcome = await port.observe(orphan.goalRunId); } catch { outcome = null; } }
-		if (infraRestartable(store.consent.binding, ledger, orphan, outcome, control.cancel)) {
+		if (await reserveInfraRestart(store, ledger, orphan, outcome, control.cancel)) {
 			await recordInfraFailed(store, ledger, orphan, now, outcome);
 			return { kind: "progress", step: { kind: "ran", index: orphan.index, status: "infra-failed" } };
 		}
-		settle(ledger, orphan, outcome, now(), ceiling, await unknownTrialRoom(store, ledger));
+		settle(ledger, orphan, outcome, now(), ceiling, await reserveUnknownTrial(store, ledger, orphan, outcome));
 		ledger.updatedAt = now(); await store.writeLedger(ledger);
 		await journalRun(store, orphan, now());
 		return { kind: "progress", ...(orphan.status === "paused" ? {} : { step: { kind: "ran", index: orphan.index, status: orphan.status } as const }) };
@@ -2695,11 +2940,11 @@ async function settleConcurrentLocked(store: GoalCampaignStore, index: number, g
 	const run = ledger.runs[index - 1];
 	if (!run || run.status !== "running" || run.goalRunId !== goalRunId) return null;
 	const control = await store.readControl();
-	if (infraRestartable(store.consent.binding, ledger, run, outcome, control.cancel)) {
+	if (await reserveInfraRestart(store, ledger, run, outcome, control.cancel)) {
 		await recordInfraFailed(store, ledger, run, now, outcome);
 		return { kind: "ran", index, status: "infra-failed" };
 	}
-	settle(ledger, run, outcome, now(), store.consent.binding.perRunCeiling, await unknownTrialRoom(store, ledger));
+	settle(ledger, run, outcome, now(), store.consent.binding.perRunCeiling, await reserveUnknownTrial(store, ledger, run, outcome));
 	ledger.updatedAt = now(); await store.writeLedger(ledger);
 	await journalRun(store, run, now());
 	const status = (run as GoalCampaignRunEntry).status as GoalCampaignRunStatus;
