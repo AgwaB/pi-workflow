@@ -33,6 +33,7 @@ import { verifyScienceShardTable, type ScienceShardTable } from "./goal-executio
 import { GOAL_CONSENT_CANCEL, GOAL_CONSENT_CHANGE, GOAL_CONSENT_RUN, formatCostCap, wrapGoalConsentText } from "./goal-consent-summary.js";
 import { acquireGoalCampaignMutationLease, isWorkflowRunLeaseLive, syncFileAndDirectory, workflowRunDir, writeJsonAtomicDurable, writeJsonExclusive } from "./store.js";
 import { goalInvocationRequest } from "./goal-workflow-generated-template.js";
+import { interruptedGoalSetupOnly } from "./goal-campaign-interrupted-proof.js";
 import { collectWorkflowProfileStageSlots, workflowDefinitionFingerprint } from "./execution-profile.js";
 import { describeGoalProviderProvenance, resolveGoalProviderExtension } from "./goal-provider-extension.js";
 import { parseGoalWorkflowSpec } from "./goal-workflow-schema.js";
@@ -84,6 +85,8 @@ export interface GoalCampaignTerms {
 	readonly preStartRelease?: GoalCampaignPreStartRelease;
 	/** The interrupted-before-paid table stop bound into this continuation's identity. */
 	readonly interruptedReleaseStopSeq?: number;
+	/** KB/KF: distinguish repeated releases without changing the sealed restart rule. */
+	readonly restartReleaseStopSeq?: number;
 	/** LD: this continuation runs under the corrected unknown-trial bound rule (bound-rule amendment; absent = KQ). */
 	readonly unknownBound?: GoalCampaignUnknownBoundRule;
 }
@@ -183,6 +186,7 @@ export interface GoalCampaignBinding {
 	readonly reclassified?: GoalCampaignReclassification;
 	readonly preStartRelease?: GoalCampaignPreStartRelease;
 	readonly interruptedReleaseStopSeq?: number;
+	readonly restartReleaseStopSeq?: number;
 	/** LD: see GoalCampaignTerms.unknownBound. */
 	readonly unknownBound?: GoalCampaignUnknownBoundRule;
 }
@@ -451,8 +455,11 @@ export function goalCampaignBinding(plan: GoalCampaignPlan, terms: GoalCampaignT
 		...(terms.reclassified !== undefined ? { reclassified: sealedReclassification(terms) } : {}),
 		...(terms.preStartRelease !== undefined ? { preStartRelease: sealedPreStartRelease(terms.preStartRelease, plan.runs) } : {}),
 		...(terms.interruptedReleaseStopSeq !== undefined ? { interruptedReleaseStopSeq: terms.interruptedReleaseStopSeq } : {}),
+		...(terms.restartReleaseStopSeq !== undefined ? { restartReleaseStopSeq: terms.restartReleaseStopSeq } : {}),
 		...(terms.unknownBound !== undefined ? { unknownBound: sealedUnknownBound(terms.unknownBound) } : {}) };
 	if (terms.signIn !== undefined && (typeof terms.signIn !== "string" || !terms.signIn)) refuse("sign-in identity invalid");
+	if (terms.restartReleaseStopSeq !== undefined && (!count(terms.restartReleaseStopSeq) || !v3plus(binding.infraRestart)))
+		return refuse("invalid restart release stop reference");
 	if (terms.interruptedReleaseStopSeq !== undefined && (!count(terms.interruptedReleaseStopSeq) || !v4(binding.infraRestart)))
 		refuse("an interrupted release needs a valid stop sequence and sealed v4 restart rule");
 	return { binding, bindingSha256: sha(canonical(binding)) };
@@ -1098,6 +1105,19 @@ function pendingSettlements(entries: readonly GoalCampaignJournalEntry[]): GoalC
 	return [...pending.values()];
 }
 
+const unfinishedPublication = (entries: readonly GoalCampaignJournalEntry[], store: GoalCampaignStore) =>
+	pendingPublications(entries).find(entry => entry.campaignId !== store.campaignId);
+const publicationRecovery = (entry: GoalCampaignJournalEntry) =>
+	`the continuation on ${entry.campaignId} has not committed; retry /workflow goal campaign continue ${entry.campaignId} first`;
+
+/** Check before choosing a paused-worker continuation route (including workers still carrying older rules). */
+export async function goalCampaignOtherPublicationBlocker(store: GoalCampaignStore): Promise<string | null> {
+	const journal = await readJournal(journalDirOf(store), store.consent.binding.tableSha256);
+	if (!journal.ok) return "the campaign journal of this table is damaged";
+	const pending = unfinishedPublication(journal.entries, store);
+	return pending ? publicationRecovery(pending) : null;
+}
+
 function pendingPublications(entries: readonly GoalCampaignJournalEntry[]): GoalCampaignJournalEntry[] {
 	const pending = new Map<string, GoalCampaignJournalEntry>();
 	for (const entry of entries) {
@@ -1143,6 +1163,11 @@ function interruptedRelease(entries: readonly GoalCampaignJournalEntry[], releas
 		&& ((stop.type === "run" && stop.status === "interrupted") || (stop.type === "table-stop" && stop.reason === "interrupted"));
 }
 
+const isRestartJournalEntry = (entry: GoalCampaignJournalEntry) => count(entry.index, 1) &&
+	((entry.type === "run" && entry.status === "infra-failed") || (entry.type === "table-stop-release" && !reclassifies(entry)));
+const restartHistory = (entries: readonly GoalCampaignJournalEntry[], index: number, before: number) =>
+	entries.slice(0, before).filter(entry => entry.index === index && isRestartJournalEntry(entry));
+
 function goalCampaignTableViewOf(journalOk: boolean, entries: readonly GoalCampaignJournalEntry[], fallbackBoundMicros: number): GoalCampaignTableView {
 	const last = new Map<number, GoalCampaignJournalEntry>(), bounds = new Map<number, number>(), campaigns = new Set<string>();
 	let settledCostMicros = 0, unknownCostRuns = 0, restarts = 0;
@@ -1168,7 +1193,7 @@ function goalCampaignTableViewOf(journalOk: boolean, entries: readonly GoalCampa
 		if (reclassifies(entry)) { last.set(entry.index, asRunEntry(entry)); bounds.delete(entry.index); continue; }
 		if (entry.type === "release") { last.delete(entry.index); bounds.delete(entry.index); continue; }
 		if (entry.type === "claim") bounds.set(entry.index, count(entry.boundMicros) ? entry.boundMicros : fallbackBoundMicros);
-		if ((entry.type === "run" && entry.status === "infra-failed") || entry.type === "table-stop-release") {
+		if (isRestartJournalEntry(entry)) {
 			restarts++;
 			if (count(entry.settledCostMicros)) settledCostMicros += entry.settledCostMicros; else unknownCostRuns++;
 			last.delete(entry.index); bounds.delete(entry.index); continue;
@@ -2293,6 +2318,8 @@ async function finishContinuation(previous: GoalCampaignStore, intent: Continuat
 		|| cause.type !== (intent.kind === "LA" || intent.kind === "LD" ? "rules-amendment" : "table-stop-release")
 		|| (interruptedRelease(journal.entries, cause) && (intent.kind !== "KB" || intent.consent.binding.interruptedReleaseStopSeq !== cause.stopSeq
 			|| !v4(intent.consent.binding.infraRestart)))
+		|| (intent.kind === "KB" && intent.consent.binding.restartReleaseStopSeq !== undefined
+			&& intent.consent.binding.restartReleaseStopSeq !== cause.stopSeq)
 		|| (intent.kind === "KS" && (!cause.preStart || canonical(intent.consent.binding.preStartRelease ?? null) !== canonical(cause.preStart)
 			|| !await checkPreStartVoid(previous, journal.entries, cause.campaignId, cause.preStart))))
 		return refuse("the winning continuation amendment or release changed");
@@ -2469,7 +2496,7 @@ async function partitionForkPlan(store: GoalCampaignStore, workers: number, port
 	if (b.partition || goalCampaignConcurrency(b) !== 1) return refuse("partition fork requires an unpartitioned, one-run-at-a-time source");
 	const plan = await readGoalCampaignPlan(store.consent.planPath);
 	// A KP release is a historical event, not another reclassification in each worker's new consent.
-	const { reclassified: _historical, preStartRelease: _preStart, interruptedReleaseStopSeq: _interrupt, ...base } = b;
+	const { reclassified: _historical, preStartRelease: _preStart, interruptedReleaseStopSeq: _interrupt, restartReleaseStopSeq: _restart, ...base } = b;
 	const bindings = Array.from({ length: workers }, (_, i) => {
 		const terms = { ...base, partition: goalCampaignPartition(i + 1, workers) };
 		const next = goalCampaignBinding(plan, terms);
@@ -3016,7 +3043,15 @@ async function tableStopReleaseCheck(store: GoalCampaignStore, port: Pick<GoalCa
 		return no(`run ${run.index} cannot be recorded as an unknown-trial cell; a one-worker campaign is not restarted after a table stop`);
 	if (!observed || observed.status !== "unknown" || (observed.orchestrationOnly !== true && !unsentOnly) || observed.paidUnbilled === true || count(observed.knownPaidMicros, 1))
 		return no(`run ${run.index} (${run.goalRunId}) does not show an orchestration-only failure or provably unsent paid requests in its own records (a paid frame may have been sent)`);
-	const priorRestarts = journal.entries.slice(0, stop.seq).filter((entry) => entry.type === "run" && entry.status === "infra-failed" && entry.index === run.index).length;
+	const priorRestarts = restartHistory(journal.entries, run.index!, run.seq).length;
+	if (!owner && !released) return no("only the stopping worker can verify its restart attempt and first release this stop");
+	if (owner) {
+		const own = ledger.runs[run.index! - 1];
+		if (!own || own.status !== "unknown" || own.goalRunId !== run.goalRunId || own.settledCostMicros !== undefined
+			|| attemptOf(own) !== priorRestarts || (run.attempt !== undefined && run.attempt !== priorRestarts)
+			|| !await runRecordIn(store, run.index!, priorRestarts))
+			return no("the stopping worker's ledger or run consent does not match the restart attempt");
+	}
 	// This worker's own ledger: nothing else open or unknown.
 	if (ledger.runs.some((entry) => entry.status === "starting" || entry.status === "running" || entry.status === "infrastructure" || entry.status === "interrupted"
 		|| (entry.status === "unknown" && entry.goalRunId !== run.goalRunId))) return no("this campaign has another run that is open or UNKNOWN");
@@ -3052,8 +3087,7 @@ async function interruptedReleaseCheck(store: GoalCampaignStore, port: Pick<Goal
 		|| !entries.some(e => e.seq > released!.seq && e.type === "retire" && e.campaignId === stop.campaignId && e.publicationSha256)))
 		return no("the stopping worker has not committed its continuation; retry there first");
 	if (!released && entries.slice(anchor + 1).some(e => e.type === "claim")) return no("a run was started after the table stop");
-	const priorRestarts = entries.slice(0, run.seq).filter(e => e.index === index &&
-		((e.type === "run" && e.status === "infra-failed") || (e.type === "table-stop-release" && !reclassifies(e)))).length;
+	const priorRestarts = restartHistory(entries, index, run.seq).length;
 	if (priorRestarts >= rule.perShard) return no("the shard restart cap is used up");
 	const view = goalCampaignTableViewOf(true, entries, 0);
 	if (!released && view.restarts >= interruptedRestartCap(rule)) return no("the table restart cap is used up");
@@ -3127,9 +3161,8 @@ async function preStartReleaseCheck(store: GoalCampaignStore, ledger: GoalCampai
 				!goalCampaignOwns(b.partition, index) || (await store.readControl()).cancel)
 				return no("the stopping worker's own ledger does not show an uncancelled pre-start UNKNOWN");
 			const attempt = attemptOf(own);
-			const history = entries.slice(0, run.seq).filter(e => e.index === index &&
-				((e.type === "run" && e.status === "infra-failed") || (e.type === "table-stop-release" && !reclassifies(e))));
-			if (history.length !== attempt) return no("the attempt number differs from the table restart history");
+			const history = restartHistory(entries, index, run.seq);
+			if (history.length !== attempt || (run.attempt !== undefined && run.attempt !== attempt)) return no("the attempt number differs from the table restart history");
 			const claim = await readPrestartMetadata(claimPath(store, index, attempt));
 			const journalClaim = entries.slice(0, run.seq).reverse().find(e => e.type === "claim" && e.campaignId === store.campaignId && e.index === index);
 			if (!claim || !journalClaim || claim.schema !== "goal-campaign-shard-claim-v1" || claim.tableSha256 !== b.tableSha256 ||
@@ -3169,7 +3202,7 @@ async function preStartReleaseCheck(store: GoalCampaignStore, ledger: GoalCampai
 			proof = { schema: "goal-campaign-prestart-release-v1", stopSeq, index, attempt, consentSha256: consent ? sha(canonical(consent)) : null,
 				orphanRunId: orphan ?? null };
 		}
-		if (proof.index !== index || proof.stopSeq !== stopSeq || (knownVoid && canonical(knownVoid.preStart) !== canonical(proof)) ||
+		if (proof.index !== index || proof.stopSeq !== stopSeq || proof.attempt !== restartHistory(entries, index, run.seq).length || (knownVoid && canonical(knownVoid.preStart) !== canonical(proof)) ||
 			(released && (canonical(released.preStart) !== canonical(proof) || released.index !== index || released.campaignId !== stop.campaignId ||
 				released.goalRunId !== (proof.orphanRunId ?? undefined) || released.settledCostMicros !== 0 ||
 				released.notBefore !== released.at + (rule.backoffMs?.[proof.attempt] ?? 0))) ||
@@ -3348,10 +3381,13 @@ export async function continueGoalCampaignAfterTableStop(cwd: string, plan: Goal
 			return refuse("the restart release must continue the same table and worker partition");
 		const interrupted = check.plan.interruptedBeforePaid;
 		const b = previous.consent.binding;
+		if (!interrupted && (canonical(binding.infraRestart) === canonical(b.infraRestart ?? null) || binding.restartReleaseStopSeq !== undefined)
+			&& binding.restartReleaseStopSeq !== check.plan.stopSeq)
+			return refuse("a same-rule restart continuation must bind this table stop, not reuse the same campaign ID or a prior release");
 		if (interrupted && (resolve(cwd) !== resolve(cwdOf(previous)) || binding.interruptedReleaseStopSeq !== check.plan.stopSeq
 			|| canonical(binding.infraRestart) !== canonical(b.infraRestart) || canonical(binding.unknownTrials ?? null) !== canonical(b.unknownTrials ?? null)
 			|| canonical(binding.unknownBound ?? null) !== canonical(b.unknownBound ?? null) || binding.stopLineMicros !== b.stopLineMicros
-			|| binding.costSha256 !== b.costSha256 || binding.preStartRelease !== undefined))
+			|| binding.costSha256 !== b.costSha256 || binding.preStartRelease !== undefined || binding.restartReleaseStopSeq !== undefined))
 			return refuse("an interrupted release must bind this stop and keep the sealed v4 rules, estimate and stop line");
 		const successor = `campaign-${plan.tableId}-${bindingSha256.slice(0, 12)}`;
 		await assertNewContinuationId(cwd, successor, previous);
@@ -3369,13 +3405,11 @@ export async function continueGoalCampaignAfterTableStop(cwd: string, plan: Goal
 				stopSeq: check.plan.stopSeq, amendmentSeq: amendment.seq, amendmentSha256: sha(canonical(amendment)) }, now,
 				(entries) => {
 					if (entries.some(e => e.type === "table-stop-release" && e.stopSeq === check.plan.stopSeq)) return true;
-					if (interrupted) {
-						const active = tableStops(entries, !!binding.partition, true).active;
-						if (pendingSettlements(entries).length || pendingPublications(entries).length || active.length !== 1
-							|| !active.some(s => s.seq === check.plan.stopSeq || s.stopSeq === check.plan.stopSeq)
-							|| goalCampaignTableViewOf(true, entries, 0).restarts >= cap)
-							return refuse("the table stop, restart quota or settlement/publication fence changed; retry the release");
-					}
+					const active = tableStops(entries, !!binding.partition, !!interrupted).active;
+					if (pendingSettlements(entries).length || pendingPublications(entries).length || active.length !== 1
+						|| !active.some(s => s.seq === check.plan.stopSeq || s.stopSeq === check.plan.stopSeq)
+						|| goalCampaignTableViewOf(true, entries, 0).restarts >= cap)
+						return refuse("the table stop, restart quota or settlement/publication fence changed; retry the release");
 					return false;
 				});
 		}
@@ -3506,6 +3540,8 @@ async function unknownTrialAmendmentCheck(store: GoalCampaignStore, plan: GoalCa
 	const journal = await readJournal(journalDirOf(store), store.consent.binding.tableSha256);
 	if (!journal.ok) return no("the campaign journal of this table is damaged");
 	const view = goalCampaignTableViewOf(true, journal.entries, 0);
+	const publication = unfinishedPublication(journal.entries, store);
+	if (publication) return no(publicationRecovery(publication));
 	if (view.pendingSettlements?.length) return no("the table has an unfinished run settlement");
 	if (view.tableStop) return no(`the table is stopped (journal entry ${view.tableStop.seq}, ${view.tableStop.reason})`);
 	if (ledger.runs.some((run) => run.status === "unknown" || run.status === "infrastructure" || run.status === "interrupted" || run.status === "starting"))
@@ -3619,6 +3655,8 @@ export async function continueGoalCampaignWithUnknownTrialAmendment(cwd: string,
 			fromRuleSha256: goalCampaignRuleSha256(fromRule), toRuleSha256: goalCampaignRuleSha256(toRule), fromRule, toRule, note: note.slice(0, 500),
 			...(b.partition || terms.stopLineMicros !== b.stopLineMicros ? { fromStopLineMicros: b.stopLineMicros, toStopLineMicros: terms.stopLineMicros } : {}) }, now,
 			(entries) => {
+				const publication = unfinishedPublication(entries, previous);
+				if (publication) return refuse(publicationRecovery(publication));
 				winner = unknownTrialAmendment(entries, fromRule, toRule);
 				return winner !== undefined || tableStops(entries, true).active.length > 0 || pendingSettlements(entries).length > 0;
 			});
@@ -3669,6 +3707,8 @@ async function boundAmendmentCheck(store: GoalCampaignStore, port: Pick<GoalCamp
 	const journal = await readJournal(journalDirOf(store), store.consent.binding.tableSha256);
 	if (!journal.ok) return no("the campaign journal of this table is damaged");
 	const view = goalCampaignTableViewOf(true, journal.entries, 0);
+	const publication = unfinishedPublication(journal.entries, store);
+	if (publication) return no(publicationRecovery(publication));
 	if (view.pendingSettlements?.length) return no("the table has an unfinished run settlement");
 	if (view.tableStop) return no(`the table is stopped (journal entry ${view.tableStop.seq}, ${view.tableStop.reason})`);
 	const rebounds: GoalCampaignRebound[] = [];
@@ -3736,6 +3776,8 @@ export async function continueGoalCampaignWithBoundAmendment(cwd: string, plan: 
 			fromRuleSha256: goalCampaignRuleSha256(GOAL_CAMPAIGN_UNKNOWN_BOUND_RULE_KQ), toRuleSha256,
 			fromRule: GOAL_CAMPAIGN_UNKNOWN_BOUND_RULE_KQ, toRule: GOAL_CAMPAIGN_UNKNOWN_BOUND_RULE_LD, note: note.slice(0, 500),
 			rebounds: check.rebounds }, now, (entries) => {
+			const publication = unfinishedPublication(entries, previous);
+			if (publication) return refuse(publicationRecovery(publication));
 			winner = entries.find((e) => e.type === "rules-amendment" && e.campaignId === previous.campaignId && e.toRuleSha256 === toRuleSha256);
 			return !!winner || tableStops(entries, true).active.length > 0 || pendingSettlements(entries).length > 0;
 		});
@@ -4407,7 +4449,7 @@ export async function goalCampaignUnsentOnlyFailure(cwd: string, runId: string):
  * tasks that ran are root-planner tasks (at least one failed), every Goal task was skipped after that dependency failure
  * (never launched), and the run holds no paid-lane state at all (no goal-native-* or dynamic folder, no goal-paid receipt
  * in any task). The paid frames of a trial are sent only inside its Goal task, so none of them was sent by this run.
- * The interrupted case is separate: a terminal setup graph with its Goal policy never launched and no native/paid state.
+ * The interrupted case separately proves either the root planner or the first result producer stopped before native handoff.
  * Anything unreadable or unexpected is false.
  */
 export async function goalCampaignOrchestrationOnlyFailure(cwd: string, runId: string): Promise<boolean> {
@@ -4417,7 +4459,7 @@ export async function goalCampaignOrchestrationOnlyFailure(cwd: string, runId: s
 		if (!(await lstat(dir)).isDirectory() || !(await lstat(path)).isFile()) return false;
 		const run: unknown = JSON.parse(await readFile(path, "utf8"));
 		if (!isRecord(run) || run.runId !== runId || !Array.isArray(run.tasks) || run.tasks.length === 0) return false;
-		if (run.status === "interrupted") return await interruptedOrchestrationOnly(dir, run.tasks);
+		if (run.status === "interrupted") return await interruptedGoalSetupOnly(cwd, runId);
 		if (run.status !== "failed") return false;
 		let goalTasks = 0, failedRoot = 0;
 		const taskIds: string[] = [];
@@ -4445,39 +4487,4 @@ export async function goalCampaignOrchestrationOnlyFailure(cwd: string, runId: s
 	} catch {
 		return false;
 	}
-}
-
-async function interruptedOrchestrationOnly(dir: string, tasks: readonly unknown[]): Promise<boolean> {
-	// In this graph the direct result worker is Goal orchestration. Only the Goal policy can open the native lane;
-	// that policy must have been skipped by the dependency gate, not interrupted after it started.
-	const ids = new Set<string>(), roles = new Set<string>();
-	let interrupted = false;
-	for (const task of tasks) {
-		if (!isRecord(task) || typeof task.taskId !== "string" || !SAFE_TASK_ID.test(task.taskId) || ids.has(task.taskId)) return false;
-		ids.add(task.taskId);
-		if (typeof task.specId !== "string" || roles.has(task.specId)) return false;
-		roles.add(task.specId);
-		if (task.specId === "goal.main" && task.stageId === "goal" && task.kind === "goal") {
-			if (task.status !== "skipped" || task.statusDetail !== "skipped_after_dependency_failure" || task.startedAt != null) return false;
-		} else if (task.specId === "goal.$rootPlanner.main" && task.stageId === "goal.$rootPlanner" && task.kind === "single") {
-			if (task.status !== "completed" && task.status !== "interrupted") return false;
-		} else if (task.specId === "goal.result" && task.stageId === "goal" && (task.kind === "dynamic-agent" || task.kind === "single")) {
-			if (task.status !== "interrupted") return false;
-		} else return false;
-		if (task.status === "interrupted") interrupted = true;
-	}
-	if (!interrupted || !roles.has("goal.main") || !roles.has("goal.$rootPlanner.main")) return false;
-	const paidState = (name: string) => /^(goal-native|goal-paid|paid-lane|paid-frames?)([-.]|$)/u.test(name);
-	const names = await readdir(dir);
-	if (names.some(name => paidState(name) || name === "dynamic")) return false;
-	const tasksDir = join(dir, "tasks");
-	if (!names.includes("tasks") || !(await lstat(tasksDir)).isDirectory()) return false;
-	for (const task of await readdir(tasksDir, { withFileTypes: true })) {
-		if (!task.isDirectory() || !ids.has(task.name)) return false;
-		const contents = await readdir(join(tasksDir, task.name), { withFileTypes: true });
-		if (contents.some(entry => paidState(entry.name))) return false;
-		const artifacts = contents.find(entry => entry.name === "artifacts");
-		if (artifacts && (!artifacts.isDirectory() || (await readdir(join(tasksDir, task.name, "artifacts"))).some(paidState))) return false;
-	}
-	return true;
 }

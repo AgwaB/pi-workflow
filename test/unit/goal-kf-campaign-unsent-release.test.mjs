@@ -3,9 +3,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { staleGoal } from './helpers/ki-stale-goal.mjs';
 const U = process.env.KF_UNIT_DIR || new URL('../../.tmp/unit/', import.meta.url).pathname;
 process.env.PI_CODING_AGENT_DIR ??= realpathSync(mkdtempSync(join(tmpdir(), 'kb-agent-')));
 globalThis.fetch = async () => { throw new Error('KB test: network refused'); };
@@ -65,13 +66,13 @@ const ORCH = { status: 'unknown', requests: null, settledCostMicros: null, orche
 const PAID_UNKNOWN = { status: 'unknown', requests: null, settledCostMicros: null };
 const OK = { status: 'achieved', requests: 5, settledCostMicros: 100 };
 const outcomes = new Map();
-function port(store, plan, live, outcome, started, clock) {
+function port(store, plan, live, outcome, started, clock, writer = c) {
   return { currentBindingSha256: live, idles: [],
     async start(shard, authority) {
       const d = parseGoalWorkflowSpec(definitionFor(shard.index));
-      if (!await c.goalCampaignRunConfirm(store(), shard, plan.tableId, live)(envelope(d, goalInvocationRequest(d, c.goalCampaignShardRequest(plan.tableId, shard)))))
+      if (!await writer.goalCampaignRunConfirm(store(), shard, plan.tableId, live)(envelope(d, goalInvocationRequest(d, c.goalCampaignShardRequest(plan.tableId, shard)))))
         throw new Error('consent not given');
-      if (!await c.goalCampaignRunConsented(store(), shard)) throw new Error('not consented');
+      if (!await writer.goalCampaignRunConsented(store(), shard)) throw new Error('not consented');
       const attempt = authority.attempt ?? 0, id = `wf-${plan.tableSha256.slice(0, 6)}-${shard.index}-${attempt}`;
       started.push(`${shard.index}:${attempt}@${clock.t}`); outcomes.set(id, outcome(shard.index, attempt)); return id;
     },
@@ -85,16 +86,16 @@ const journalOf = (cwd, plan) => {
 const canonical = v => Array.isArray(v) ? `[${v.map(canonical).join(',')}]` : v && typeof v === 'object'
   ? `{${Object.keys(v).sort().filter(k => v[k] !== undefined).map(k => `${JSON.stringify(k)}:${canonical(v[k])}`).join(',')}}` : JSON.stringify(v);
 /** n workers (stores) of one table in one project folder (as a5: 2 Pi processes), each under `rule`. */
-async function workers(runs, rule, n = 2) {
+async function workers(runs, rule, n = 2, writer = c, kV2 = []) {
   const plan = await c.readGoalCampaignPlan(makePlan(runs));
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'kb-cwd-')));
   const infraRestart = rule === 'v4' ? c.goalCampaignInfraRestartRuleV4(plan) : rule === 'v3' ? c.goalCampaignInfraRestartRuleV3(plan) : c.goalCampaignInfraRestartRuleV2(plan);
   const ws = [];
   for (let k = 1; k <= n; k++) {
-    const terms = { ...baseTerms, infraRestart, unknownTrials: c.goalCampaignUnknownTrialRule(plan) ?? undefined,
+    const terms = { ...baseTerms, infraRestart, unknownTrials: (kV2.includes(k) ? c.goalCampaignUnknownTrialRuleV2(plan) : c.goalCampaignUnknownTrialRule(plan)) ?? undefined,
       ...(n > 1 ? { partition: c.goalCampaignPartition(k, n) } : {}) };
-    const w = { k, terms, live: () => c.goalCampaignBindingNow(plan.planPath, w.terms) };
-    w.store = await c.createGoalCampaign(cwd, plan, terms, 1);
+    const w = { k, terms, live: () => writer.goalCampaignBindingNow(plan.planPath, w.terms) };
+    w.store = await writer.createGoalCampaign(cwd, plan, terms, 1);
     ws.push(w);
   }
   return { plan, cwd, ws };
@@ -215,42 +216,46 @@ test('KF-C5: unsent-only observation: new s018-shaped receipts (sentCount 0) yes
 });
 
 const interrupted = { status: 'interrupted', requests: null, settledCostMicros: null };
-async function staleResult(t, { n = 3, rule = 'v4', runs = n, previous = 0, beforeStop } = {}) {
-  const f = await workers(runs, rule, n), { plan, cwd, ws: [w] } = f;
+async function staleResult(t, { n = 3, rule = 'v4', runs = n, previous = 0, beforeStop, rootInterrupted = false,
+  writer = c, engine = U, index = 1, kV2 = [], deferStop = false, fixedId } = {}) {
+  const f = await workers(runs, rule, n, writer, kV2), { plan, cwd, ws: [w] } = f;
   t.after(() => { rmSync(cwd, { recursive: true, force: true }); rmSync(join(plan.planPath, '..'), { recursive: true, force: true }); });
   const clock = { t: 10_000_000 }, started = [], now = () => clock.t;
-  const p = port(() => w.store, plan, () => w.live(), (i, a) => i === 1 && a < previous ? ORCH : i === 1 && a === previous ? interrupted : OK, started, clock);
+  const p = port(() => w.store, plan, () => w.live(), (i, a) => i === index && a < previous ? ORCH : i === index && a === previous ? interrupted : OK, started, clock, writer);
+  if (fixedId) {
+    const start = p.start;
+    p.start = async (shard, authority) => {
+      const id = await start(shard, authority);
+      if (shard.index !== index || (authority.attempt ?? 0) !== previous) return id;
+      outcomes.set(fixedId, outcomes.get(id)); return fixedId;
+    };
+  }
+  for (let i = 1; i < index; i += n) assert.equal((await writer.stepGoalCampaign(w.store, p, now)).index, i);
   for (let a = 0; a < previous; a++) {
-    assert.equal((await c.stepGoalCampaign(w.store, p, now)).status, 'infra-failed');
+    assert.equal((await writer.stepGoalCampaign(w.store, p, now)).status, 'infra-failed');
     clock.t += w.terms.infraRestart.backoffMs[a];
   }
-  assert.deepEqual(await c.stepGoalCampaign(w.store, p, now), { kind: 'paused' });
-  const id = (await w.store.readLedger()).runs[0].goalRunId;
+  assert.deepEqual(await writer.stepGoalCampaign(w.store, p, now), { kind: 'paused' });
+  const id = (await w.store.readLedger()).runs[index - 1].goalRunId;
   const dir = join(cwd, '.pi', 'workflows', id);
-  const run = { runId: id, status: 'interrupted', tasks: [
-    { specId: 'goal.$rootPlanner.main', taskId: 'task-1', stageId: 'goal.$rootPlanner', kind: 'single', status: 'completed' },
-    { specId: 'goal.main', taskId: 'task-2', stageId: 'goal', kind: 'goal', status: 'skipped', statusDetail: 'skipped_after_dependency_failure',
-      lastMessage: 'skipped because dependency goal.result did not complete' },
-    { specId: 'goal.result', taskId: 'task-3', stageId: 'goal', kind: 'dynamic-agent', status: 'interrupted', failureKind: 'stale',
-      lastMessage: 'active attempt is stale/orphaned', durableLaunchBarrier: { records: [{ phase: 'launched' }] } },
-  ] };
-  for (const row of run.tasks) mkdirSync(join(dir, 'tasks', row.taskId, 'artifacts'), { recursive: true });
-  for (const task of ['task-1', 'task-3']) mkdirSync(join(cwd, '.pi', 'workflow-subagents', id, task), { recursive: true });
+  const run = await staleGoal(engine, cwd, id, rootInterrupted);
   const save = () => writeFileSync(join(dir, 'run.json'), JSON.stringify(run));
-  save();
   const fallback = p.observe;
   p.observe = async runId => runId !== id ? fallback(runId) : { ...interrupted, orchestrationOnly: await c.goalCampaignOrchestrationOnlyFailure(cwd, runId) };
   let blocked;
   p.resumeInPlace = async runId => { blocked = runId === id && await goalResumeBlocker(cwd, run); return false; };
   await beforeStop?.({ ...f, now, clock, started });
-  assert.equal(await c.confirmGoalCampaignResume(w.store, p, async () => true), 'resumed');
-  assert.deepEqual(await c.stepGoalCampaign(w.store, p, now), { kind: 'stopped', reason: 'interrupted' });
-  assert.equal(blocked, 'a worker ended on its own while the Goal was stopping');
-  const ledger = await w.store.readLedger();
-  assert.deepEqual([ledger.state, ledger.stopReason, ledger.runs[0].status], ['stopped', 'interrupted', 'interrupted']);
   const journal = () => journalOf(cwd, plan);
-  assert.ok(journal().some(e => e.type === 'run' && e.status === 'interrupted' && e.goalRunId === id));
-  if (n !== 1) assert.ok(journal().some(e => e.type === 'settling' && e.goalRunId === id));
+  const stop = async () => {
+    assert.equal(await writer.confirmGoalCampaignResume(w.store, p, async () => true), 'resumed');
+    assert.deepEqual(await writer.stepGoalCampaign(w.store, p, now), { kind: 'stopped', reason: 'interrupted' });
+    assert.equal(blocked, 'a worker ended on its own while the Goal was stopping');
+    const ledger = await w.store.readLedger();
+    assert.deepEqual([ledger.state, ledger.stopReason, ledger.runs[index - 1].status], ['stopped', 'interrupted', 'interrupted']);
+    assert.ok(journal().some(e => e.type === 'run' && e.status === 'interrupted' && e.goalRunId === id));
+    if (n !== 1) assert.ok(journal().some(e => e.type === 'settling' && e.goalRunId === id));
+  };
+  if (!deferStop) await stop();
   const check = (worker = w, port = p) => c.goalCampaignTableStopReleaseCheck(worker.store, port);
   const nextTerms = (check, worker = w) => ({ ...worker.terms, interruptedReleaseStopSeq: check.plan.stopSeq });
   const release = (terms, worker = w, port = p) => c.continueGoalCampaignAfterTableStop(cwd, plan, terms, now(), worker.store, port, 'offline fixture');
@@ -260,7 +265,7 @@ async function staleResult(t, { n = 3, rule = 'v4', runs = n, previous = 0, befo
   };
   const peerPort = peer => port(() => peer.store, plan, () => peer.live(), () => OK, started, clock);
   const view = () => c.readGoalCampaignTableView(cwd, plan.tableSha256, 0);
-  return { ...f, w, p, now, id, clock, started, check, nextTerms, release, reopen, dir, run, save, journal, peerPort, view };
+  return { ...f, w, p, now, id, clock, started, check, nextTerms, release, reopen, dir, run, save, journal, peerPort, view, stop };
 }
 
 test('interrupted release: stale result, pause, resume refusal and stop; v3 refuses and v4 needs pre-paid proof', async t => {
@@ -269,13 +274,17 @@ test('interrupted release: stale result, pause, resume refusal and stop; v3 refu
   const f = await staleResult(t);
   assert.deepEqual((await f.check()).plan.interruptedBeforePaid, { tableRestart: 1 });
   for (const mark of ['goal-native-control', 'goal-native-session-test', 'paid-frames', 'tasks/task-2/goal-paid', 'tasks/task-3/goal-paid-unknown']) {
-    const path = join(f.dir, mark); mkdirSync(path);
+    const path = join(f.dir, mark); mkdirSync(path, { recursive: true });
     assert.match((await f.check()).reason, /a paid frame may have been sent/, mark);
     rmSync(path, { recursive: true });
   }
-  f.run.tasks[1].startedAt = 'launched'; f.save();
+  const policy = f.run.tasks.find(task => task.specId === 'goal.main');
+  assert.ok(policy.startedAt);
+  assert.deepEqual(policy.dependsOn, ['goal.result']);
+  const generation = policy.goalRoot.generations[0];
+  policy.goalRoot.generations.push({ ...generation, generation: 1 }); f.save();
   assert.equal((await f.check()).ok, false);
-  delete f.run.tasks[1].startedAt; f.save();
+  policy.goalRoot.generations.pop(); f.save();
   const observe = f.p.observe;
   f.p.observe = async () => ({ ...interrupted, unsentOnly: true });
   assert.equal((await f.check()).ok, false, 'zero sends are not proof the lane never began');
@@ -398,3 +407,171 @@ test('interrupted release: unfinished sibling settlement vetoes release; publish
   assert.deepEqual((await f.view()).pendingPublications, []);
   assert.equal((await f.check(idle, idlePort)).plan.alreadyReleased, true);
 });
+
+test('KI-01: a stale root planner uses the separate never-entered policy proof', async t => {
+  const f = await staleResult(t, { rootInterrupted: true });
+  const policy = f.run.tasks.find(task => task.kind === 'goal');
+  assert.equal(policy.startedAt, undefined);
+  assert.deepEqual(policy.dependsOn, ['goal.$rootPlanner.main']);
+  const check = await f.check();
+  assert.ok(check.ok, check.reason);
+  assert.ok(await f.release(f.nextTerms(check)));
+});
+
+test('KI-02: missing, mismatched and extra setup evidence never substitutes for paid receipts', async t => {
+  const f = await staleResult(t);
+  const proof = () => c.goalCampaignOrchestrationOnlyFailure(f.cwd, f.id);
+  const priced = async () => c.goalCampaignRunPaidCost(f.cwd, f.id, null, 1, await proof());
+  const policy = f.run.tasks.find(task => task.kind === 'goal');
+  const result = f.run.tasks.find(task => task.specId === 'goal.result');
+  const gen = policy.goalRoot.generations[0];
+  const add = (name, action) => async () => {
+    const dir = join(f.dir, name);
+    mkdirSync(dir, { recursive: true }); action?.(dir);
+    return () => rmSync(join(f.dir, name.startsWith('goal-native-control/') ? 'goal-native-control' : name), { recursive: true });
+  };
+  const move = name => async () => {
+    const file = join(f.dir, name), saved = `${file}.saved`;
+    renameSync(file, saved); return () => renameSync(saved, file);
+  };
+  const alter = (obj, key, value) => async () => {
+    const original = obj[key]; obj[key] = value; f.save();
+    return () => { if (original === undefined) delete obj[key]; else obj[key] = original; f.save(); };
+  };
+  const request = await add('tasks/task-3/artifacts/request-reservations', dir => writeFileSync(join(dir, `${'a'.repeat(64)}.json`),
+    JSON.stringify({ ...S018_ROOT_RECEIPT, sentCount: 1 })))();
+  assert.deepEqual(await priced(), { known: true, frames: 0, micros: 0 }, 'orchestration receipt and both SDK mirrors do not count as paid');
+  request();
+  const mirror = join(f.cwd, '.pi/workflow-subagents', f.id, 'task-3');
+  const mirrorAttempts = join(mirror, readdirSync(mirror)[0], 'attempts');
+  for (const [label, mutate] of [
+    ['missing compile', move('compiled.json')], ['missing dynamic history', move('dynamic/events.jsonl')],
+    ['missing terminal result', move('tasks/task-3/result.json')], ['missing producer directory', move('tasks/task-3')],
+    ['incorrect dependency', alter(policy, 'dependsOn', ['goal.$rootPlanner.main'])],
+    ['foreign slot', alter(gen, 'slots', { result: 'goal.other' })], ['child reservation', alter(gen, 'children', { child: {} })],
+    ['second launch', alter(result.durableLaunchBarrier, 'records', [...result.durableLaunchBarrier.records, {}])],
+    ['unexpected task', add('tasks/task-4')], ['paid session', add('goal-native-control/sessions')],
+    ['paid text', add('tasks/task-3/goal-paid-text')], ['paid receipt', add('tasks/task-3/goal-paid', dir => writeFileSync(join(dir, '0.json'), '{}'))],
+    ['foreign mirror attempt', async () => { const dir = join(mirrorAttempts, 'extra'); mkdirSync(dir); return () => rmSync(dir, { recursive: true }); }],
+  ]) {
+    const restore = await mutate();
+    assert.equal(await proof(), false, label);
+    assert.equal((await priced()).known, false, label);
+    assert.equal((await f.check()).ok, false, label);
+    restore();
+  }
+  assert.equal(f.journal().some(e => e.type === 'table-stop-release'), false);
+  assert.equal(await proof(), true);
+});
+
+for (const mode of ['LA', 'LD']) test(`KI-03: ${mode} CAS and actual CLI refuse a paused peer while owner publication is pending`, async t => {
+  const f = await staleResult(t, { runs: 180, kV2: mode === 'LD' ? [2] : [], deferStop: true });
+  const [, peer] = f.ws, pp = f.peerPort(peer);
+  await peer.store.requestControl('pause');
+  assert.deepEqual(await c.stepGoalCampaign(peer.store, pp, f.now), { kind: 'paused' });
+  const checkAmend = () => mode === 'LA' ? c.goalCampaignUnknownTrialAmendmentCheck(peer.store, f.plan, pp) : c.goalCampaignBoundAmendmentCheck(peer.store, pp);
+  assert.equal((await checkAmend()).ok, true);
+  const amendTerms = mode === 'LA' ? { ...peer.terms, unknownTrials: c.goalCampaignUnknownTrialRuleV2(f.plan) }
+    : { ...peer.terms, unknownBound: c.GOAL_CAMPAIGN_UNKNOWN_BOUND_RULE_LD };
+  const amend = () => mode === 'LA'
+    ? c.continueGoalCampaignWithUnknownTrialAmendment(f.cwd, f.plan, amendTerms, f.now(), peer.store, pp, 'fixture LA')
+    : c.continueGoalCampaignWithBoundAmendment(f.cwd, f.plan, amendTerms, f.now(), peer.store, pp, 'fixture LD');
+  const owner = f.w.store.campaignId;
+  let caughtRace = false, terms;
+  setRunLeaseTestHooksForTests({ async onBeforeExclusiveLink({ file }) {
+    if (file.endsWith(`/continuations/${owner}.json`)) throw Object.assign(new Error('fixture ENOSPC'), { code: 'ENOSPC' });
+    if (caughtRace || !/\/entries\/\d+\.json$/u.test(file)) return;
+    caughtRace = true;
+    await f.stop();
+    const check = await f.check();
+    assert.ok(check.ok, check.reason);
+    terms = f.nextTerms(check);
+    await assert.rejects(f.release(terms), { code: 'ENOSPC' });
+  } });
+  try { await assert.rejects(amend(), /has not committed/); }
+  finally { setRunLeaseTestHooksForTests(); }
+  assert.ok(caughtRace);
+  assert.match((await checkAmend()).reason, /has not committed/);
+  const before = f.journal(), notices = [];
+  const { workflowGoalCampaignCommand } = await import(U + 'extension.js');
+  await workflowGoalCampaignCommand(`continue ${peer.store.campaignId}`, { cwd: f.cwd, hasUI: true,
+    ui: { notify: text => notices.push(text), custom: () => assert.fail('must not show amendment consent'), select: () => assert.fail('must not show amendment consent') } }, {}, {});
+  assert.ok(notices.some(text => text.includes(`continue ${owner} first`)));
+  assert.deepEqual(f.journal(), before);
+  f.w.store = await f.release(terms);
+  const adopt = await f.check(peer, pp), successor = await f.release(f.nextTerms(adopt, peer), peer, pp);
+  assert.deepEqual(successor.consent.binding.unknownTrials, peer.terms.unknownTrials);
+  assert.equal(f.journal().filter(e => e.type === 'rules-amendment').length, 1, 'only the KI release was recorded');
+});
+
+test('KI-04: KI then KB/KF share per-shard counters, backoffs and stop-bound identities', async t => {
+  const f = await staleResult(t, { n: 2 });
+  let check = await f.check(), terms = f.nextTerms(check);
+  const ki = await f.release(terms);
+  f.w.store = ki; f.w.terms = terms;
+  const p = port(() => f.w.store, f.plan, () => f.w.live(), () => PAID_UNKNOWN, f.started, f.clock);
+  p.observe = f.p.observe;
+  for (const [attempt, delay, observed] of [[1, 60_000, ORCH], [2, 300_000, UNSENT], [3, 900_000, ORCH]]) {
+    f.clock.t += delay;
+    assert.deepEqual(await c.stepGoalCampaign(f.w.store, p, f.now), { kind: 'stopped', reason: 'unknown' });
+    const run = (await f.w.store.readLedger()).runs[0];
+    outcomes.set(run.goalRunId, observed);
+    check = await f.check(f.w, p);
+    assert.equal(check.plan.priorRestarts, attempt);
+    const { interruptedReleaseStopSeq, ...rest } = terms;
+    const nextTerms = { ...rest, restartReleaseStopSeq: check.plan.stopSeq };
+    const before = f.journal();
+    if (attempt === 3) {
+      await assert.rejects(f.release(nextTerms, f.w, p), /already had 3 restarts/);
+      assert.deepEqual(f.journal(), before);
+      break;
+    }
+    await assert.rejects(f.release(terms, f.w, p), /bind this table stop/);
+    const next = await f.release(nextTerms, f.w, p);
+    assert.equal((await next.readLedger()).runs[0].restarts.at(-1).notBefore, f.now() + (attempt === 1 ? 300_000 : 900_000));
+    assert.notEqual(next.campaignId, f.w.store.campaignId);
+    assert.equal((await f.release(nextTerms, f.w, p)).campaignId, next.campaignId, 'same release retries idempotently');
+    assert.equal((await c.verifyGoalCampaignLedger(await c.openGoalCampaign(f.cwd, next.campaignId), p)).kind, 'verified');
+    f.w.store = next; f.w.terms = terms = nextTerms;
+  }
+});
+
+test('KI-04: two interrupted releases on one shard bind different stop sequences', async t => {
+  const f = await staleResult(t, { n: 1 });
+  const first = f.nextTerms(await f.check()), original = f.w.store;
+  const successor = await f.release(first);
+  assert.equal((await c.recoverGoalCampaignContinuation(original)).campaignId, successor.campaignId);
+  f.w.store = successor; f.w.terms = first;
+  f.clock.t += 60_000;
+  const p = port(() => f.w.store, f.plan, () => f.w.live(), () => interrupted, f.started, f.clock);
+  assert.deepEqual(await c.stepGoalCampaign(successor, p, f.now), { kind: 'paused' });
+  const id = (await successor.readLedger()).runs[0].goalRunId;
+  await staleGoal(U, f.cwd, id);
+  p.observe = async id => ({ ...interrupted, orchestrationOnly: await c.goalCampaignOrchestrationOnlyFailure(f.cwd, id) });
+  assert.equal(await c.confirmGoalCampaignResume(successor, p, async () => true), 'resumed');
+  assert.deepEqual(await c.stepGoalCampaign(successor, p, f.now), { kind: 'stopped', reason: 'interrupted' });
+  const check = await f.check(f.w, p), second = f.nextTerms(check);
+  assert.notEqual(first.interruptedReleaseStopSeq, second.interruptedReleaseStopSeq);
+  await assert.rejects(f.release(first, f.w, p), /bind this stop/);
+  const next = await f.release(second, f.w, p);
+  assert.equal(new Set([original.campaignId, successor.campaignId, next.campaignId]).size, 3);
+  assert.equal((await c.recoverGoalCampaignContinuation(successor)).campaignId, next.campaignId);
+});
+
+const oldUnit = process.env.KI_6482F8F_UNIT_DIR;
+test('KI compatibility: 6482f8f scheduler, journal and ledger for the documented run-64 shape',
+  { skip: oldUnit ? false : 'Set KI_6482F8F_UNIT_DIR to the compiled 6482f8f checkout' }, async t => {
+    const unit = `${realpathSync(oldUnit)}/`, writer = await import(unit + 'goal-campaign.js');
+    const f = await staleResult(t, { writer, engine: unit, runs: 180, index: 64, fixedId: 'workflow_mx4jfjf8_7cc5b6' });
+    const source = f.w.store.campaignId;
+    f.w.live = () => c.goalCampaignBindingNow(f.plan.planPath, f.w.terms);
+    f.w.store = await c.openGoalCampaign(f.cwd, source);
+    assert.equal((await c.verifyGoalCampaignLedger(f.w.store, f.p)).kind, 'verified');
+    const check = await f.check();
+    assert.ok(check.ok, check.reason);
+    assert.deepEqual([check.plan.index, check.plan.goalRunId, check.plan.interruptedBeforePaid.tableRestart], [64, f.id, 1]);
+    const child = await f.release(f.nextTerms(check));
+    const ledger = await child.readLedger();
+    assert.equal(ledger.runs[63].restarts[0].goalRunId, f.id);
+    assert.deepEqual([ledger.settledCostMicros, c.goalCampaignUnknownTrialCount(f.journal())], [21 * 100 + 250_000, 0]);
+  });

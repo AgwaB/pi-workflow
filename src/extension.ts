@@ -4970,6 +4970,7 @@ async function goalCampaignLiveTerms(ctx: ExtensionContext, api: ExtensionAPI, b
 	readonly reclassified?: import("./goal-campaign.js").GoalCampaignReclassification;
 	readonly preStartRelease?: import("./goal-campaign.js").GoalCampaignPreStartRelease;
 	readonly interruptedReleaseStopSeq?: number;
+	readonly restartReleaseStopSeq?: number;
 	readonly unknownBound?: import("./goal-campaign.js").GoalCampaignUnknownBoundRule },
 	plan: import("./goal-campaign.js").GoalCampaignPlan) {
 	const campaign = await import("./goal-campaign.js");
@@ -4992,6 +4993,7 @@ async function goalCampaignLiveTerms(ctx: ExtensionContext, api: ExtensionAPI, b
 		...(binding.reclassified !== undefined ? { reclassified: binding.reclassified } : {}),
 		...(binding.preStartRelease !== undefined ? { preStartRelease: binding.preStartRelease } : {}),
 		...(binding.interruptedReleaseStopSeq !== undefined ? { interruptedReleaseStopSeq: binding.interruptedReleaseStopSeq } : {}),
+		...(binding.restartReleaseStopSeq !== undefined ? { restartReleaseStopSeq: binding.restartReleaseStopSeq } : {}),
 		// LD: a continuation's consented corrected unknown-trial bound rule is part of its binding as well.
 		...(binding.unknownBound !== undefined ? { unknownBound: binding.unknownBound } : {}) };
 }
@@ -5002,7 +5004,7 @@ async function goalCampaignLiveTerms(ctx: ExtensionContext, api: ExtensionAPI, b
  * plan's sealed concurrency at once (each still a normal Goal run with its own host-bound supervisor, engine.ts watchRun key
  * `${cwd}\0${runId}`).
  */
-async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, api: ExtensionAPI,
+export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, api: ExtensionAPI,
 	goalProduct: { runtime: WorkflowGoalEngineRuntime } | undefined): Promise<void> {
 	const campaign = await import("./goal-campaign.js");
 	const commands = await import("./goal-workflow-commands.js");
@@ -5292,6 +5294,8 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 			emit(ctx, `Campaign continuation committed. To choose Run, use /workflow goal campaign resume ${recovered.campaignId}.`, "info");
 			return;
 		}
+		const publication = await campaign.goalCampaignOtherPublicationBlocker(store);
+		if (publication) { emit(ctx, `Campaign ${store.campaignId} cannot continue: ${publication}.`, "warning"); return; }
 		// KB (parent decision B): sanctioned continuation of the SAME table after a table stop whose cause is orchestration-only
 		// (no paid frame sent). The records are re-derived first; then a NEW consent (Run) under the amended rules (infra-restart v3).
 		const verified = await campaign.verifyGoalCampaignLedger(store, port);
@@ -5343,8 +5347,13 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 		const interrupted = check.plan.interruptedBeforePaid;
 		const toRule = trial || preStart || interrupted ? store.consent.binding.infraRestart ?? null : campaign.goalCampaignInfraRestartRuleV4(plan);
 		if (!toRule) { emit(ctx, "Campaign cannot continue: the plan has no cost estimate (no restart rule).", "warning"); return; }
-		const { infraRestart: _old, reclassified: _prior, ...kept } = store.consent.binding;
-		const releaseTerms = interrupted ? { interruptedReleaseStopSeq: check.plan.stopSeq, preStartRelease: undefined } : {};
+		const { infraRestart: oldRule, reclassified: _prior, ...kept } = store.consent.binding;
+		const releaseTerms = trial ? {} : {
+			interruptedReleaseStopSeq: interrupted ? check.plan.stopSeq : undefined,
+			preStartRelease: preStart,
+			restartReleaseStopSeq: !interrupted && !preStart && campaign.goalCampaignRuleSha256(oldRule ?? null) === campaign.goalCampaignRuleSha256(toRule)
+				? check.plan.stopSeq : undefined,
+		};
 		// KP: an unknown-trial release keeps every sealed rule; the new consent carries the reclassification of the stopping run.
 		const terms = await goalCampaignLiveTerms(ctx, api, { ...kept, ...releaseTerms, infraRestart: toRule, ...(preStart ? { preStartRelease: preStart } : {}), ...(trial ? { reclassified: {
 			schema: "goal-campaign-unknown-trial-reclassification-v1" as const, stopSeq: check.plan.stopSeq, index: check.plan.index,
