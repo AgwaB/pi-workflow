@@ -59,6 +59,8 @@ export async function staleGoal(unit, cwd, runId, rootInterrupted = false) {
       const { options, n } = pending.get(runId);
       const artifactDir = join(cwd, options.runsDir, runId, 'attempts', attemptId);
       await mkdir(artifactDir, { recursive: true });
+      // as the pinned SDK registry: an (empty) per-task `.locks` directory remains beside the backend run after it ends
+      await mkdir(join(cwd, options.runsDir, '.locks'), { recursive: true });
       const stale = rootInterrupted || n === 2, status = stale ? 'failed' : 'completed';
       const control = { schema: 'goal-root-plan-v1', digest: workflowDefinitionFingerprint(admitted), proposedTasks: [{ id: 'result', prompt: 'Produce initial result' }] };
       const times = { startedAt: new Date().toISOString(), completedAt: new Date().toISOString() };

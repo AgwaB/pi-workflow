@@ -7,6 +7,7 @@ import { projectDynamicState } from "./dynamic-state.js";
 import { workflowDefinitionFingerprint as fingerprint } from "./execution-profile.js";
 import { readPrestartMetadata as metadata } from "./goal-campaign-prestart.js";
 import { hasNonSpawnableWorkflowLaunchAuthority } from "./launch-authority.js";
+import { workflowTaskSessionId } from "./launch-session.js";
 import { workflowRunDir } from "./store.js";
 import type { WorkflowRunRecord, WorkflowTaskRunRecord } from "./types.js";
 
@@ -21,6 +22,9 @@ const paid = (name: string) => /^(?:goal-native|goal-paid|paid-lane|paid-frames?
 const unexpected = (name: string) => paid(name) || /^(?:goal-(?:evidence|recover(?:y|ed)|prestart|origin-apply)|(?:raw\.invalid|result\.transient)-attempt)(?:[-.]|$)/iu.test(name);
 const info = (path: string) => lstat(path).catch(error => { if (error.code === "ENOENT") return null; throw error; });
 const isDir = async (path: string) => (await info(path))?.isDirectory() === true;
+// KI r2 (KI-R2-01): the pinned SDK registry keeps an (empty) `.locks` directory beside the backend run after a normal exit.
+// Accept it only as a real, empty directory; an active lock, a pruning remnant, a symlink or anything else is still refused.
+const emptyRealDir = async (path: string) => { const s = await info(path); return !!s && s.isDirectory() && !s.isSymbolicLink() && (await readdir(path)).length === 0; };
 
 // Inspect names and file types, not log/session contents. A single headless mirror is
 // ordinary Goal work; a foreign task, run or attempt in the mirror is not.
@@ -71,7 +75,9 @@ async function setupWorker(dir: string, mirror: string, run: Row, task: Row): Pr
 		|| !row(terminal.subagent) || terminal.subagent.runId !== backend || terminal.subagent.attemptId !== attempt
 		|| terminal.subagent.failureKind !== "stale"))) return false;
 	const mirrorRun = join(mirror, backend), attempts = join(mirrorRun, "attempts");
-	if (!await isDir(mirror) || !only(await readdir(mirror), backend) || !await isDir(mirrorRun) || !await cleanTree(mirrorRun)
+	const mirrorEntries = await isDir(mirror) ? await readdir(mirror) : null;
+	if (!mirrorEntries || !only(mirrorEntries.filter(name => name !== ".locks"), backend)
+		|| (mirrorEntries.includes(".locks") && !await emptyRealDir(join(mirror, ".locks"))) || !await isDir(mirrorRun) || !await cleanTree(mirrorRun)
 		|| !await isDir(attempts) || !only(await readdir(attempts), attempt) || !await isDir(join(attempts, attempt))) return false;
 	const m = await metadata(join(mirrorRun, "run.json"));
 	const result = await metadata(join(attempts, attempt, "result.json"));
@@ -79,6 +85,14 @@ async function setupWorker(dir: string, mirror: string, run: Row, task: Row): Pr
 		|| m.activeAttemptId !== null || m.interrupt !== undefined || !Array.isArray(m.attempts) || m.attempts.length !== 1 || !row(m.attempts[0])
 		|| m.attempts[0].attemptId !== attempt || result.runId !== backend || result.attemptId !== attempt
 		|| m.status !== result.status || m.attempts[0].status !== result.status) return false;
+	// KI r2 (KI-R2-02): a session the SDK recorded must be this task's session; a terminal failure reason the registry recorded
+	// for the run or its attempt must agree with the attempt result (stale reconcile leaves the session optional).
+	const expectedSession = workflowTaskSessionId(run as unknown as WorkflowRunRecord, task as unknown as WorkflowTaskRunRecord);
+	const meta = row(result.metadata) ? result.metadata : {};
+	const sessions = [meta.sessionId, row(meta.session) ? meta.session.id : undefined].filter(value => value !== undefined);
+	if (sessions.some(value => value !== expectedSession)) return false;
+	if ((m.failureKind !== undefined && m.failureKind !== result.failureKind)
+		|| (row(m.attempts[0]) && m.attempts[0].failureKind !== undefined && m.attempts[0].failureKind !== result.failureKind)) return false;
 	return task.status === "completed" ? result.status === "completed" : result.status === "failed" && result.failureKind === "stale";
 }
 
@@ -93,6 +107,16 @@ export async function interruptedGoalSetupOnly(cwd: string, runId: string): Prom
 		|| graph?.schemaVersion !== 1 || graph.name !== run.name || graph.type !== run.type
 		|| fingerprint(graph.backend) !== fingerprint(run.backend)
 		|| !Array.isArray(graph.tasks) || !Array.isArray(run.tasks) || graph.tasks.length !== run.tasks.length) return false;
+	// KI r2 (KI-R2-03): a recovery successor (another run whose goalRecovery.fromRunId names this run) means the trial was already
+	// recovered separately; an unreadable run record means that cannot be ruled out. Either way this is not a pre-paid restart.
+	const root = join(await realpath(cwd), ".pi", "workflows");
+	for (const entry of await readdir(root, { withFileTypes: true })) {
+		if (!entry.isDirectory() || entry.name === runId || !entry.name.startsWith("workflow_")) continue;
+		const other = await metadata(join(root, entry.name, "run.json"));
+		if (!other) return false;
+		const recovery = other.goalRecovery;
+		if (row(recovery) && recovery.fromRunId === runId) return false;
+	}
 	const tasks = new Map<string, Row>(), compiled = new Map<string, Row>();
 	for (const [i, task] of run.tasks.entries()) {
 		const spec: unknown = graph.tasks[i];

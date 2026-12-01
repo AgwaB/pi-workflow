@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { staleGoal } from './helpers/ki-stale-goal.mjs';
@@ -449,7 +449,13 @@ test('KI-02: missing, mismatched and extra setup evidence never substitutes for 
   assert.deepEqual(await priced(), { known: true, frames: 0, micros: 0 }, 'orchestration receipt and both SDK mirrors do not count as paid');
   request();
   const mirror = join(f.cwd, '.pi/workflow-subagents', f.id, 'task-3');
-  const mirrorAttempts = join(mirror, readdirSync(mirror)[0], 'attempts');
+  assert.deepEqual(readdirSync(mirror).filter(name => name === '.locks'), ['.locks'], 'the SDK registry lock directory is present as in production');
+  const backendDir = join(mirror, readdirSync(mirror).filter(name => name !== '.locks')[0]);
+  const mirrorAttempts = join(backendDir, 'attempts');
+  const editJson = (file, edit) => async () => { const saved = readFileSync(file, 'utf8'); const v = JSON.parse(saved); edit(v); writeFileSync(file, JSON.stringify(v));
+    return () => writeFileSync(file, saved); };
+  const attemptResult = join(mirrorAttempts, readdirSync(mirrorAttempts)[0], 'result.json');
+  const successorDir = join(f.cwd, '.pi', 'workflows', 'workflow_ki_successor');
   for (const [label, mutate] of [
     ['missing compile', move('compiled.json')], ['missing dynamic history', move('dynamic/events.jsonl')],
     ['missing terminal result', move('tasks/task-3/result.json')], ['missing producer directory', move('tasks/task-3')],
@@ -461,6 +467,18 @@ test('KI-02: missing, mismatched and extra setup evidence never substitutes for 
     ['unexpected task', add('tasks/task-4')], ['paid session', add('goal-native-control/sessions')],
     ['paid text', add('tasks/task-3/goal-paid-text')], ['paid receipt', add('tasks/task-3/goal-paid', dir => writeFileSync(join(dir, '0.json'), '{}'))],
     ['foreign mirror attempt', async () => { const dir = join(mirrorAttempts, 'extra'); mkdirSync(dir); return () => rmSync(dir, { recursive: true }); }],
+    // KI r2: an active/left-over SDK lock or a symlinked lock directory is not the normal empty registry directory
+    ['non-empty SDK lock directory', async () => { const file = join(mirror, '.locks', 'x.lock'); writeFileSync(file, '1'); return () => rmSync(file); }],
+    ['symlinked SDK lock directory', async () => { const d = join(mirror, '.locks'); renameSync(d, `${d}.saved`); symlinkSync(f.cwd, d);
+      return () => { rmSync(d); renameSync(`${d}.saved`, d); }; }],
+    // KI r2: an SDK-recorded session that is not this task's session, or a registry failure reason that disagrees
+    ['foreign SDK session', editJson(attemptResult, v => { v.metadata = { ...(v.metadata ?? {}), sessionId: 'pi-workflow.other-run.task-3' }; })],
+    ['registry failure reason disagrees', editJson(join(backendDir, 'run.json'), v => { v.failureKind = 'aborted'; })],
+    // KI r2: a recovery successor of this run, or an unreadable run record that could be one
+    ['recovery successor', async () => { mkdirSync(successorDir, { recursive: true });
+      writeFileSync(join(successorDir, 'run.json'), JSON.stringify({ schemaVersion: 1, runId: 'workflow_ki_successor', goalRecovery: { fromRunId: f.id } }));
+      return () => rmSync(successorDir, { recursive: true }); }],
+    ['unreadable sibling run record', async () => { mkdirSync(successorDir, { recursive: true }); return () => rmSync(successorDir, { recursive: true }); }],
   ]) {
     const restore = await mutate();
     assert.equal(await proof(), false, label);

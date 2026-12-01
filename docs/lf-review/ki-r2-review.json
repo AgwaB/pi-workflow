@@ -1,0 +1,104 @@
+{
+  "summary": "BLOCKED — run 64는 고정 SDK가 정상적으로 남기는 `.locks` 디렉터리 때문에 해제되지 않는다. r1의 `goal.main.startedAt`·`task.generated` 오판은 고쳤지만, 이번에는 SDK mirror의 정상 항목을 외부 실행 흔적으로 오판한다. 6482f8f 호환 테스트도 실제 scheduler는 사용하되 SDK registry writer는 대체하므로 이 차이를 검출하지 못한다. KI-03의 형제 publication 차단과 KI-04의 restart 집계는 해소됐다. 배포 전에 고칠 차단 사유는 중복 과금이 아니라 복구 실패다.",
+  "changedFiles": [
+    "src/extension.ts",
+    "src/goal-campaign-interrupted-proof.ts",
+    "src/goal-campaign.ts",
+    "test/unit/goal-kf-campaign-unsent-release.test.mjs",
+    "test/unit/goal-lf-campaign-partition-fork.test.mjs",
+    "test/unit/helpers/ki-stale-goal.mjs"
+  ],
+  "verification": {
+    "status": "읽기 전용 정적 독립 검토 완료. 빌드·테스트를 직접 실행하지 않았다.",
+    "evidence": [
+      "HEAD ref 39c9fbe를 확인하고, 패킷의 r1 판정·사건 기록·변경 diff를 최종 소스 및 설치된 @agwab/pi-subagent 0.7.2의 writer와 대조했다.",
+      "src/engine.ts:7322-7325, 7357-7362, 7536-7583, 9939-9987: 실제 scheduler가 최초 generation, result 생성 이벤트와 compiled task, policy의 변경된 의존성을 기록한다. KI는 spec ID와 task instance ID를 구분하고, 이벤트를 재투영한 state.json도 대조한다.",
+      "src/engine.ts:7599-7629, src/goal-execution-native-factory.ts:653-709, src/goal-execution-controller.ts:143-152: native handoff와 유료 driver는 최초 result의 생성과 별개다. 전송 전 원 run의 goal-native-control 저장소를 연다. 후속 generation·child·추가 task·native 및 paid 흔적을 남긴 정상 실행이 단일 stale 중단만으로 KI를 통과하는 경로는 찾지 못했다.",
+      "src/subagent-backend.ts:3330-3332, 3560-3577, 7831과 SDK src/orchestrate/async.ts:270-298, src/artifacts/registry.ts:442-451, 496-520, 574-580을 연결해 task별 mirror 바로 아래에 `.locks`가 생기는 것을 확인했다. proper-lockfile/lib/lockfile.js:88-94는 개별 lock만 제거한다.",
+      "부모 보고: build exit 0, 대상 테스트 20개 중 19 pass·1 skip, 구버전 빌드를 지정한 호환 테스트 별도 PASS, 관련 테스트 482개 중 474 pass·8 skip·0 fail. 호환 테스트의 staleGoal도 동일한 SDK 대역을 쓴다. 전체 unit 최종 결과는 패킷에 없다."
+    ]
+  },
+  "blockers": [
+    "KI-R2-01 (halt-only): 실제 SDK writer가 만든 task mirror를 setupWorker가 거부한다. 실측 파일이나 `.locks`를 지우지 말고 판독기와 fixture를 고쳐야 한다."
+  ],
+  "limitations": [
+    "실측 작업 폴더는 읽지 않았다. wouldSucceed는 사건 요약과 배포 의존성의 정상 쓰기 경로에 대한 판정이며, run 64 원본을 직접 검사한 결과가 아니다.",
+    "SHA256SUMS는 읽었으나 해시를 독립 재계산하지 않았다. 명령 실행·수정·네트워크·다른 에이전트 사용은 없었다.",
+    "6482f8f가 쓴 기존 기록을 새 코드로 읽는 호환성과, 구버전 프로세스가 새 KI publication fence를 집행하는 것은 다르다. 후자는 보장되지 않으므로 세 worker 모두 같은 수정본을 사용해야 한다."
+  ],
+  "details": {
+    "verdict": "BLOCKED",
+    "resolved": [
+      {
+        "id": "KI-01",
+        "resolved": false,
+        "note": "최초 result 생산 단계의 그래프 판정은 해소됐다. 실제 scheduler 기반 fixture도 startedAt, generation 0의 result slot, task.generated, dependency skip을 보존한다. 그러나 실제 SDK mirror 판독에서 먼저 실패하므로 run 64 복구라는 수용 조건은 미충족이다."
+      },
+      {
+        "id": "KI-02",
+        "resolved": false,
+        "note": "compiled/event/state, task 디렉터리, 단일 launch 권한·attempt·terminal mirror를 맞추고 누락 시 거절하는 부분은 개선됐다. 다만 SDK가 실제로 기록하는 session·실패 사유의 명시적 모순과, 원 run 바깥에만 남은 recovery successor는 확인하지 않는다. 아래 두 잔여 위험은 정상 paid 전송이 단일 stale만으로 통과한다는 뜻이 아니다."
+      },
+      {
+        "id": "KI-03",
+        "resolved": true,
+        "note": "미완료 KI release는 retire까지 publication fence다. 형제 CLI는 LA/LD 동의 선택 전에 owner 재시도를 안내하고, LA/LD 사전 검사와 amendment append CAS에서도 다시 거절한다. 테스트는 paused 형제의 실제 CLI와 CAS 경쟁을 모두 다룬다."
+      },
+      {
+        "id": "KI-04",
+        "resolved": true,
+        "note": "KB/KF·KS·KI는 해당 terminal run 전의 infra-failed 및 비-K restart release를 같은 restartHistory로 세고 owner attempt와 맞춘다. 같은 규칙의 후속 release는 stopSeq로 구분하고 같은 release의 재시도는 같은 ID다. 180-shard 표에서는 shard당 3회, 표 전체 10회, 60/300/900초이며 KI는 owner에게만 봉인된 Goal-work 최악 비용을 이월하고 K를 쓰지 않는다. KI→KB/KF 혼합 이력과 네 번째 release 쓰기 전 거절 테스트가 있다."
+      }
+    ],
+    "findings": [
+      {
+        "id": "KI-R2-01",
+        "severity": "blocker",
+        "consequence": "halt-only",
+        "fileLine": "src/goal-campaign-interrupted-proof.ts:73-75, 117-119, 164; node_modules/@agwab/pi-subagent/src/artifacts/registry.ts:442-451, 496-520; test/unit/helpers/ki-stale-goal.mjs:37-84; test/unit/raw-host-fixture.mjs:5-27",
+        "scenario": "실제 async headless launch의 runsDir는 workflow-subagents/<workflow>/<task>다. SDK registry는 그 아래 `.locks/<backendRunId>.lock`을 사용하고 정상 종료 후에도 부모 `.locks`는 남긴다. KI의 `only(await readdir(mirror), backend)`는 같은 위치에 backend 디렉터리 하나만 허용한다. 사건에서 workflow 수준에 task-1·task-3만 있다는 사실과 task별 `.locks`의 존재는 모순되지 않는다.",
+        "impact": "추가 장애가 없어도 completed planner인 task-1의 setupWorker에서 false다. task-3도 같은 구조다. owner가 유료 lane 미시작을 증명하지 못해 release·새 claim·비용 이월이 모두 일어나지 않는다. fixture는 runSubagent를 대체하고 mirror JSON을 직접 써 registry lock 디렉터리가 없다.",
+        "minimalFix": "backend run 하나라는 제약은 유지하되, 고정 SDK의 예약 항목 `.locks`를 backend와 구분한다. 존재하면 실제 디렉터리이고 비어 있을 때만 허용하고, 활성 lock·pruning 잔재·symlink·다른 run은 계속 거절한다.",
+        "regressionTest": "provider 없이 고정 SDK의 registry writer로 두 task의 mirror를 만들고 terminal commit 후 `.locks`가 남은 상태에서 6482f8f scheduler의 run-64 형태가 owner release까지 성공해야 한다. `.locks` 안에 미해결 항목이 있거나 다른 backend run을 하나 더 두면 release가 없어야 한다."
+      },
+      {
+        "id": "KI-R2-02",
+        "severity": "minor",
+        "consequence": "spend-risk",
+        "fileLine": "src/goal-campaign-interrupted-proof.ts:53-82; src/launch-session.ts:11-27; node_modules/@agwab/pi-subagent/src/runners/headless-model.ts:185-226; node_modules/@agwab/pi-subagent/src/artifacts/registry.ts:1052-1079",
+        "scenario": "launch grant의 예상 session/attempt는 검증하지만 SDK attempt result의 `metadata.sessionId`·`metadata.session.id`는 대조하지 않는다. SDK registry가 run과 attempt 양쪽에 쓰는 `failureKind`도 검사하지 않는다. 다른 조건이 수용되는 fixture에서 SDK result가 다른 session을 명시하거나 mirror attempt가 stale 이외의 실패를 명시해도 이 비교는 통과한다.",
+        "impact": "명시적으로 충돌하는 기록도 orchestrationOnly의 근거가 되어 빈 paid 영수증을 known zero로 바꿀 수 있다. 단, 서로 일치하는 최초 generation 증거와 native 저장소 부재도 필요하다. 현재 writer가 정상적으로 보낸 paid frame을 이 누락 하나로 놓치는 경로는 확인되지 않았다.",
+        "minimalFix": "예상 session은 workflowTaskSessionId로 계산하고, SDK가 session ID를 기록한 경우에는 일치시킨다. registry run·attempt의 terminal 실패 사유도 실제 writer 형식에 맞춰 result와 대조한다. stale reconcile이 남기지 않는 선택적 session 정보까지 필수로 만들 필요는 없다.",
+        "regressionTest": "실제 registry 형태에서 session ID 하나만 다른 경우, 또는 attempt.failureKind 하나만 result와 다른 경우 각각 proof=false, 유료 영수증 부재 시 known=false를 확인한다. session metadata가 없는 정상 stale reconcile은 허용한다."
+      },
+      {
+        "id": "KI-R2-03",
+        "severity": "minor",
+        "consequence": "spend-risk",
+        "fileLine": "src/goal-campaign-interrupted-proof.ts:90-94, 113-119; src/goal-workflow-recovery.ts:109-115; src/extension.ts:5159-5166, 5596-5614, 5628-5631",
+        "scenario": "부모가 별도로 ordinary Goal recovery에 동의해 후속 run이 생성됐지만 원 run의 goal-recovery.json 쓰기만 실패하고 lease는 해제된 경우다. 엔진의 resume는 후속 run의 `goalRecovery.fromRunId`도 권위 있는 증거로 본다. ordinary status에는 `recoveredBy`가 나오지만 campaign outcome 변환은 이 필드를 버리고, KI는 원 run 쪽만 검사한다.",
+        "impact": "mirror 차단을 고친 뒤에는 이미 별도로 복구된 shard를 또 KI restart로 제시할 수 있다. 원 run에 paid frame이 있었다는 문제가 아니라, 후속 run의 작업을 모른 채 같은 trial을 다시 시작하는 위험이다. 별도 부모 동의와 marker 기록 실패가 필요하며, run 64 사건에는 그런 recovery가 보고되지 않았다.",
+        "minimalFix": "KI 관측에서 권위 있는 `recoveredBy`가 있으면 거절하고, 후속 이력을 판독할 수 없는 경우에도 미복구로 단정하지 않는다. 원 run의 marker·recovery lock 검사도 유지한다.",
+        "regressionTest": "원 run의 mirror와 최초 generation은 정상으로 둔 채, recovery successor 생성 후 원본 marker 쓰기만 실패시킨다. ordinary status가 successor를 보고하는 동안 owner continue는 amendment·release를 기록하지 않아야 한다."
+      }
+    ],
+    "incidentWalkthrough": {
+      "steps": [
+        "w1 run 64는 최초 interrupted 관측에서 paused가 된다. 부모의 resume 동의 뒤 in-place 재개가 거절되어 같은 Goal ID가 266 settling → 267 terminal interrupted → 268 table-stop으로 정산된다. 표시된 최소 $0.082는 paid frame의 영수증이 아니다.",
+        "v4 owner는 267/268을 같은 정지의 terminal과 설명으로 연결한다. w2 run 74의 claim은 265이고 269는 running 기록이므로 ‘stop 뒤 새 claim’ 검사를 위반하지 않는다. 다른 열린 stop·미완료 settlement·상한 소진이 없다면 owner 증명 단계에 도달한다.",
+        "task-1 완료 뒤 task-2가 startedAt을 기록하고 generation 0에서 task-3 goal.result를 생성한다. goal.main은 goal.result를 기다리며 pending으로 돌아가고, result의 stale 실패 뒤 dependency skip이 된다. 이 순서는 native handoff 전이며 r2의 그래프 조건과 양립한다.",
+        "그러나 증명기는 result 분기를 마치기 전에 task-1의 terminal SDK mirror를 검사한다. 고정 SDK의 task-1 아래에는 backend와 `.locks`가 함께 있으므로 74행에서 false다. goal-native-control 부재나 task-3의 올바른 stale terminal은 이 거절을 뒤집지 않는다.",
+        "따라서 beforePaidInterrupt가 성립하지 않아 w1의 release 동의·restart 슬롯 예약 전에 끝난다. w2·w3가 채택할 publication도, 새 비용이나 K 사용도 없다."
+      ],
+      "wouldSucceed": false,
+      "risks": [
+        "실측 mirror에서 `.locks`를 삭제하거나 모든 숨김 항목을 일괄 무시하는 것은 수정이 아니다. 정상 빈 registry 디렉터리와 진행 중인 mutation을 구분해야 한다.",
+        "수정 후에도 형제 settlement가 열려 있거나 다른 stop이 생기면 owner release는 독립적으로 거절되는 것이 맞다. watcher의 pause는 owner publication이나 새 shard claim을 대신하지 않는다."
+      ]
+    },
+    "notReviewed": [
+      "실측 원본, 실제 계정·청구·프로세스 및 watcher 실행 상태",
+      "전체 unit 최종 결과와 실 SDK를 사용한 3-process 장애 주입 실행"
+    ]
+  }
+}
