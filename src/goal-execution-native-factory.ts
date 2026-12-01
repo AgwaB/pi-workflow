@@ -698,9 +698,10 @@ function reserveWorkflowGoalPaidNativeFactory(lifetime: PreparedWorkflowGoalHost
         // HF: nothing consumed from the whole-Goal Root ledger since staging.
         paidRequestsUnchangedSinceView(entry.requestLedger, workflowGoalHostRequestBudget(lifetime).ceilingSnapshot().used);
         assertGoalExecutionCaptureBinding(capture, lifetime, 0, entry.operationId);
+        const snapshotHash = goalExecutionCapturedSnapshotHash(goalExecutionCapturedSnapshot(capture));
         const codeToolsPlan = goalExecutionDockerInputs(capture).commitment.codeToolsPlan;
         const next: PaidRelease = Object.freeze({ operationId: request.operationId, requestFingerprint: request.requestFingerprint,
-          snapshotHash: goalExecutionCapturedSnapshotHash(goalExecutionCapturedSnapshot(capture)),
+          snapshotHash,
           planHash: goalExecutionDockerInputs(capture).commitment.requestPlan?.hash ?? null,
           ...(codeToolsPlan ? { planHash: codeToolsPlan.hash } : {}) });
         if (phaseBUsed || (release !== undefined && goalJson(release) !== goalJson(next))) fail("PAID_RELEASE_REPLACED");
