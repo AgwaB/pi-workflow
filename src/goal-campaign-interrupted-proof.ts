@@ -97,7 +97,7 @@ export async function interruptedGoalSetupOnly(cwd: string, runId: string): Prom
 	for (const [i, task] of run.tasks.entries()) {
 		const spec: unknown = graph.tasks[i];
 		if (!row(task) || !id(task.taskId) || typeof task.specId !== "string" || tasks.has(task.specId) || !row(spec) || spec.id !== task.specId
-			|| spec.taskId !== task.taskId || spec.stageId !== task.stageId || spec.kind !== task.kind || !Array.isArray(spec.dependsOn)
+			|| spec.stageId !== task.stageId || spec.kind !== task.kind || !Array.isArray(spec.dependsOn)
 			|| fingerprint(spec.dependsOn) !== fingerprint(task.dependsOn) || task.terminalBarrier !== undefined
 			|| !absent(task, "generation sourceGeneration") || !absent(spec, "generation sourceGeneration")) return false;
 		tasks.set(task.specId, task); compiled.set(task.specId, spec);
