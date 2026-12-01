@@ -5282,6 +5282,11 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 		return;
 	}
 	if (sub === "continue") {
+		const recovered = await campaign.recoverGoalCampaignContinuation(store, continueStopLineMicros);
+		if (recovered) {
+			emit(ctx, `Campaign continuation committed. To choose Run, use /workflow goal campaign resume ${recovered.campaignId}.`, "info");
+			return;
+		}
 		// KB (parent decision B): sanctioned continuation of the SAME table after a table stop whose cause is orchestration-only
 		// (no paid frame sent). The records are re-derived first; then a NEW consent (Run) under the amended rules (infra-restart v3).
 		const verified = await campaign.verifyGoalCampaignLedger(store, port);

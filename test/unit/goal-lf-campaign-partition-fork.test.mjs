@@ -414,6 +414,7 @@ for (const kind of ['unknown-trial', 'restart']) for (const boundary of ['slot',
       if (boundary === 'journal') assert.equal((await operation).status, restart ? 'infra-failed' : 'unknown-trial');
       else await assert.rejects(operation, /injected C3-01/);
     } finally { setRunLeaseTestHooksForTests(); }
+    if (boundary === 'ledger') assert.deepEqual((await f.view()).pendingSettlements, [1]);
     const sibling = await f.resume(ids[1]);
     assert.ok(existsSync(join(f.journalDir, 'slots', `${kind}-1.json`)));
     if (boundary === 'slot') {
@@ -424,7 +425,7 @@ for (const kind of ['unknown-trial', 'restart']) for (const boundary of ['slot',
       const reopened = await f.resume(ids[0], outcome);
       assert.equal((await reopened.step()).status, restart ? 'infra-failed' : 'unknown-trial');
     }
-    if (boundary === 'ledger') assert.deepEqual((await f.view()).pendingSettlements, [1]);
+    if (boundary === 'ledger') assert.deepEqual((await f.view()).pendingSettlements, [], 'resume recovers before asking');
     const other = await f.resume(ids[2]);
     for (const worker of [sibling, other]) {
       let step;
@@ -572,4 +573,335 @@ test('UI-01: fork distinguishes caps, and sequential LD uses live table cell cos
     }, f.time), 'resumed');
   }
   assert.equal((await f.view()).settledCostMicros, 64_300);
+});
+
+const disk = (dir, name = 'ledger.json') => JSON.parse(readFileSync(join(dir, name), 'utf8'));
+const noStart = (store, adapter, now) => c.stepGoalCampaign(store, { ...adapter, start: () => assert.fail('unexpected paid start') }, now);
+
+for (const point of ['stop link fails', 'ledger rename fails', 'after stopped ledger']) {
+  test(`R2-STOP: drift ${point}`, async () => {
+    const f = await fixture({ runs: 9, kp: false }), ids = await f.fork(), w = await f.resume(ids[0]);
+    assert.equal((await w.step()).status, 'achieved');
+    w.adapter.currentBindingSha256 = async () => null;
+    const before = await f.journal();
+    setRunLeaseTestHooksForTests({
+      onBeforeAtomicRename({ file }) { if (point === 'ledger rename fails' && file === join(w.store.dir, 'ledger.json')) throw Error('drift crash'); },
+      onBeforeExclusiveLink({ file }) { if (point === 'stop link fails' && file.startsWith(entriesPath(f))) throw Error('drift crash'); },
+    });
+    try {
+      if (point === 'after stopped ledger') assert.equal((await w.step()).reason, 'drift');
+      else await assert.rejects(w.step(), /drift crash/);
+    } finally { setRunLeaseTestHooksForTests(); }
+    assert.equal(disk(w.store.dir).state, point === 'after stopped ledger' ? 'stopped' : 'running');
+    if (point === 'stop link fails') {
+      assert.deepEqual(await f.journal(), before, 'failed veto cannot leave a committed local stop');
+      assert.equal((await w.step()).reason, 'drift');
+    }
+    for (const id of ids.slice(1)) {
+      const sibling = await f.resume(id);
+      assert.equal((await noStart(sibling.store, sibling.adapter, f.time)).reason, 'table-stopped');
+    }
+    assert.equal(f.started.length, 1);
+    assert.equal((await f.journal()).filter(e => e.type === 'claim').length, 1);
+    assert.equal((await f.journal()).filter(e => e.type === 'table-stop').length, 1);
+    const owner = await f.open(ids[0]);
+    assert.equal((await noStart(owner, f.port(owner), f.time)).reason, 'drift', 'sealed veto still applies if the live binding recovered');
+    assert.equal(disk(owner.dir).runs[3].status, 'refused-drift');
+  });
+}
+
+async function failSettlement(f, w, g, operation, point) {
+  await Promise.race([g.entered, operation]);
+  let links = 0;
+  setRunLeaseTestHooksForTests({
+    onBeforeAtomicRename({ file }) { if (point === 'ledger' && file === join(w.store.dir, 'ledger.json')) throw Error('settlement crash'); },
+    onBeforeExclusiveLink({ file }) { if (point === 'terminal' && file.startsWith(entriesPath(f)) && ++links === 2) throw Error('settlement crash'); },
+  });
+  try { g.release(); await assert.rejects(operation, /settlement crash/); }
+  finally { setRunLeaseTestHooksForTests(); }
+}
+
+for (const later of [OK, { ...UNKNOWN, status: 'interrupted' }]) {
+  test(`R2-FENCE: sealed UNKNOWN beats later ${later.status} after ledger failure`, async () => {
+    const f = await fixture({ runs: 50, kp: false }), ids = await f.fork(), g = gate();
+    const w = await f.resume(ids[0], () => UNKNOWN, g.hold);
+    await failSettlement(f, w, g, w.step(), 'ledger');
+    assert.equal(disk(w.store.dir).runs[0].status, 'running');
+    f.outcomes.set('fake-1-0', later);
+    const sibling = await f.resume(ids[1]);
+    assert.equal((await noStart(sibling.store, sibling.adapter, f.time)).settlement, true);
+    const owner = await f.open(ids[0]), adapter = f.port(owner);
+    adapter.observe = () => assert.fail('sealed settlement must not be repriced');
+    assert.equal(await c.confirmGoalCampaignResume(owner, adapter, () => assert.fail('asked before repairing'), f.time), 'over');
+    assert.equal((await f.view()).settledCostMicros, 0);
+    assert.deepEqual((await f.view()).pendingSettlements, []);
+    assert.equal(disk(owner.dir).runs[0].status, 'unknown');
+    f.outcomes.set('fake-1-0', BOUNDED);
+    const check = await c.goalCampaignTableStopReleaseCheck(owner, f.port(owner));
+    assert.ok(check.ok, check.reason);
+    await c.continueGoalCampaignAfterTableStop(f.cwd, f.plan, kpTerms(owner, check.plan), f.time(), owner, f.port(owner), 'separate KP');
+    assert.equal((await f.view()).settledCostMicros, BOUNDED.settledCostMicros);
+    const entries = await f.journal();
+    assert.equal(entries.filter(e => e.settlementSeq !== undefined).length, 1);
+    assert.equal(entries.filter(e => e.type === 'table-stop-release').length, 1);
+  });
+}
+
+test('R2-RECOVER: replay does not waive normal verification of older settled runs', async () => {
+  const f = await fixture({ kp: false }), ids = await f.fork(), w = await f.resume(ids[0]);
+  assert.equal((await w.step()).status, 'achieved');
+  const g = gate(), p = f.port(w.store, () => UNKNOWN, g.hold);
+  await failSettlement(f, w, g, c.stepGoalCampaign(w.store, p, f.time), 'ledger');
+  const reopened = await f.open(ids[0]), observed = [];
+  assert.equal(await c.confirmGoalCampaignResume(reopened, { observe: async id => {
+    observed.push(id);
+    return f.outcomes.get(id);
+  } }, () => assert.fail('stopped worker cannot resume'), f.time), 'over');
+  assert.deepEqual(observed, ['fake-1-0']);
+  assert.equal(disk(reopened.dir).runs[3].status, 'unknown');
+  assert.deepEqual((await f.view()).pendingSettlements, []);
+});
+
+for (const repair of ['complete sibling step', 'verified KP continue']) {
+  test(`R2-RECOVER: ${repair} acknowledges durable ledger without an admission`, async () => {
+    const f = await fixture({ runs: 50, kp: false }), ids = await f.fork();
+    const siblings = await Promise.all(ids.slice(1).map(id => f.resume(id)));
+    for (const sibling of siblings) assert.equal((await c.runGoalCampaign(sibling.store, sibling.adapter, f.time)).kind, 'complete');
+    const g = gate(), w = await f.resume(ids[0], () => UNKNOWN, g.hold);
+    await failSettlement(f, w, g, w.step(), 'terminal');
+    assert.deepEqual((await f.view()).pendingSettlements, [1]);
+    const starts = f.started.length;
+    if (repair === 'complete sibling step') assert.equal((await noStart(siblings[0].store, siblings[0].adapter, f.time)).kind, 'complete');
+    const owner = await f.open(ids[0]), p = f.port(owner);
+    assert.equal((await c.verifyGoalCampaignLedger(owner, p, f.time)).ledger.stopReason, 'unknown');
+    assert.deepEqual((await f.view()).pendingSettlements, []);
+    f.outcomes.set('fake-1-0', BOUNDED);
+    const check = await c.goalCampaignTableStopReleaseCheck(owner, p);
+    assert.ok(check.ok, check.reason);
+    const child = await c.continueGoalCampaignAfterTableStop(f.cwd, f.plan, kpTerms(owner, check.plan), f.time(), owner, p, 'verified recovery');
+    assert.equal((await child.readLedger()).runs[0].status, 'unknown-trial');
+    const entries = await f.journal();
+    assert.equal(entries.filter(e => e.index === 1 && e.settlementSeq !== undefined).length, 1);
+    assert.equal(entries.filter(e => e.type === 'table-stop-release').length, 1);
+    assert.equal(f.started.length, starts);
+  });
+}
+
+for (const point of ['before denial', 'after denial', 'after unlink']) {
+  test(`R2-DENY: settlement wins claim CAS; restart ${point}`, async () => {
+    const f = await fixture({ runs: 9, kp: false }), ids = await f.fork(), g1 = gate(), g2 = gate();
+    const owner = await f.resume(ids[0], () => OK, g1.hold), denied = await f.resume(ids[1]);
+    const original = owner.step();
+    await Promise.race([g1.entered, original]);
+    const seq = (await f.journal()).length;
+    const entry = n => join(entriesPath(f), `${String(n).padStart(8, '0')}.json`);
+    const claim = join(f.journalDir, 'shards', '2.claim.json');
+    const ledger = join(denied.store.dir, 'ledger.json');
+    let heldClaim = false, fence = false;
+    const terminal = gate();
+    setRunLeaseTestHooksForTests({
+      async onBeforeExclusiveLink({ file }) {
+        if (file === entry(seq) && !heldClaim) { heldClaim = true; await g2.hold(); }
+        if (file === entry(seq + 1) && fence) {
+          // Hold the terminal at its first CAS; the denial advances that same sequence instead.
+          if (existsSync(join(f.journalDir, 'settlements', `${seq}.json`))) { fence = false; await terminal.hold(); return; }
+        }
+        if (file === entry(seq + 1) && !fence && point === 'before denial') throw Error('denial crash');
+      },
+      onAfterExclusiveLink({ file }) {
+        if (file === entry(seq)) fence = true;
+        if (file === entry(seq + 1) && point === 'after denial') throw Error('denial crash');
+      },
+      onBeforeAtomicRename({ file }) {
+        if (file === ledger && heldClaim && point === 'after unlink') {
+          assert.equal(existsSync(claim), false);
+          throw Error('denial crash');
+        }
+      },
+    });
+    const rejected = assert.rejects(denied.step(), /denial crash/);
+    try {
+      await Promise.race([g2.entered, rejected]);
+      g1.release();
+      await Promise.race([terminal.entered, original]);
+      g2.release();
+      await rejected;
+      assert.equal(f.started.length, 1);
+      assert.equal(disk(denied.store.dir).runs[1].status, 'starting');
+      assert.equal(existsSync(claim), point !== 'after unlink');
+    } finally { setRunLeaseTestHooksForTests(); g1.release(); g2.release(); terminal.release(); }
+    assert.equal((await original).status, 'achieved');
+    const recovered = await f.resume(ids[1]);
+    assert.equal(disk(denied.store.dir).runs[1].status, 'pending');
+    assert.equal(existsSync(claim), false);
+    assert.equal((await recovered.step()).status, 'achieved');
+    const entries = await f.journal();
+    const denials = entries.filter(e => e.type === 'claim-denied');
+    assert.deepEqual(denials.map(e => [e.deniedIndex, e.attempt]), [[2, 0]]);
+    assert.equal(entries.filter(e => e.type === 'claim' && e.index === 2).length, 1);
+    assert.equal(entries.filter(e => e.status === 'unknown' || e.type === 'table-stop').length, 0);
+    assert.equal(f.started.filter(s => s.index === 2).length, 1);
+  });
+}
+
+test('R2-DENY: crash after an admitted start stays UNKNOWN, not a denied generation', async () => {
+  const f = await fixture({ runs: 9, kp: false }), ids = await f.fork(), w = await f.resume(ids[0]);
+  setRunLeaseTestHooksForTests({ onBeforeAtomicRename({ file }) {
+    if (file === join(w.store.dir, 'ledger.json') && f.started.length) throw Error('admitted crash');
+  } });
+  try { await assert.rejects(w.step(), /admitted crash/); }
+  finally { setRunLeaseTestHooksForTests(); }
+  const reopened = await f.resume(ids[0]);
+  assert.equal((await noStart(reopened.store, reopened.adapter, f.time)).reason, 'unknown');
+  assert.equal((await f.journal()).some(e => e.type === 'claim-denied'), false);
+  assert.equal(f.started.length, 1);
+});
+
+for (const point of ['amendment', 'intent', 'child consent', 'child ledger', 'source marker', 'source ledger', 'commit', 'after commit']) {
+  test(`R2-LA-PUBLISH: retry at ${point} preserves the three-worker lineage and costs`, async () => {
+    const f = await fixture({ runs: 180 }), ids = await f.fork(), w = await f.resume(ids[0], () => BOUNDED);
+    assert.equal((await w.step()).status, 'unknown-trial');
+    await w.store.requestControl('pause');
+    assert.equal((await w.step()).kind, 'paused');
+    const terms = store => ({ ...store.consent.binding, unknownTrials: c.goalCampaignUnknownTrialRuleV2(f.plan) });
+    const amend = (store, t = terms(store)) => c.continueGoalCampaignWithUnknownTrialAmendment(f.cwd, f.plan, t, f.time(), store, f.port(store), 'R2 LA');
+    const id = `campaign-${f.plan.tableId}-${c.goalCampaignBinding(f.plan, terms(w.store)).bindingSha256.slice(0, 12)}`;
+    const dir = join(w.store.dir, '..', id);
+    let entries = 0;
+    setRunLeaseTestHooksForTests({
+      onBeforeExclusiveLink({ file }) {
+        const link = file.startsWith(entriesPath(f));
+        if (link) entries++;
+        if ((point === 'amendment' && link && entries === 1) || (point === 'commit' && link && entries === 2)
+          || (point === 'intent' && file.startsWith(join(f.journalDir, 'continuations')))
+          || (point === 'child consent' && file === join(dir, 'consent.json'))
+          || (point === 'child ledger' && file === join(dir, 'ledger.json'))
+          || (point === 'source marker' && file === join(w.store.dir, 'retired.json'))) throw Error('publication crash');
+      },
+      onBeforeAtomicRename({ file }) {
+        if (point === 'source ledger' && file === join(w.store.dir, 'ledger.json')) throw Error('publication crash');
+      },
+      onAfterExclusiveLink({ file }) {
+        if (point === 'after commit' && file.startsWith(entriesPath(f)) && entries === 2) throw Error('publication crash');
+      },
+    });
+    try { await assert.rejects(amend(w.store), /publication crash/); }
+    finally { setRunLeaseTestHooksForTests(); }
+    if (existsSync(join(dir, 'consent.json')) && point !== 'after commit') {
+      const partial = await f.open(id);
+      await assert.rejects(c.confirmGoalCampaignResume(partial, f.port(partial), () => assert.fail('partial child asked')), /has not committed/);
+    }
+    if (point === 'child consent') await assert.rejects(c.createGoalCampaign(f.cwd, f.plan, terms(w.store), f.time()), /reserved by a continuation/);
+    const owner = await f.open(ids[0]);
+    if (point === 'amendment' || point === 'intent') assert.equal((await c.verifyGoalCampaignLedger(owner, f.port(owner))).kind, 'verified');
+    else await assert.rejects(amend(owner, { ...terms(owner), stopLineMicros: terms(owner).stopLineMicros + 1 }), /already consented binding/);
+    assert.equal((await amend(owner)).campaignId, id);
+    for (const otherId of ids.slice(1)) {
+      const other = await f.open(otherId);
+      assert.equal((await c.verifyGoalCampaignLedger(other, f.port(other))).kind, 'verified');
+      const next = await amend(other), resumed = await f.resume(next.campaignId);
+      assert.equal((await resumed.step()).status, 'achieved');
+    }
+    const successor = await f.resume(id);
+    assert.equal((await successor.step()).status, 'achieved');
+    const advanced = disk(dir);
+    assert.equal((await c.recoverGoalCampaignContinuation(owner)).campaignId, id);
+    assert.deepEqual(disk(dir), advanced);
+    assert.equal(disk(owner.dir).stopReason, 'superseded');
+    assert.equal(c.goalCampaignUnknownTrialCount(await f.journal()), 2);
+    assert.equal((await f.view()).settledCostMicros, 1200);
+    assert.equal((await f.journal()).filter(e => e.type === 'rules-amendment' && e.toRule?.max === 9).length, 1);
+  });
+}
+
+for (const [kind, point] of [['KP', 'release'], ['KB', 'intent'], ['KP', 'ledger'], ['KB', 'ledger']]) {
+  test(`R2-LA-PUBLISH: ${kind} retry before ${point}`, async () => {
+    const f = await fixture({ kp: false }), ids = await f.fork(), w = await f.resume(ids[0], () => UNKNOWN);
+    assert.equal((await w.step()).reason, 'unknown');
+    f.outcomes.set('fake-1-0', kind === 'KP' ? BOUNDED : ORCH);
+    const check = await c.goalCampaignTableStopReleaseCheck(w.store, w.adapter);
+    assert.ok(check.ok, check.reason);
+    const terms = kind === 'KP' ? kpTerms(w.store, check.plan) : { ...w.store.consent.binding, launchFactsSha256: 'd'.repeat(64) };
+    const nextId = `campaign-${f.plan.tableId}-${c.goalCampaignBinding(f.plan, terms).bindingSha256.slice(0, 12)}`;
+    const continueOwner = s => c.continueGoalCampaignAfterTableStop(f.cwd, f.plan, terms, f.time(), s, f.port(s), 'publication retry');
+    let seq = 0;
+    setRunLeaseTestHooksForTests({ onBeforeExclusiveLink({ file }) {
+      if ((point === 'release' && file.startsWith(entriesPath(f)) && ++seq === 2)
+        || (point === 'intent' && file.startsWith(join(f.journalDir, 'continuations')))
+        || (point === 'ledger' && file === join(w.store.dir, '..', nextId, 'ledger.json'))) throw Error('release crash');
+    } });
+    try { await assert.rejects(continueOwner(w.store), /release crash/); }
+    finally { setRunLeaseTestHooksForTests(); }
+    const reopened = await f.open(ids[0]);
+    if (point !== 'ledger') assert.equal((await c.verifyGoalCampaignLedger(reopened, f.port(reopened), f.time)).kind, 'verified');
+    const child = await continueOwner(reopened);
+    assert.equal(child.campaignId, nextId);
+    assert.equal((await c.verifyGoalCampaignLedger(child, f.port(child), f.time)).kind, 'verified');
+    const journal = await f.journal();
+    assert.equal(journal.filter(e => e.type === 'rules-amendment').length, 1);
+    assert.equal(journal.filter(e => e.type === 'table-stop-release').length, 1);
+    const ledger = await child.readLedger();
+    assert.equal(ledger.settledCostMicros, kind === 'KP' ? BOUNDED.settledCostMicros : f.terms.infraRestart.chargeMicros);
+    assert.equal(ledger.runs[0].status, kind === 'KP' ? 'unknown-trial' : 'pending');
+    if (kind === 'KB') assert.equal(ledger.runs[0].restarts[0].notBefore, journal.find(e => e.type === 'table-stop-release').notBefore);
+  });
+}
+
+test('R2-LA-PUBLISH: LD re-bound before commit fences sibling admission and replays once', async () => {
+  const f = await fixture(), ids = await f.fork(), w = await f.open(ids[0]);
+  const p = f.port(w);
+  assert.equal((await c.verifyGoalCampaignLedger(w, p)).kind, 'verified');
+  const la = await c.continueGoalCampaignWithUnknownTrialAmendment(f.cwd, f.plan,
+    { ...w.consent.binding, unknownTrials: c.goalCampaignUnknownTrialRuleV2(f.plan) }, f.time(), w, p, 'LA before LD');
+  await la.requestControl('pause');
+  assert.equal((await c.stepGoalCampaign(la, f.port(la), f.time)).kind, 'paused');
+  f.outcomes.set('fake-3-0', { ...BOUNDED, settledCostMicros: 800, legacyBoundMicros: BOUNDED.settledCostMicros });
+  const terms = { ...la.consent.binding, unknownBound: c.GOAL_CAMPAIGN_UNKNOWN_BOUND_RULE_LD };
+  const amend = s => c.continueGoalCampaignWithBoundAmendment(f.cwd, f.plan, terms, f.time(), s, f.port(s), 'LD retry');
+  let links = 0;
+  setRunLeaseTestHooksForTests({ onBeforeExclusiveLink({ file }) {
+    if (file.startsWith(entriesPath(f)) && ++links === 4) throw Error('LD before commit');
+  } });
+  try { await assert.rejects(amend(la), /LD before commit/); }
+  finally { setRunLeaseTestHooksForTests(); }
+  const sibling = await f.resume(ids[1]);
+  assert.equal((await noStart(sibling.store, sibling.adapter, f.time)).publication, true);
+  const owner = await f.open(la.campaignId);
+  const child = await amend(owner);
+  assert.deepEqual((await f.view()).pendingPublications, []);
+  assert.equal((await f.view()).settledCostMicros, 1100);
+  assert.equal((await f.journal()).filter(e => e.type === 'run' && e.campaignId === child.campaignId).length, 1);
+  assert.equal((await c.verifyGoalCampaignLedger(child, f.port(child))).kind, 'verified');
+  assert.equal((await sibling.step()).status, 'achieved');
+});
+
+const canonical = value => value === null || typeof value !== 'object' ? JSON.stringify(value)
+  : Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
+    : `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`;
+
+test('R2 legacy: released single-worker KP history in the 3c343dc layout forks without settlement or publication records', async () => {
+  const f = await fixture();
+  // Construct the old on-disk format (no new publication field, staged settlement, or keyed amendment).
+  const consent = disk(f.head.dir, 'consent.json');
+  delete consent.continuationPublication;
+  json(join(f.head.dir, 'consent.json'), consent);
+  rmSync(join(f.journalDir, 'continuations'), { recursive: true, force: true });
+  const entries = structuredClone(await f.journal());
+  assert.ok(!entries.some(e => e.type === 'settling'));
+  let prev = entries[0].prevSha256;
+  for (const entry of entries) {
+    entry.prevSha256 = prev;
+    delete entry.publicationSha256;
+    delete entry.releaseForStopSeq;
+    if (entry.type === 'table-stop-release') entry.amendmentSha256 = hash(canonical(entries[entry.amendmentSeq]));
+    json(join(entriesPath(f), `${String(entry.seq).padStart(8, '0')}.json`), entry);
+    prev = hash(canonical(entry));
+  }
+  const old = await f.open(f.head.campaignId);
+  assert.equal((await f.view()).tableStop, null);
+  const ids = await c.forkGoalCampaign(old, 3, f.port(old), f.time);
+  assert.equal(ids.length, 3);
+  assert.equal((await f.view()).settledCostMicros, 600);
+  assert.equal(c.goalCampaignUnknownTrialCount(await f.journal()), 1);
+  assert.equal((await (await f.resume(ids[0])).step()).status, 'achieved');
 });

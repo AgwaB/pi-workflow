@@ -107,6 +107,7 @@ type RunLeaseTestHooks = {
 	onBeforeAtomicRename?: (context: { file: string }) => void | Promise<void>;
 	onAfterStopIntentWrite?: (context: { file: string }) => void | Promise<void>;
 	onBeforeExclusiveLink?: (context: { file: string }) => void | Promise<void>;
+	onAfterExclusiveLink?: (context: { file: string }) => void | Promise<void>;
 	onAfterAtomicRename?: (context: {
 		file: string;
 		abortLease: (error: unknown) => void;
@@ -1153,6 +1154,7 @@ export async function writeJsonExclusive(
 			// link(2) is the commit: it atomically creates this epoch's immutable
 			// receipt and can never replace a receipt committed by another owner.
 			await link(temp, file);
+			await runLeaseTestHooks.onAfterExclusiveLink?.({ file });
 			return true;
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
