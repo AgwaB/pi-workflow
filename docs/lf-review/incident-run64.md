@@ -1,0 +1,12 @@
+- **12-01 19:12–19:24 worker 1 run 64 중단과 표 정지(interrupted)**
+  - w1 run 64 `workflow_mx4jfjf8_7cc5b6`의 기록:
+    - 19:12:15 생성. task-1 rootPlanner completed.
+    - task-3 goal.result의 subagent pi(PID 92836)가 19:12:56 시작 17초 뒤 사라져 "active attempt is stale/orphaned"가 됐다.
+    - task-2 goal.main은 `skipped_after_dependency_failure`다. goal-native-control 디렉터리가 없어 유료 lane과 유료 frame은 시작되지 않았다(기록 기반).
+    - 비용은 'at least $0.082'(orchestration)다.
+  - 캠페인 w1은 paused가 됐다(run 64 paused). 원인은 확인하지 못했다. 같은 시각 부하는 약 10이었다.
+  - 19:20 부모가 resume 동의(21/60, 다음 run 64 resumes in place, 같은 consent·sign-in)를 확인하고 Run을 눌렀다. in-place 재개는 'a worker ended on its own while the Goal was stopping' 때문에 불가했다.
+  - 그 결과 run 64는 interrupted가 됐고, w1은 stopped(interrupted)가 됐다. journal에 266 settling, 267 run interrupted, 268 table-stop interrupted가 기록됐다.
+  - watcher v3가 19:22:45에 형제 정지 규칙으로 w2·w3에 pause를 보냈다. 진행 중인 run이 끝나면 멈춘다. 참고로 w2 run 74는 정지(268) 전에 claim(265)됐고 정지 뒤 running(269)이 됐다.
+  - `continue`는 "campaign is stopped (interrupted); only a table stop by an UNKNOWN run can be released"로 거절됐다. 현재 엔진에는 interrupted 표 정지를 해제하는 경로가 없다.
+  - 승인된 v4 규칙에는 "Goal 설정 중 실패하고 유료 요청 전인 run은 infra-failed로 한 번 재시작한다"는 예외가 있다. 이 사건은 그 문구와 같은 실체지만, 엔진은 interrupted 분류를 KB 대상에서 제외한다.
