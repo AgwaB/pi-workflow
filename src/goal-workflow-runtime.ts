@@ -8657,6 +8657,8 @@ export async function captureWorkflowGoalExecutionInputs(handle: PreparedWorkflo
  * number supplies generationsUsed (EN-F7; absent = UNKNOWN, never 0). */
 function sealWorkflowGoalRequestPlan(declared: GoalExecutionRequestPlanDeclaration,
   files: readonly { path: string; bytes: Uint8Array }[], budget: { cap: number; used: number; generationsUsed?: number } | undefined): ScienceRequestPlan | ScienceRefusal {
+  // Stage 1 is data-only: never downgrade a v2 declaration to legacy paid frames.
+  if ("kind" in declared) return Object.freeze({ ok: false as const, code: "code-tools-not-enabled", detail: "Code-tools execution is not enabled" });
   const sources = [];
   for (const source of declared.sources) {
     const file = files.find(entry => entry.path === source.path);

@@ -1,5 +1,8 @@
 import { cloneGoalWorkflowData } from "./goal-json.js";
 import { goalWorkspacePathCheck } from "./goal-workspace.js";
+import { isScienceCodeToolsApproval, isScienceCodeToolsProfile, isScienceCodeToolsProtocol, isScienceCodeToolsStructure,
+  isScienceCodeToolsTask, isScienceShardBinding, scienceCodeToolsContextFits, scienceCodeToolsRoles,
+  type ScienceCodeToolsCompileInput } from "./goal-execution-science-request-plan.js";
 
 /** Authored ceilings for restricted execution. Paid requests are covered by the Goal consent only within
  * this envelope; the field `paidApproval: "required"` is kept for saved-definition compatibility. */
@@ -33,7 +36,14 @@ export interface GoalExecutionAuthority {
   };
 }
 
-export interface GoalExecutionRequestPlanDeclaration {
+export type GoalExecutionRequestPlanDeclaration = GoalExecutionTextRequestPlanDeclaration | GoalExecutionCodeToolsRequestPlanDeclaration;
+export interface GoalExecutionCodeToolsRequestPlanDeclaration extends Omit<ScienceCodeToolsCompileInput, 'sources' | 'budget'> {
+  readonly goalHeadroomRequests: number;
+  readonly generationLimit: number;
+  readonly plannedGenerations: number;
+}
+
+export interface GoalExecutionTextRequestPlanDeclaration {
   mode: "smoke" | "scientific";
   approvalId: string;
   seed: number;
@@ -196,6 +206,7 @@ const text = (value: unknown, label: string): string => {
 /** Shape validation only. Sources must be exact admitted W paths with pinned sha256;
  * the actual compile (and any refusal) happens at sealing time over captured bytes. */
 function parseRequestPlanDeclaration(value: unknown, allowedPaths: readonly string[]): GoalExecutionRequestPlanDeclaration {
+  if (value && typeof value === "object" && Object.hasOwn(value, "kind")) return parseCodeToolsRequestPlanDeclaration(value, allowedPaths);
   const optional = !!value && typeof value === "object" && Object.hasOwn(value, "maxHandoffBytesPerEdge");
   const sharded = !!value && typeof value === "object" && Object.hasOwn(value, "shard");
   const framed = !!value && typeof value === "object" && Object.hasOwn(value, "handoffFraming");
@@ -249,7 +260,7 @@ function parseRequestPlanDeclaration(value: unknown, allowedPaths: readonly stri
     }
     throw new Error("Goal execution request plan task kind invalid");
   });
-  let shard: GoalExecutionRequestPlanDeclaration["shard"];
+  let shard: GoalExecutionTextRequestPlanDeclaration["shard"];
   if (sharded) {
     // IO: shard binding is scientific-only, one repetition, and bound to a sealed table digest.
     const s = record(data.shard, ["tableId", "tableSha256", "index", "count", "repetition"], "Goal execution request plan shard");
@@ -268,5 +279,29 @@ function parseRequestPlanDeclaration(value: unknown, allowedPaths: readonly stri
     ...(retention ? { answerTextRetention: "goal-paid-text-v1" as const } : {}),
     repetitions: count(data.repetitions, "repetitions", 1), structures: Object.freeze(structures), profiles: Object.freeze(profiles),
     tasks: Object.freeze(tasks), sources: Object.freeze(sources), goalHeadroomRequests: count(data.goalHeadroomRequests, "goalHeadroomRequests"),
+    generationLimit: count(data.generationLimit, "generationLimit", 1), plannedGenerations: count(data.plannedGenerations, "plannedGenerations", 1) });
+}
+
+function parseCodeToolsRequestPlanDeclaration(value: object, allowedPaths: readonly string[]): GoalExecutionCodeToolsRequestPlanDeclaration {
+  const data = record(value, ["kind", "approvalId", "structure", "profile", "task", "limits", "resultRule", "retentionRule",
+    "goalHeadroomRequests", "generationLimit", "plannedGenerations", ...(Object.hasOwn(value, "shard") ? ["shard"] : [])], "Goal code tools request plan");
+  if (!isScienceCodeToolsProtocol(data) || !isScienceCodeToolsApproval(data.approvalId)
+    || !isScienceCodeToolsStructure(data.structure) || !isScienceCodeToolsProfile(data.profile) || !isScienceCodeToolsTask(data.task))
+    throw new Error("Goal code tools request plan requires the v2 kind, task and schema pins, profile, structure, limits, rules and approval");
+  const { kind, approvalId, structure, profile, task, limits, resultRule, retentionRule } = data;
+  if (scienceCodeToolsRoles(structure).some(role => !scienceCodeToolsContextFits(limits, role.toolSlots)))
+    throw new Error("Goal code tools request plan context allowance is too small for its role slots");
+  for (const path of [task.packetPath, task.answerSchemaPath]) {
+    goalWorkspacePathCheck(path);
+    if (!allowedPaths.includes(path)) throw new Error("Goal code tools request plan source must be an exact admitted candidate path");
+  }
+  let shard: GoalExecutionCodeToolsRequestPlanDeclaration["shard"];
+  if (Object.hasOwn(data, "shard")) {
+    const binding = record(data.shard, ["tableId", "tableSha256", "index", "count", "repetition"], "Goal code tools request plan shard");
+    if (!isScienceShardBinding(binding)) throw new Error("Goal code tools request plan shard invalid");
+    shard = Object.freeze(binding);
+  }
+  return Object.freeze({ kind, approvalId, structure, profile: Object.freeze(profile), task: Object.freeze(task), limits: Object.freeze(limits),
+    resultRule, retentionRule, ...(shard ? { shard } : {}), goalHeadroomRequests: count(data.goalHeadroomRequests, "goalHeadroomRequests"),
     generationLimit: count(data.generationLimit, "generationLimit", 1), plannedGenerations: count(data.plannedGenerations, "plannedGenerations", 1) });
 }

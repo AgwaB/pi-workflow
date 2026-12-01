@@ -295,6 +295,162 @@ export function compileScienceRequestPlanV1(input: ScienceCompileInput): Science
   return { ...body, planSha256: sha(canonical(body)) };
 }
 
+// Opt-in DATA protocol. No v2 declaration, role, prompt or budget is passed through the v1 compiler.
+export const SCIENCE_CODE_TOOLS_KIND = 'code-tools-v1' as const;
+export const SCIENCE_CODE_TOOLS_REQUEST_CEILING = 80;
+export const SCIENCE_CODE_TOOLS_SLOTS = 30;
+export const SCIENCE_CODE_TOOLS_RESULT_RULE = 'code-tools-trial-terminal-v1' as const;
+export const SCIENCE_CODE_TOOLS_RETENTION_RULE = 'goal-paid-tools-v1' as const;
+export const SCIENCE_CODE_TOOLS_DOCKER_CONTRACT = '07h-claude-v1-docker-v1' as const;
+
+export interface ScienceCodeToolsLimits {
+  readonly maxInitialContextBytes: number; readonly maxContextBytes: number; readonly maxContextTokens: number;
+  readonly maxHandoffBytesPerEdge: number; readonly maxAssistantToolBytes: number; readonly maxToolResultBytes: number;
+  readonly framingReserveBytes: number; readonly maxOutputTokens: number; readonly maxRoleOutputBytes: number;
+}
+export interface ScienceCodeToolsProtocol {
+  readonly kind: typeof SCIENCE_CODE_TOOLS_KIND;
+  readonly limits: ScienceCodeToolsLimits;
+  /** Terminal roles only hand off text; final text alone is extracted. Format/refusal/invalid/unknown are distinct. */
+  readonly resultRule: typeof SCIENCE_CODE_TOOLS_RESULT_RULE;
+  /** Per-turn intent, receipt/context and exact/prefix blobs; no automatic replay. */
+  readonly retentionRule: typeof SCIENCE_CODE_TOOLS_RETENTION_RULE;
+}
+export interface ScienceCodeToolsTask {
+  readonly id: string; readonly kind: 'code-packet';
+  readonly packetPath: string; readonly packetSha256: string;
+  readonly answerSchemaPath: string; readonly answerSchemaSha256: string;
+  readonly candidateManifestSha256: string;
+}
+export interface ScienceCodeToolsRole {
+  readonly role: string; readonly handoffsFrom: readonly string[]; readonly toolSlots: number; readonly maxModelTurns: number;
+}
+export interface ScienceCodeToolsCompileInput extends ScienceCodeToolsProtocol {
+  readonly approvalId: string; readonly structure: ScienceStructure; readonly profile: ScienceProfile;
+  readonly task: ScienceCodeToolsTask; readonly sources: readonly ScienceFrozenSource[]; readonly budget: ScienceBudget;
+  readonly shard?: ScienceShardBinding;
+}
+export interface ScienceCodeToolsPlan extends ScienceCodeToolsProtocol {
+  readonly ok: true; readonly schema: 'science-request-plan-v2'; readonly approvalId: string;
+  readonly trialId: string; readonly cellId: string; readonly structure: ScienceStructure;
+  readonly task: ScienceCodeToolsTask; readonly profile: ScienceProfile;
+  readonly finalRole: string; readonly tool: 'sandbox_exec'; readonly dockerContract: typeof SCIENCE_CODE_TOOLS_DOCKER_CONTRACT;
+  readonly frames: readonly (ScienceCodeToolsRole & { readonly index: number; readonly limits: ScienceCodeToolsLimits; readonly prompt: SciencePromptFrame })[];
+  readonly totals: { readonly cells: 1; readonly trials: 1; readonly roleFrames: number; readonly toolSlots: number;
+    readonly maxModelTurns: number; readonly requests: number; readonly generations: number };
+  readonly budgetCheck: ScienceRequestPlan['budgetCheck']; readonly shard?: ScienceShardBinding; readonly planSha256: string;
+}
+
+const CODE_ROLES: Readonly<Record<ScienceStructure, readonly (readonly [string, number, readonly string[]])[]>> = {
+  S0: [['solver', 30, []]],
+  M0: [['solver-a', 10, []], ['solver-b', 10, []], ['merger', 10, ['solver-a', 'solver-b']]],
+  FR: [['planner', 6, []], ['worker-a', 8, ['planner']], ['worker-b', 8, ['planner']], ['merger', 8, ['worker-a', 'worker-b']]],
+  CP: [['producer', 15, []], ['challenger', 15, ['producer']]],
+};
+export function isScienceCodeToolsStructure(value: unknown): value is ScienceStructure {
+  return typeof value === 'string' && Object.hasOwn(CODE_ROLES, value);
+}
+export function scienceCodeToolsRoles(structure: ScienceStructure): readonly ScienceCodeToolsRole[] {
+  return CODE_ROLES[structure].map(([role, toolSlots, edges]) => ({ role, toolSlots, maxModelTurns: toolSlots + 1, handoffsFrom: [...edges] }));
+}
+
+const codeId = (v: unknown): v is string => typeof v === 'string' && /^[a-z0-9][a-z0-9.-]{0,63}$/.test(v);
+const codeLabel = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9:._/-]{1,200}$/.test(v);
+const hex = (v: unknown): v is string => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
+const relativeFile = (v: unknown): v is string => typeof v === 'string' && !/[\\\u0000-\u001f\u007f]/.test(v)
+  && v.split('/').every(p => p !== '' && p !== '.' && p !== '..');
+const exactKeys = (v: unknown, keys: readonly string[]): boolean => !!v && typeof v === 'object' && !Array.isArray(v)
+  && Object.keys(v).length === keys.length && keys.every(k => Object.hasOwn(v, k));
+export const isScienceCodeToolsApproval = (v: unknown): v is string => codeLabel(v) && !v.startsWith(SMOKE_PREFIX);
+export function isScienceCodeToolsProfile(v: unknown): v is ScienceProfile {
+  const p = v as ScienceProfile;
+  return exactKeys(v, ['id', 'provider', 'model', 'effort']) && codeId(p.id) && codeLabel(p.provider) && codeLabel(p.model) && codeLabel(p.effort);
+}
+export function isScienceCodeToolsTask(v: unknown): v is ScienceCodeToolsTask {
+  const t = v as ScienceCodeToolsTask;
+  return exactKeys(v, ['id', 'kind', 'packetPath', 'packetSha256', 'answerSchemaPath', 'answerSchemaSha256', 'candidateManifestSha256'])
+    && codeId(t.id) && t.kind === 'code-packet' && relativeFile(t.packetPath) && relativeFile(t.answerSchemaPath)
+    && t.packetPath !== t.answerSchemaPath && hex(t.packetSha256) && hex(t.answerSchemaSha256) && hex(t.candidateManifestSha256);
+}
+
+const CODE_LIMIT_CAPS: Readonly<Record<keyof ScienceCodeToolsLimits, number>> = {
+  maxInitialContextBytes: 512 * 1024, maxContextBytes: 512 * 1024, maxContextTokens: 512 * 1024,
+  maxHandoffBytesPerEdge: 512 * 1024, maxAssistantToolBytes: 512 * 1024, maxToolResultBytes: 100_000,
+  framingReserveBytes: 512 * 1024, maxOutputTokens: 131_072, maxRoleOutputBytes: 512 * 1024,
+};
+export function isScienceCodeToolsProtocol(v: unknown): v is ScienceCodeToolsProtocol {
+  const p = v as ScienceCodeToolsProtocol | undefined;
+  return p?.kind === SCIENCE_CODE_TOOLS_KIND && p.resultRule === SCIENCE_CODE_TOOLS_RESULT_RULE
+    && p.retentionRule === SCIENCE_CODE_TOOLS_RETENTION_RULE && exactKeys(p.limits, Object.keys(CODE_LIMIT_CAPS))
+    && (Object.keys(CODE_LIMIT_CAPS) as (keyof ScienceCodeToolsLimits)[]).every(k => isCount(p.limits[k], 1) && p.limits[k] <= CODE_LIMIT_CAPS[k]);
+}
+export function scienceCodeToolsContextFits(limits: ScienceCodeToolsLimits, toolSlots: number): boolean {
+  // Fields are byte allowances on the serialized data. The live binding must separately qualify the token/window cap.
+  return limits.maxInitialContextBytes + limits.framingReserveBytes
+    + toolSlots * (limits.maxAssistantToolBytes + limits.maxToolResultBytes) <= limits.maxContextBytes;
+}
+
+/** DATA only; a Goal run is exactly one trial. Request totals are maxima, not the number of role frames. */
+export function compileScienceCodeToolsPlanV2(input: ScienceCodeToolsCompileInput): ScienceCodeToolsPlan | ScienceRefusal {
+  if (!isScienceCodeToolsProtocol(input) || !exactKeys(input, ['kind', 'limits', 'resultRule', 'retentionRule', 'approvalId', 'structure',
+    'profile', 'task', 'sources', 'budget', ...(Object.hasOwn(input, 'shard') ? ['shard'] : [])]))
+    return refuse('protocol', 'explicit code-tools-v1 limits and rules required; no allocation or legacy options');
+  if (!isScienceCodeToolsApproval(input.approvalId)) return refuse('approval', 'scientific code-tool approvalId required');
+  if (!isScienceCodeToolsTask(input.task) || !isScienceCodeToolsProfile(input.profile) || !isScienceCodeToolsStructure(input.structure))
+    return refuse('trial', 'one code task, profile and known structure required');
+  if (input.shard !== undefined && !isScienceShardBinding(input.shard)) return refuse('shard', 'invalid shard binding');
+  const roles = scienceCodeToolsRoles(input.structure);
+  const toolSlots = roles.reduce((sum, role) => sum + role.toolSlots, 0);
+  const turns = roles.reduce((sum, role) => sum + role.maxModelTurns, 0);
+  if (toolSlots !== SCIENCE_CODE_TOOLS_SLOTS || turns !== toolSlots + roles.length) return refuse('allocation', 'invalid B30 allocation');
+  const b = input.budget;
+  if (b?.requestsUsed === 'UNKNOWN' || b?.generationsUsed === 'UNKNOWN') return refuse('budget-unknown', 'settled accounting required');
+  if (!b || !isCount(b.requestLimit, 1) || !isCount(b.requestsUsed) || !isCount(b.goalHeadroomRequests)
+    || !isCount(b.generationLimit, 1) || !isCount(b.generationsUsed) || !isCount(b.plannedGenerations, 1)) return refuse('budget', 'invalid budget numbers');
+  const required = b.requestsUsed + turns + b.goalHeadroomRequests, generations = b.generationsUsed + b.plannedGenerations;
+  if (!isCount(required) || !isCount(generations)) return refuse('overflow', 'budget arithmetic overflow');
+  const limit = Math.min(b.requestLimit, SCIENCE_CODE_TOOLS_REQUEST_CEILING);
+  if (required > limit) return refuse('requests-exceed', 'used + maximum model turns + orchestration headroom exceeds limit', required, limit);
+  if (generations > b.generationLimit) return refuse('generations-exceed', 'generation limit exceeded', generations, b.generationLimit);
+  const task = { ...input.task }, limits = { ...input.limits };
+  if (!Array.isArray(input.sources) || input.sources.length !== 2
+    || [...input.sources].some(s => !s || typeof s.path !== 'string' || !(s.bytes instanceof Uint8Array)))
+    return refuse('sources', 'exact packet and answer schema sources required');
+  const sources = new Map(input.sources.map(s => [s.path, s]));
+  if (sources.size !== 2) return refuse('sources', 'duplicate packet/schema source');
+  for (const [path, expected] of [[task.packetPath, task.packetSha256], [task.answerSchemaPath, task.answerSchemaSha256]] as const) {
+    const source = sources.get(path);
+    if (!source) return refuse('source-missing', path);
+    if (source.bytes.byteLength > 512 * 1024) return refuse('source-too-large', 'packet or answer schema exceeds byte cap');
+    if (source.sha256 !== expected || sha(source.bytes) !== expected) return refuse('source-hash-mismatch', path);
+  }
+  try {
+    const schema: unknown = JSON.parse(decoder.decode(sources.get(task.answerSchemaPath)!.bytes));
+    if (!schema || typeof schema !== 'object' || Array.isArray(schema)) return refuse('answer-schema', 'schema must be a JSON object');
+  } catch { return refuse('answer-schema', 'schema must be UTF-8 JSON'); }
+  const packet = buildPacket(task, sources);
+  if ('ok' in packet) return packet;
+  const frames: ScienceCodeToolsPlan['frames'][number][] = [];
+  for (const role of roles) {
+    if (!scienceCodeToolsContextFits(limits, role.toolSlots)) return refuse('context-too-large', 'worst-case serialized history exceeds its role context allowance');
+    const prompt = promptFor(role.role, role.handoffsFrom, packet, 'neutral-v2');
+    const placeholderBytes = (prompt.placeholders ?? []).reduce((sum, p) => sum + p.length, 0);
+    const worst = Math.max(prompt.bytes!, prompt.bytes! - placeholderBytes + role.handoffsFrom.length * limits.maxHandoffBytesPerEdge);
+    if (worst > limits.maxInitialContextBytes) return refuse('prompt-too-large', 'sealed prompt plus bounded handoffs exceeds initial context', worst, limits.maxInitialContextBytes);
+    frames.push({ ...role, index: frames.length, limits, prompt });
+  }
+  const profile = { ...input.profile }, cellId = `${profile.id}/${task.id}/${input.structure}`;
+  const body = { ok: true as const, schema: 'science-request-plan-v2' as const, kind: SCIENCE_CODE_TOOLS_KIND, approvalId: input.approvalId,
+    task, profile, structure: input.structure, cellId, trialId: `${cellId}#r${input.shard?.repetition ?? 1}`,
+    finalRole: roles.at(-1)!.role, tool: 'sandbox_exec' as const, dockerContract: SCIENCE_CODE_TOOLS_DOCKER_CONTRACT,
+    resultRule: input.resultRule, retentionRule: input.retentionRule, limits, frames,
+    totals: { cells: 1 as const, trials: 1 as const, roleFrames: frames.length, toolSlots, maxModelTurns: turns, requests: turns, generations: b.plannedGenerations },
+    budgetCheck: { planned: turns, headroom: b.goalHeadroomRequests, limit },
+    ...(input.shard === undefined ? {} : { shard: { tableId: input.shard.tableId, tableSha256: input.shard.tableSha256,
+      index: input.shard.index, count: input.shard.count, repetition: input.shard.repetition } }) };
+  return { ...body, planSha256: sha(canonical(body)) };
+}
+
 /** Result-table rows only ever come from scientific plans; smoke plans are rejected here. */
 export function scienceResultTableCells(plan: ScienceRequestPlan): readonly string[] {
   if (!plan.scientific || !plan.includedInResultTable || plan.label !== 'scientific') throw new Error('non-scientific plan excluded from result table');

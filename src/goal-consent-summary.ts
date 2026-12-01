@@ -243,6 +243,7 @@ function executionConsent(preview: unknown): string {
 	const limits = isRecord(goal.limits) ? goal.limits : {};
 	const defaults = isRecord(definition.defaults) ? definition.defaults : {};
 	const plan = execution?.requestPlan, limit = execution?.limits;
+	if (plan && "kind" in plan) return "Code-tools execution is not enabled. Cancel; this plan is data only.";
 	const paidRequests = plan && limit ? paidRequestBound(limit.campaignRequests, goal.limits) : 0;
 	// Models: work model(s), paid trials (smoke label once), sign-in.
 	lines.push("", "  Models", ...modelLines(preview.profile));
