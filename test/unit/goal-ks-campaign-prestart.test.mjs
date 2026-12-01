@@ -183,10 +183,47 @@ test('KS: legacy shard 20 loses its ID at index timeout; old R4 path refuses; ne
   assert.deepEqual(all.filter(e => e.type === 'table-stop-release' && e.preStart).map(e => e.settledCostMicros), [0]);
 });
 
-test('KS: complete inventory with no workflow created after consent is releasable', async t => {
+test('KS r4: a recorded run consent with no matching workflow is NOT releasable (absence does not prove nothing was sent)', async t => {
   const w = await prepare(t, { noRun: true });
-  const source = await w.reopen(), { nextTerms } = await w.check(source);
-  await finish(w, await w.continue(source, nextTerms), nextTerms);
+  const source = await w.reopen(), checked = await c.goalCampaignTableStopReleaseCheck(source, w.port);
+  assert.equal(checked.ok, false);
+  assert.match(checked.reason, /run-consent record exists but no matching workflow run was found/);
+  assert.equal(entries(w).some(e => e.type === 'prestart-void' || e.type === 'table-stop-release'), false);
+});
+
+test('KS r4: a restart the journal lost (old one-worker ledger ahead) blocks the first pre-start release', async t => {
+  if (!historical) return t.skip('needs the 3c343dc build in .tmp/ks-old');
+  const ORCH = { status: 'unknown', requests: null, settledCostMicros: null, orchestrationOnly: true };
+  const w = { ...fixture(t, 3), now: Date.now(), outcomes: new Map(), orphanId: 'workflow_ks_orphan' };
+  w.plan = await old.readGoalCampaignPlan(w.path);
+  w.entriesDir = join(w.cwd, '.pi', 'workflow-campaign-journal', `table-${w.plan.tableSha256}`, 'entries');
+  w.terms = { stopLineMicros: 1_000_000_000, perRunCeiling: 80, pin, launchFactsSha256: 'c'.repeat(64), infraRestart: old.goalCampaignInfraRestartRuleV4(w.plan) };
+  w.store = await old.createGoalCampaign(w.cwd, w.plan, w.terms, w.now);
+  const first = 1, target = 2;
+  const oldPort = port(w, old, () => w.store, () => w.terms, async (shard, attempt) => {
+    if (shard.index === target) { w.orphanDir = await publishOrphan(w, shard, w.orphanId); throw new Error(timeout + join(w.cwd, '.pi', 'workflows', 'index.lock')); }
+    const id = `fake-${shard.index}-${attempt}`; w.outcomes.set(id, shard.index === first && attempt === 0 ? ORCH : cost); return id;
+  });
+  // the infra-failed journal entry of shard 1 attempt 0 (the third entry: claim, running, infra-failed) is lost after the ledger write
+  const third = join(w.entriesDir, `${String(2).padStart(8, '0')}.json`);
+  let failed = false;
+  legacyStore.setRunLeaseTestHooksForTests({ onBeforeExclusiveLink({ file }) { if (!failed && file === third) { failed = true; throw enospc(); } } });
+  try { await assert.rejects(old.runGoalCampaign(w.store, oldPort, () => w.now)); }
+  finally { legacyStore.setRunLeaseTestHooksForTests(); }
+  assert.equal(failed, true);
+  const ahead = await w.store.readLedger();
+  assert.equal(ahead.runs[0].restarts?.length ?? 0, 1, 'the old ledger recorded the restart before the journal');
+  assert.equal(entries(w).filter(e => e.type === 'run' && e.status === 'infra-failed').length, 0);
+  w.store = await old.openGoalCampaign(w.cwd, w.store.campaignId);
+  const verified = await old.verifyGoalCampaignLedger(w.store, oldPort);
+  if (verified.kind !== 'verified') return t.skip(`the old build does not accept this ledger-ahead state (${verified.kind}); the guard is not reachable here`);
+  assert.deepEqual(await old.runGoalCampaign(w.store, oldPort, () => w.now), { kind: 'stopped', reason: 'unknown' });
+  const source = await c.openGoalCampaign(w.cwd, w.store.campaignId);
+  assert.equal((await c.verifyGoalCampaignLedger(source, oldPort)).kind, 'verified');
+  const checked = await c.goalCampaignTableStopReleaseCheck(source, oldPort);
+  assert.equal(checked.ok, false);
+  assert.match(checked.reason, /ledger records 1 restart\(s\) but the table journal 0/);
+  assert.equal(entries(w).some(e => e.type === 'prestart-void' || e.type === 'table-stop-release'), false);
 });
 
 for (const damage of ['duplicate', 'started-at', 'task-store', 'subagent-mirror', 'live-supervisor', 'unreadable-inventory']) test(`KS: refuses ${damage}`, async t => {

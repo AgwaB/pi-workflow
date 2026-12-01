@@ -3070,6 +3070,9 @@ async function preStartReleaseCheck(store: GoalCampaignStore, ledger: GoalCampai
 			const earlierRuns = new Set(history.flatMap(e => e.goalRunId ? [e.goalRunId] : []));
 			const since = typeof consent?.confirmedAt === "number" ? consent.confirmedAt : claim.claimedAt;
 			const orphan = await findPrestartWorkflow(cwdOf(store), { definitionPath, definitionFingerprint, submittedTask, requestSha256, since, earlierRuns });
+			// r4 KS-ZERO-INVENTORY: after a recorded run consent, the absence of a matching workflow (pruned, never published or moved)
+			// does not prove that nothing was sent; only the single pristine orphan (or no consent at all) proves a pre-start failure.
+			if (!orphan && consent) return no("a campaign run-consent record exists but no matching workflow run was found; that the attempt sent nothing cannot be proven");
 			if (orphan) {
 				if (!consent) return no("a matching workflow run exists without its campaign run-consent record");
 				if (!SAFE_TASK_ID.test(orphan)) return no("the matching workflow run ID is unsafe");
@@ -3090,6 +3093,13 @@ async function preStartReleaseCheck(store: GoalCampaignStore, ledger: GoalCampai
 	if (proof.attempt >= rule.perShard) return no("the shard restart cap is used up");
 	const view = goalCampaignTableViewOf(true, entries, 0);
 	if (!released && view.restarts >= rule.perCampaign) return no("the table restart cap is used up");
+	// r4 KS-RESTART-ACCOUNTING: a one-worker ledger can be ahead of the journal (ledger written first); the first release needs both
+	// counts equal and below the table cap, so a restart the journal lost is never re-spent.
+	if (!released && b.partition === undefined) {
+		const ledgerRestarts = ledger.runs.reduce((n, e) => n + (Array.isArray(e.restarts) ? e.restarts.length : 0), 0);
+		if (ledgerRestarts !== view.restarts) return no(`the ledger records ${ledgerRestarts} restart(s) but the table journal ${view.restarts}; repair the journal first`);
+		if (ledgerRestarts >= rule.perCampaign) return no("the table restart cap is used up");
+	}
 	return { ok: true, plan: { stopSeq, stopCampaignId: stop.campaignId, index, goalRunId: proof.orphanRunId ?? "", priorRestarts: proof.attempt,
 		alreadyReleased: released !== undefined, preStart: proof, ...(ledger.stopReason === "tampered" ? { clearedTamperVerdict: true as const } : {}) } };
 }
