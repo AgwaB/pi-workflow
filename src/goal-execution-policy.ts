@@ -1,4 +1,5 @@
 import { cloneGoalWorkflowData } from "./goal-json.js";
+import { parseGoalCodeToolsHostSpec, type GoalCodeToolsHostSpec } from "./goal-execution-code-tools-contract.js";
 import { goalWorkspacePathCheck } from "./goal-workspace.js";
 import { isScienceCodeToolsApproval, isScienceCodeToolsProfile, isScienceCodeToolsProtocol, isScienceCodeToolsStructure,
   isScienceCodeToolsTask, isScienceShardBinding, scienceCodeToolsContextFits, scienceCodeToolsRoles,
@@ -41,6 +42,8 @@ export interface GoalExecutionCodeToolsRequestPlanDeclaration extends Omit<Scien
   readonly goalHeadroomRequests: number;
   readonly generationLimit: number;
   readonly plannedGenerations: number;
+  /** Absent on stage-1 DATA declarations; required by every host execution/consent guard. */
+  readonly host?: GoalCodeToolsHostSpec;
 }
 
 export interface GoalExecutionTextRequestPlanDeclaration {
@@ -284,7 +287,8 @@ function parseRequestPlanDeclaration(value: unknown, allowedPaths: readonly stri
 
 function parseCodeToolsRequestPlanDeclaration(value: object, allowedPaths: readonly string[]): GoalExecutionCodeToolsRequestPlanDeclaration {
   const data = record(value, ["kind", "approvalId", "structure", "profile", "task", "limits", "resultRule", "retentionRule",
-    "goalHeadroomRequests", "generationLimit", "plannedGenerations", ...(Object.hasOwn(value, "shard") ? ["shard"] : [])], "Goal code tools request plan");
+    "goalHeadroomRequests", "generationLimit", "plannedGenerations", ...(Object.hasOwn(value, "shard") ? ["shard"] : []),
+    ...(Object.hasOwn(value, "host") ? ["host"] : [])], "Goal code tools request plan");
   if (!isScienceCodeToolsProtocol(data) || !isScienceCodeToolsApproval(data.approvalId)
     || !isScienceCodeToolsStructure(data.structure) || !isScienceCodeToolsProfile(data.profile) || !isScienceCodeToolsTask(data.task))
     throw new Error("Goal code tools request plan requires the v2 kind, task and schema pins, profile, structure, limits, rules and approval");
@@ -301,7 +305,14 @@ function parseCodeToolsRequestPlanDeclaration(value: object, allowedPaths: reado
     if (!isScienceShardBinding(binding)) throw new Error("Goal code tools request plan shard invalid");
     shard = Object.freeze(binding);
   }
+  const host = Object.hasOwn(data, "host") ? parseGoalCodeToolsHostSpec(data.host) : undefined;
+  if (host) {
+    goalWorkspacePathCheck(host.manifestPath); goalWorkspacePathCheck(host.candidateRoot);
+    if (!allowedPaths.includes(host.manifestPath) ||
+      [task.packetPath, task.answerSchemaPath].some(path => path === host.manifestPath || path.startsWith(`${host.candidateRoot}/`)))
+      throw new Error("Goal code tools manifest, packet/schema and candidate root must be distinct admitted inputs");
+  }
   return Object.freeze({ kind, approvalId, structure, profile: Object.freeze(profile), task: Object.freeze(task), limits: Object.freeze(limits),
-    resultRule, retentionRule, ...(shard ? { shard } : {}), goalHeadroomRequests: count(data.goalHeadroomRequests, "goalHeadroomRequests"),
+    resultRule, retentionRule, ...(shard ? { shard } : {}), ...(host ? { host } : {}), goalHeadroomRequests: count(data.goalHeadroomRequests, "goalHeadroomRequests"),
     generationLimit: count(data.generationLimit, "generationLimit", 1), plannedGenerations: count(data.plannedGenerations, "plannedGenerations", 1) });
 }

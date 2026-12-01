@@ -52,7 +52,8 @@ import { parseGoalNativeScoreDataText } from "./goal-execution-native-score.js";
 import { parseGoalNativeOutputPublication, prepareGoalNativePublicationOutputs } from "./goal-execution-publication.js";
 import { arr, digest, goalHash, id, obj, parse, str } from "./goal-json.js";
 import { captureGoalExecutionInputs, type CapturedExecutionInputs } from "./goal-execution-capture.js";
-import { compileScienceRequestPlanV1, type ScienceRequestPlan, type ScienceRefusal, type ScienceStructure } from "./goal-execution-science-request-plan.js";
+import { parseCodeToolsManifest, qualifyCodeToolsDefinition } from "./goal-execution-code-tools-host.js";
+import { compileScienceRequestPlanV1, compileScienceCodeToolsPlanV2, type ScienceCodeToolsPlan, type ScienceRequestPlan, type ScienceRefusal, type ScienceStructure } from "./goal-execution-science-request-plan.js";
 import type { GoalExecutionRequestPlanDeclaration } from "./goal-execution-policy.js";
 import { createTaskRunRecord, deriveRunStatus, fromProjectPath, queueRunLeaseAfterRelease, readCompiledWorkflow, readJson, readRunRecord, readWorkflowStopIntent, taskDir, toProjectPath, workflowRunDir, type RunLeaseAfterReleaseWait } from "./store.js";
 import { hashDynamicRequest, readDynamicEvents } from "./dynamic-events.js";
@@ -4854,6 +4855,8 @@ function executionRouteQualifies(input: PolicyPreparation, scope: PolicyScopeSna
   try {
     const authority = definition.goal.authority, execution = authority.execution;
     if (!execution || !scope || !policyScopeUnchanged(input, scope)) return false;
+    // An offline fixture qualification is NOT production (including Goal-work) authority.
+    if (execution.requestPlan && "kind" in execution.requestPlan) return false;
     if (derivedGoalInputs.get(input) || scope.ancestryRootRunId !== scope.parentRunId) return false;
     if (scope.recovery !== undefined || authority.referencePaths?.length) return false;
     if (!broker.workflowGoalInitialSdkPortAvailable(host)) return false;
@@ -8624,22 +8627,33 @@ export async function captureWorkflowGoalExecutionInputs(handle: PreparedWorkflo
   // EK: the paid request plan is compiled HERE, at sealing, only from the
   // consented definition's declaration (definitionHash) over these captured
   // bytes, and sealed into the private capture (its digest joins snapshotHash).
-  let requestPlan: ScienceRequestPlan | ScienceRefusal | undefined;
-  if (context.execution.requestPlan) {
+  let requestPlan: ScienceRequestPlan | ScienceCodeToolsPlan | ScienceRefusal | undefined;
+  let codeToolsHost: Parameters<typeof captureGoalExecutionInputs>[0]["codeToolsHost"];
+  const declared = context.execution.requestPlan;
+  if (declared) {
     let budget: Awaited<ReturnType<typeof workflowGoalHostExecutionBudgetSnapshot>> | undefined;
     try { budget = await workflowGoalHostExecutionBudgetSnapshot(handle); } catch { budget = undefined; } // UNKNOWN, never zero.
     assertWorkflowGoalHostLifetimeCurrent(handle);
     // EN-F7: the paid operation stages at the CURRENT (0-based) post-producer
     // generation, so generations already used = that generation number; absent = UNKNOWN.
     const generations = [...state.postProducerGenerations.keys()];
-    requestPlan = sealWorkflowGoalRequestPlan(context.execution.requestPlan, observed.files,
+    requestPlan = sealWorkflowGoalRequestPlan(declared, observed.files,
       budget && { cap: Math.min(budget.cap, context.execution.limits.campaignRequests), used: budget.used,
         ...(generations.length ? { generationsUsed: Math.max(...generations) } : {}) });
+    if ("kind" in declared) {
+      if (!requestPlan.ok) throw new Error(`GOAL_CODE_TOOLS_PLAN_REFUSED:${requestPlan.code}`);
+      if (requestPlan.schema !== "science-request-plan-v2") throw new Error("GOAL_CODE_TOOLS_CAPTURE_SCHEMA");
+      const spec = qualifyCodeToolsDefinition(context.execution, requestPlan, context.requestCap);
+      const manifestBytes = observed.files.find(file => file.path === spec.manifestPath)?.bytes;
+      if (!manifestBytes) throw new Error("GOAL_CODE_TOOLS_MANIFEST_MISSING");
+      parseCodeToolsManifest(manifestBytes, requestPlan.task.candidateManifestSha256);
+      codeToolsHost = { definitionHash: context.definitionHash, imageId: context.execution.imageId, spec };
+    }
   }
   return captureGoalExecutionInputs({ root: captured.root, owner: handle, ownerId: context.rootRunId,
     epoch: 0, operationId: captured.operationId, expectedCandidateHash: observed.candidateHash,
     profileHash: captured.profileHash, writePaths, readPaths, files: observed.files,
-    ...(requestPlan ? { requestPlan } : {}),
+    ...(requestPlan ? { requestPlan } : {}), ...(codeToolsHost ? { codeToolsHost } : {}),
     maxBytes: context.execution.limits.inputBytes,
     async assertSourceCurrent(owner, epoch) {
       if (owner !== handle || epoch !== 0) throw new Error("Goal original execution capture owner changed");
@@ -8656,9 +8670,19 @@ export async function captureWorkflowGoalExecutionInputs(handle: PreparedWorkflo
  * Goal request ledger supplies requestsUsed; the current settled generation
  * number supplies generationsUsed (EN-F7; absent = UNKNOWN, never 0). */
 function sealWorkflowGoalRequestPlan(declared: GoalExecutionRequestPlanDeclaration,
-  files: readonly { path: string; bytes: Uint8Array }[], budget: { cap: number; used: number; generationsUsed?: number } | undefined): ScienceRequestPlan | ScienceRefusal {
-  // Stage 1 is data-only: never downgrade a v2 declaration to legacy paid frames.
-  if ("kind" in declared) return Object.freeze({ ok: false as const, code: "code-tools-not-enabled", detail: "Code-tools execution is not enabled" });
+  files: readonly { path: string; bytes: Uint8Array }[], budget: { cap: number; used: number; generationsUsed?: number } | undefined): ScienceRequestPlan | ScienceCodeToolsPlan | ScienceRefusal {
+  if ("kind" in declared) {
+    const { host: _host, goalHeadroomRequests, generationLimit, plannedGenerations, ...spec } = declared;
+    const sources = [];
+    for (const [path, sha256] of [[spec.task.packetPath, spec.task.packetSha256], [spec.task.answerSchemaPath, spec.task.answerSchemaSha256]] as const) {
+      const file = files.find(entry => entry.path === path);
+      if (!file) return Object.freeze({ ok: false as const, code: "source-not-captured", detail: path });
+      sources.push({ path, sha256, bytes: Uint8Array.from(file.bytes) });
+    }
+    return compileScienceCodeToolsPlanV2({ ...spec, sources, budget: { requestLimit: budget?.cap ?? 0,
+      requestsUsed: budget?.used ?? "UNKNOWN", generationsUsed: budget?.generationsUsed ?? "UNKNOWN",
+      goalHeadroomRequests, generationLimit, plannedGenerations } });
+  }
   const sources = [];
   for (const source of declared.sources) {
     const file = files.find(entry => entry.path === source.path);

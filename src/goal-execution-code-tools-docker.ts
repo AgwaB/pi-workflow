@@ -6,7 +6,8 @@ import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rm, writeFile } 
 import { isAbsolute, join, normalize } from 'node:path';
 import { SCIENCE_CODE_TOOLS_SLOTS } from './goal-execution-science-request-plan.js';
 
-export const CODE_TOOLS_IMAGE_ID = 'sha256:81c0aac584c3e136c75a8da272f5d08e45e1f2ae00701fbce768f490dd22164b' as const;
+import { CODE_TOOLS_COMMAND_WRAPPER, CODE_TOOLS_IMAGE_ID } from './goal-execution-code-tools-contract.js';
+export { CODE_TOOLS_IMAGE_ID } from './goal-execution-code-tools-contract.js';
 const HEX = /^[a-f0-9]{64}$/;
 const SAFE_ENV = ['HOME=/tmp', 'TMPDIR=/tmp', 'PATH=/usr/local/bin:/usr/bin:/bin', 'LANG=C.UTF-8', 'TZ=UTC', 'PYTHONHASHSEED=0', 'PYTHONPATH=/src'];
 const USER = '65534:65534';
@@ -237,7 +238,6 @@ export interface CodeToolsDockerBroker {
 
 // Two host markers distinguish Docker's own CLI error from a command exit, without interpolating a command into the wrapper.
 // The command gets no marker arguments. The markers are dispatch/terminal observations, not attestations against a malicious daemon.
-const COMMAND_WRAPPER = 'printf "%s\\n" "$2" >&2\n/bin/sh -c "$1"\ncode=$?\nprintf "%s:%s\\n" "$3" "$code" >&2\nexit "$code"';
 function stream(prefix: Buffer, seen: number, limit: number, complete: boolean): CodeToolsStream {
   const kept = Buffer.from(prefix.subarray(0, limit));
   const truncated = seen > kept.length;
@@ -360,7 +360,7 @@ export async function createCodeToolsDockerBroker(options: CodeToolsDockerOption
       const proof = randomBytes(16).toString('hex'), start = `pwf-start-${proof}`, end = `pwf-end-${proof}`;
       const startBytes = Buffer.from(`${start}\n`);
       const r = await cli(['exec', '--user', USER, '--workdir', '/src', containerId!, '/usr/bin/env', '-i', ...SAFE_ENV,
-        '/usr/bin/timeout', '-s', 'KILL', String(commandSeconds), '/bin/sh', '-c', COMMAND_WRAPPER, 'pwf-command', command, start, end],
+        '/usr/bin/timeout', '-s', 'KILL', String(commandSeconds), '/bin/sh', '-c', CODE_TOOLS_COMMAND_WRAPPER, 'pwf-command', command, start, end],
       STDOUT_BYTES, STDERR_BYTES + startBytes.length + 64, (commandSeconds + 5) * 1_000, STREAM_BACKSTOP, signal);
       if (signal.aborted || r.stop === 'cancelled') return failed('cancelled');
       if (!r.stderr.subarray(0, startBytes.length).equals(startBytes)) return failed('exec-unconfirmed');

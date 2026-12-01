@@ -29,13 +29,18 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFile, readdir, realpath, unlink } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
-import { verifyScienceShardTable, type ScienceShardTable } from "./goal-execution-science-shard-table.js";
+import { compileScienceCodeToolsShardPlanV2, verifyScienceCodeToolsShardTableV2, verifyScienceShardTable, type ScienceShardTable } from "./goal-execution-science-shard-table.js";
 import { GOAL_CONSENT_CANCEL, GOAL_CONSENT_CHANGE, GOAL_CONSENT_RUN, formatCostCap, wrapGoalConsentText } from "./goal-consent-summary.js";
 import { isWorkflowRunLeaseLive, syncFileAndDirectory, workflowRunDir, writeJsonAtomicDurable, writeJsonExclusive } from "./store.js";
 import { goalInvocationRequest } from "./goal-workflow-generated-template.js";
 import { collectWorkflowProfileStageSlots, workflowDefinitionFingerprint } from "./execution-profile.js";
 import { describeGoalProviderProvenance, resolveGoalProviderExtension } from "./goal-provider-extension.js";
 import { parseGoalWorkflowSpec } from "./goal-workflow-schema.js";
+import { codeToolsPrice, codeToolsConsentLines, type GoalCodeToolsHostSpec } from "./goal-execution-code-tools-contract.js";
+import { parseCodeToolsManifest, qualifyCodeToolsDefinition, qualifyCodeToolsNativePlan } from "./goal-execution-code-tools-host.js";
+import { goalHash, goalWorkflowInput } from "./goal-json.js";
+import { parseGoalCampaignNativePlan } from "./goal-execution-native-options.js";
+import type { ScienceCodeToolsProtocol, ScienceStructure } from "./goal-execution-science-request-plan.js";
 
 export const GOAL_CAMPAIGN_TITLE = "Run this campaign?";
 export const GOAL_CAMPAIGN_STOP_LINE_TITLE = "Stop line";
@@ -44,7 +49,10 @@ export const GOAL_CAMPAIGN_ACTIONS = [GOAL_CONSENT_RUN, GOAL_CONSENT_CHANGE, GOA
 export interface GoalCampaignShard {
 	readonly index: number; readonly repetition: number; readonly seed: number; readonly approvalId: string;
 	readonly profileId: string; readonly provider: string; readonly model: string; readonly effort: string; readonly taskId: string; readonly structure: string;
-	readonly paidFrames: number; readonly planSha256: string;
+	readonly paidFrames?: number; readonly planSha256: string;
+	readonly codeTools?: { readonly roleFrames: number; readonly toolSlots: number; readonly maxModelTurns: number;
+		readonly host: GoalCodeToolsHostSpec; readonly definitionHash: string; readonly imageId: string; readonly manifestSha256: string;
+		readonly price: ReturnType<typeof codeToolsPrice>; readonly jobTimeoutMs: number };
 	readonly definitionPath: string; readonly definitionSha256: string; readonly nativePlanSha256: string; readonly oracleSha256: string;
 }
 export interface GoalCampaignCost {
@@ -52,6 +60,10 @@ export interface GoalCampaignCost {
 	readonly expectedHours: number; readonly worstHours: number;
 	/** JK: the estimate's worst orchestration (non-paid Goal work) cost of one run. */
 	readonly orchestrationWorstRunMicros: number;
+}
+interface GoalCampaignCodeTools extends ScienceCodeToolsProtocol {
+	readonly roleFrames: number; readonly toolSlots: number; readonly maxModelTurns: number;
+	readonly tableWorstMicros: number; readonly maxRunWorstMicros: number;
 }
 export interface GoalCampaignPlan {
 	readonly planPath: string; readonly tableId: string; readonly tableSha256: string; readonly shardListSha256: string;
@@ -61,6 +73,7 @@ export interface GoalCampaignPlan {
 	readonly shards: readonly GoalCampaignShard[]; readonly cost: GoalCampaignCost | null;
 	/** Work models named by the sealed definitions' default execution profiles (covered by each definition sha). */
 	readonly roleModels: readonly string[];
+	readonly codeTools?: GoalCampaignCodeTools;
 	/** JL: sealed campaign concurrency (plan parameters.campaignConcurrency; 1 = one run at a time, the default). */
 	readonly concurrency?: number;
 	/** JX: the table's sealed provider-refusal rule (covered by tableSha256); absent = a refusal is UNKNOWN. */
@@ -157,6 +170,7 @@ export interface GoalCampaignBinding {
 	readonly schema: "goal-campaign-binding-v1"; readonly tableSha256: string; readonly shardListSha256: string; readonly runs: number;
 	readonly perRunCeiling: number; readonly stopLineMicros: number; readonly pin: string; readonly launchFactsSha256: string;
 	readonly costSha256: string | null;
+	readonly codeTools?: GoalCampaignCodeTools;
 	readonly signIn?: string;
 	readonly infraRestart?: GoalCampaignInfraRestartRule;
 	/** JV-C4: sealed unknown-trial allowance; absent = every UNKNOWN stops (older consents). */
@@ -320,7 +334,8 @@ function definitionAnswerRetention(bytes: Buffer): string | null {
 		const spec: unknown = JSON.parse(bytes.toString("utf8"));
 		const plan = isRecord(spec) && isRecord(spec.goal) && isRecord(spec.goal.authority) && isRecord(spec.goal.authority.execution)
 			? spec.goal.authority.execution.requestPlan : undefined;
-		return isRecord(plan) && typeof plan.answerTextRetention === "string" ? plan.answerTextRetention : null;
+		return isRecord(plan) && Object.hasOwn(plan, "kind") ? "non-legacy-request-plan"
+			: isRecord(plan) && typeof plan.answerTextRetention === "string" ? plan.answerTextRetention : null;
 	} catch { return null; }
 }
 
@@ -328,6 +343,7 @@ function definitionAnswerRetention(bytes: Buffer): string | null {
 export async function readGoalCampaignPlan(planPath: string): Promise<GoalCampaignPlan> {
 	const path = resolve(planPath), root = dirname(path);
 	const raw: unknown = JSON.parse(await readFile(path, "utf8"));
+	if (isRecord(raw) && raw.schema === "science-shard-plan-v2") return readGoalCampaignCodeToolsPlan(path, root, raw);
 	if (!isRecord(raw) || raw.schema !== "science-shard-plan-v1" || !isRecord(raw.table) || !Array.isArray(raw.shards)) return refuse("not a science shard plan");
 	// The generator stores the sealed table without its shard list plus `tableShards` (parallel-it gen-shard-plan.mjs:145-151).
 	const table = (raw.table.shards === undefined && Array.isArray(raw.tableShards) ? { ...raw.table, shards: raw.tableShards } : raw.table) as unknown as ScienceShardTable;
@@ -377,6 +393,79 @@ export async function readGoalCampaignPlan(planPath: string): Promise<GoalCampai
 		...(table.answerTextRetention === "goal-paid-text-v1" ? { answerTextRetention: table.answerTextRetention } : {}) };
 }
 
+async function readGoalCampaignCodeToolsPlan(path: string, root: string, raw: Record<string, unknown>): Promise<GoalCampaignPlan> {
+	const table = raw.table;
+	if (!verifyScienceCodeToolsShardTableV2(table) || raw.tableSha256 !== table.tableSha256 || table.perRunRequestCeiling > 80
+		|| !Array.isArray(raw.shards) || raw.shards.length !== table.shards.length || (raw.parameters !== undefined &&
+			(!isRecord(raw.parameters) || raw.parameters.perRunRequestCeiling !== table.perRunRequestCeiling || (raw.parameters.campaignConcurrency ?? 1) !== 1)))
+		return refuse("code-tools table digest, count or ceilings differ");
+	const shards: GoalCampaignShard[] = [], roleModels = new Set<string>();
+	let tableWorstMicros = 0, maxRunWorstMicros = 0;
+	for (const sealed of table.shards) {
+		const entry: unknown = raw.shards[sealed.index - 1];
+		if (!isRecord(entry) || entry.index !== sealed.index || entry.repetition !== sealed.repetition || entry.seed !== sealed.seed
+			|| entry.approvalId !== sealed.approvalId || entry.profileId !== sealed.profileId || entry.taskId !== sealed.taskId
+			|| entry.structure !== sealed.structure || entry.maxModelTurns !== sealed.maxModelTurns || entry.toolSlots !== sealed.toolSlots
+			|| entry.roleFrames !== sealed.roleFrames || Object.hasOwn(entry, "paidFrames")) return refuse("code-tools shard fields differ from the table");
+		const def = await pinnedFile(root, entry.goalDefinition, "code-tools definition");
+		const native = await pinnedFile(root, entry.nativePlan, "code-tools native plan");
+		const oracle = await pinnedFile(root, entry.oracleTest, "code-tools oracle");
+		const pack = await pinnedFile(root, entry.packet, "code-tools packet");
+		const schema = await pinnedFile(root, entry.answerSchema, "code-tools answer schema");
+		const manifestFile = await pinnedFile(root, entry.candidateManifest, "code-tools candidate manifest");
+		const definition = parseGoalWorkflowSpec(goalWorkflowInput(def.bytes.toString("utf8")));
+		const authority = definition.goal.authority.execution, decl = authority?.requestPlan;
+		if (!authority || !decl || !("kind" in decl) || !decl.host || !definition.goal.authority.allowedEffects.includes("request-benchmark")
+			|| decl.goalHeadroomRequests !== table.orchestrationReserve) return refuse("code-tools definition binding missing");
+		const task = table.tasks.find(t => t.id === sealed.taskId)!;
+		const compiled = compileScienceCodeToolsShardPlanV2(table, sealed.index, [
+			{ path: task.packetPath, bytes: pack.bytes, sha256: pack.sha256 }, { path: task.answerSchemaPath, bytes: schema.bytes, sha256: schema.sha256 },
+		], { requestLimit: table.perRunRequestCeiling, requestsUsed: 0, generationsUsed: 0, generationLimit: decl.generationLimit,
+			goalHeadroomRequests: decl.goalHeadroomRequests, plannedGenerations: decl.plannedGenerations });
+		if (!compiled.ok || compiled.planSha256 !== entry.planSha256) return refuse("code-tools shard plan digest differs");
+		const host = qualifyCodeToolsDefinition(authority, compiled, definition.goal.limits?.requests ?? undefined);
+		const manifest = parseCodeToolsManifest(manifestFile.bytes, task.candidateManifestSha256);
+		const nativePlan = parseGoalCampaignNativePlan(goalWorkflowInput(native.bytes.toString("utf8")));
+		qualifyCodeToolsNativePlan(nativePlan, authority, compiled, manifest);
+		if (nativePlan.declaration.campaign.inputPaths.some(p => !definition.goal.authority.allowedPaths.includes(p)))
+			return refuse("code-tools native input outside admitted scope");
+		const price = codeToolsPrice(compiled, compiled.structure, host);
+		tableWorstMicros += price.runWorstMicros; maxRunWorstMicros = Math.max(maxRunWorstMicros, price.runWorstMicros);
+		if (!Number.isSafeInteger(tableWorstMicros)) return refuse("code-tools price overflow");
+		for (const model of definitionRoleModels(def.bytes)) roleModels.add(model);
+		const { provider, model, effort } = compiled.profile;
+		shards.push({ index: sealed.index, repetition: sealed.repetition, seed: sealed.seed, approvalId: sealed.approvalId,
+			profileId: sealed.profileId, provider, model, effort, taskId: task.id, structure: sealed.structure, planSha256: compiled.planSha256,
+			definitionPath: def.path, definitionSha256: def.sha256, nativePlanSha256: native.sha256, oracleSha256: oracle.sha256,
+			codeTools: { roleFrames: sealed.roleFrames, toolSlots: sealed.toolSlots, maxModelTurns: sealed.maxModelTurns,
+				host, definitionHash: goalHash(definition), imageId: authority.imageId, manifestSha256: manifestFile.sha256, price, jobTimeoutMs: authority.limits.jobTimeoutMs } });
+	}
+	const { kind, limits, resultRule, retentionRule } = table, { roleFrames, toolSlots, maxModelTurns } = table.totals;
+	const shardListSha256 = sha(canonical(shards.map(({ definitionPath: _ownedPath, ...shard }) => shard)));
+	return { planPath: path, tableId: table.tableId, tableSha256: table.tableSha256, shardListSha256, runs: shards.length,
+		perRunCeiling: table.perRunRequestCeiling, paidRequests: maxModelTurns, models: [...new Set(table.profiles.map(p => p.model))],
+		efforts: [...new Set(table.profiles.map(p => p.effort))], tasks: table.tasks.map(t => t.id), structures: [...table.structures],
+		repetitions: table.repetitions, shards, cost: null, roleModels: [...roleModels].sort(),
+		codeTools: { kind, limits, resultRule, retentionRule, roleFrames, toolSlots, maxModelTurns, tableWorstMicros, maxRunWorstMicros } };
+}
+
+function formatGoalCampaignCodeToolsConsent(plan: GoalCampaignPlan, bindingSha256: string, stop: number, width: number): string {
+	const v2 = plan.codeTools!, seen = new Set<string>();
+	const lines = ["Review this code-tools campaign (offline only)",
+		`Table ${plan.tableId}; ${plan.runs} serial trials; ${plan.perRunCeiling} Root requests per trial including Goal work.`,
+		`${v2.roleFrames} role frames, at most ${v2.maxModelTurns} model turns and ${v2.toolSlots} tool slots across the table.`,
+		`Estimated worst case ${formatCostCap(v2.tableWorstMicros)} across the table; up to ${formatCostCap(v2.maxRunWorstMicros)} per run including Goal work. Stop line ${formatCostCap(stop)} (estimate, not a payment cap).`];
+	for (const s of plan.shards) {
+		const c = s.codeTools!, key = canonical([s.profileId, s.taskId, s.structure, c.host, c.jobTimeoutMs]);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		lines.push("", `${s.taskId} / ${s.structure} / ${s.provider}/${s.model} (${s.effort}), deadline ${c.jobTimeoutMs} ms.`,
+			...codeToolsConsentLines({ ...v2, structure: s.structure as ScienceStructure }, c.host));
+	}
+	lines.push("", `Binding ${bindingSha256.slice(0, 12)}; paid execution is disabled. This review does not start any run.`);
+	return lines.flatMap(line => wrapGoalConsentText(line, width)).join("\n");
+}
+
 /** IX-M1: the sign-in identity a set of models needs: the provider-extension pin (package, version, manifest identity,
  * entry, dependencies) and its provenance line, "none" for stock providers, or the refusal. Never reads credentials. */
 export function goalCampaignSignIn(models: readonly string[]): string {
@@ -407,7 +496,7 @@ async function readCost(path: string, shards: readonly GoalCampaignShard[]): Pro
 	for (const shard of shards) {
 		const model = byModel[shard.model];
 		if (!isRecord(model) || !count(model.paidFrames, 1)) return refuse(`cost estimate lacks ${shard.model}`);
-		maxRunWorstMicros = Math.max(maxRunWorstMicros, Math.ceil(shard.paidFrames * usd(model.consentBoundUsd) / model.paidFrames + orchestrationPerRun));
+		maxRunWorstMicros = Math.max(maxRunWorstMicros, Math.ceil(shard.paidFrames! * usd(model.consentBoundUsd) / model.paidFrames + orchestrationPerRun));
 	}
 	const hours = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : refuse("cost time invalid"));
 	return { sha256: sha(bytes), expectedMicros: usd(c.total.expectedUsd), worstMicros: usd(c.total.realisticWorstUsd), maxRunWorstMicros,
@@ -419,9 +508,12 @@ export function goalCampaignBinding(plan: GoalCampaignPlan, terms: GoalCampaignT
 	if (!count(terms.stopLineMicros, 1) || !count(terms.perRunCeiling, 1) || terms.perRunCeiling !== plan.perRunCeiling)
 		refuse("stop line / per-run ceiling invalid or different from the plan");
 	if (typeof terms.pin !== "string" || !terms.pin.trim() || !HEX.test(terms.launchFactsSha256)) refuse("pin identity / launch facts missing");
+	if (plan.codeTools && (terms.infraRestart || terms.unknownTrials || terms.partition || terms.reclassified || terms.unknownBound))
+		refuse("code-tools campaigns forbid retry, UNKNOWN continuation and partitions");
 	const binding: GoalCampaignBinding = { schema: "goal-campaign-binding-v1", tableSha256: plan.tableSha256, shardListSha256: plan.shardListSha256,
 		runs: plan.runs, perRunCeiling: terms.perRunCeiling, stopLineMicros: terms.stopLineMicros, pin: terms.pin,
 		launchFactsSha256: terms.launchFactsSha256, costSha256: plan.cost?.sha256 ?? null,
+		...(plan.codeTools ? { codeTools: plan.codeTools } : {}),
 		...(terms.signIn !== undefined ? { signIn: terms.signIn } : {}),
 		...(terms.infraRestart !== undefined ? { infraRestart: sealedInfraRestart(plan, terms.infraRestart) } : {}),
 		...(terms.unknownTrials !== undefined ? { unknownTrials: sealedUnknownTrials(plan, terms.unknownTrials) } : {}),
@@ -535,6 +627,7 @@ const hoursText = (h: number) => (h >= 48 ? `about ${Math.round(h / 24)} days ($
 export function formatGoalCampaignConsent(plan: GoalCampaignPlan, terms: GoalCampaignTerms, width = 100,
 	prior: GoalCampaignTablePrior | null = null): string {
 	const { binding, bindingSha256 } = goalCampaignBinding(plan, terms);
+	if (plan.codeTools) return formatGoalCampaignCodeToolsConsent(plan, bindingSha256, terms.stopLineMicros, width);
 	const cost = plan.cost;
 	const overshoot = cost?.maxRunWorstMicros ?? null;
 	const parallel = plan.concurrency ?? 1;
@@ -1328,6 +1421,7 @@ async function sharedStartCheck(store: GoalCampaignStore, ledger: GoalCampaignLe
 
 /** One durable campaign step. The ledger is written BEFORE a run starts (a crash then reads as UNKNOWN, never a retry). */
 export async function stepGoalCampaign(store: GoalCampaignStore, port: GoalCampaignRunPort, now: () => number = Date.now): Promise<GoalCampaignStepResult> {
+	if (store.consent.binding.codeTools || store.shards.some(s => s.codeTools)) return refuse("code-tools paid campaigns are disabled");
 	return await withStepLock(store, async () => {
 		// IZ (review N8): a tamper found while writing (CAS, journal) stops the campaign instead of escaping as a command error.
 		let result: GoalCampaignStepResult;
@@ -1602,6 +1696,7 @@ async function createLocked(cwd: string, plan: GoalCampaignPlan, terms: GoalCamp
 	carryOrphans?: ReadonlySet<string>,
 	/** LD: unknown-trial cells re-bounded under the corrected bound rule (journaled rules-amendment): carried at the new cost. */
 	rebounds?: readonly GoalCampaignRebound[]): Promise<GoalCampaignStore> {
+	if (plan.codeTools || plan.shards.some(s => s.codeTools)) return refuse("code-tools paid campaigns are disabled");
 	const { binding, bindingSha256 } = goalCampaignBinding(plan, terms);
 	let carried: GoalCampaignLedger | undefined;
 	if (previous) {

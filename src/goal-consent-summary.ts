@@ -4,6 +4,7 @@
  * to. Long summaries scroll in the same dialog; authority is never omitted.
  */
 import { describeGoalProviderExtension, describeGoalProviderProvenance, goalHostModelCost } from "./goal-provider-extension.js";
+import { codeToolsConsentLines } from "./goal-execution-code-tools-contract.js";
 import { goalRequestCostBoundMicros } from "./goal-cost-bound.js";
 import { SCIENCE_MINIMUM_ALLOCATION, type ScienceStructure } from "./goal-execution-science-request-plan.js";
 import { sliceByColumn, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
@@ -243,7 +244,15 @@ function executionConsent(preview: unknown): string {
 	const limits = isRecord(goal.limits) ? goal.limits : {};
 	const defaults = isRecord(definition.defaults) ? definition.defaults : {};
 	const plan = execution?.requestPlan, limit = execution?.limits;
-	if (plan && "kind" in plan) return "Code-tools execution is not enabled. Cancel; this plan is data only.";
+	if (plan && "kind" in plan) {
+		lines.push("", "  Code tools (offline review only)", ...bullet(`${plan.profile.provider}/${plan.profile.model}, thinking ${plan.profile.effort}; ${plan.structure}; approval ${plan.approvalId}.`),
+			...bullet(`Root request ceiling ${text(String(limits.requests ?? "unsealed"))}; campaign ceiling ${limit!.campaignRequests}; protected headroom ${plan.goalHeadroomRequests}; run deadline ${timeLimit(limit!.jobTimeoutMs)}.`),
+			...bullet(`Image ${execution!.imageId}; candidate manifest ${plan.task.candidateManifestSha256}; answer schema ${plan.task.answerSchemaSha256}.`),
+			...(plan.host ? bullet(`Helper ${plan.host.helperSha256}; tool schema ${plan.host.toolSha256}; binding ${plan.host.binding}.`) : []),
+			"", GOAL_CONSENT_SAFETY_HEADING, ...codeToolsConsentLines(plan, plan.host).flatMap(line => bullet(line)),
+			"", ...para("This is a review preview, not permission to start a Goal. Cancel; no paid path is enabled."));
+		return lines.join("\n");
+	}
 	const paidRequests = plan && limit ? paidRequestBound(limit.campaignRequests, goal.limits) : 0;
 	// Models: work model(s), paid trials (smoke label once), sign-in.
 	lines.push("", "  Models", ...modelLines(preview.profile));

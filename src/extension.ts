@@ -5113,7 +5113,7 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 			requestWorstMicros: campaign.goalCampaignRequestWorstMicros(models), knownPaidMicros,
 			...(shard ? { paidCost: goalHostModelCost(shard.provider, shard.model) } : {}),
 			// LA: an orphaned run (record still running, no supervisor) is bounded with its paid lane at the shard's sealed frame count.
-			...(outcome.orphaned === true && shard ? { orphanPaidFrames: shard.paidFrames } : {}) };
+			...(outcome.orphaned === true && shard?.paidFrames !== undefined ? { orphanPaidFrames: shard.paidFrames } : {}) };
 		// LD: capped by the run's sealed per-run bound (its claim bound = the consent's in-flight bound, else the plan's worst run);
 		// the superseded KQ bound of the same records is kept beside it (a cell recorded under KQ verifies until re-bounded).
 		const runBoundMicros = campaign.goalCampaignSealedRunBoundMicros(store.consent.binding, plan);
@@ -5158,7 +5158,7 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 		// consent bound uses); a paid cost that is not known counts at one run's worst case (the consent's in-flight bound).
 		const index = campaign.goalCampaignLedgerIndexOfRun((await store.readLedger()).runs, runId); // A9 review RUN-01: also restarted attempts
 		const shard = store.shards.find((entry) => entry.index === index);
-		const paid = shard
+		const paid = shard?.paidFrames !== undefined
 			? await campaign.goalCampaignRunPaidCost(ctx.cwd, runId, goalHostModelCost(shard.provider, shard.model), shard.paidFrames, outcome.orchestrationOnly === true || outcome.unsentOnly === true)
 			: { known: false, micros: 0, frames: 0 };
 		if (paid.known) return campaign.goalCampaignOutcomeWithPaidCost(outcome, paid, 0); // the worst case is not used

@@ -24,6 +24,8 @@ import {
 	type GoalDockerInputFile,
 	type GoalDockerInputManifest,
 } from "./goal-execution-docker.js";
+import { CODE_TOOLS_IMAGE_ID, codeToolsSha256, parseGoalCodeToolsHostSpec, type GoalCodeToolsHostSpec } from "./goal-execution-code-tools-contract.js";
+import type { ScienceCodeToolsPlan } from "./goal-execution-science-request-plan.js";
 import type { GoalExecutionSnapshot } from "./goal-execution-session.js";
 
 const captureBrand: unique symbol = Symbol("goal.execution.captured-inputs");
@@ -73,6 +75,8 @@ export interface GoalExecutionCaptureOptions {
 	 * Stored only in this private capture; its digest joins the commitment, so the
 	 * snapshotHash (consent subject) covers it. Absent = no plan. */
 	readonly requestPlan?: unknown;
+	/** V2-only host data covered by the private capture and release; never authority. */
+	readonly codeToolsHost?: Readonly<{ definitionHash: string; imageId: string; spec: GoalCodeToolsHostSpec }>;
 	/** TRUSTED synchronous fault injection only, never actor-selected. */
 	readonly faultForTests?: (
 		point: GoalExecutionCaptureFaultPoint,
@@ -96,6 +100,8 @@ export interface GoalExecutionCaptureCommitment {
 		readonly mode: number;
 	}[];
 	readonly manifestSha256: string;
+	readonly codeToolsPlan?: Readonly<{ hash: string; planSha256: string; definitionHash: string; imageId: string;
+		spec: GoalCodeToolsHostSpec; roleFrames: number; maxModelTurns: number; toolSlots: number; candidateManifestSha256: string }>;
 	/** EK: present only when a request plan was sealed into this capture. */
 	readonly requestPlan?: {
 		readonly hash: string;
@@ -524,6 +530,20 @@ export async function captureGoalExecutionInputs(
 	}
 	const planView = sealedPlan as { ok?: unknown; planSha256?: unknown; label?: unknown; frames?: unknown; code?: unknown } | undefined;
 	const planOk = planView?.ok === true && typeof planView.planSha256 === "string" && Array.isArray(planView.frames);
+	const codeToolsPlan = (sealedPlan as ScienceCodeToolsPlan | undefined)?.schema === "science-request-plan-v2"
+		? sealedPlan as ScienceCodeToolsPlan : undefined;
+	let codeCommit: GoalExecutionCaptureCommitment["codeToolsPlan"];
+	if (codeToolsPlan) {
+		const host = options.codeToolsHost;
+		if (!host || !/^[a-f0-9]{64}$/.test(host.definitionHash) || host.imageId !== CODE_TOOLS_IMAGE_ID || !codeToolsPlan.ok)
+			throw new Error("Goal capture code-tools host binding unavailable");
+		const { planSha256, ...body } = codeToolsPlan;
+		if (codeToolsSha256(stablePlanJson(body)) !== planSha256) throw new Error("Goal capture code-tools digest mismatch");
+		codeCommit = { hash: codeToolsSha256(stablePlanJson(codeToolsPlan)), planSha256,
+			definitionHash: host.definitionHash, imageId: host.imageId, spec: parseGoalCodeToolsHostSpec(host.spec),
+			roleFrames: codeToolsPlan.totals.roleFrames, maxModelTurns: codeToolsPlan.totals.maxModelTurns,
+			toolSlots: codeToolsPlan.totals.toolSlots, candidateManifestSha256: codeToolsPlan.task.candidateManifestSha256 };
+	} else if (options.codeToolsHost) throw new Error("Goal capture code-tools host requires a compiled v2 plan");
 	const commitment: GoalExecutionCaptureCommitment = frozen({
 		schema: "goal-execution-capture/v1",
 		ownerId,
@@ -540,7 +560,7 @@ export async function captureGoalExecutionInputs(
 			mode: file.mode,
 		})),
 		manifestSha256,
-		...(hasPlan ? { requestPlan: {
+		...(codeCommit ? { codeToolsPlan: codeCommit } : hasPlan ? { requestPlan: {
 			hash: createHash("sha256").update(stablePlanJson(sealedPlan), "utf8").digest("hex"),
 			planSha256: planOk ? (planView!.planSha256 as string) : null,
 			label: planOk && typeof planView!.label === "string" ? planView!.label : null,
