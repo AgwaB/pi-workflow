@@ -823,7 +823,7 @@ for (const [kind, point] of [['KP', 'release'], ['KB', 'intent'], ['KP', 'ledger
     f.outcomes.set('fake-1-0', kind === 'KP' ? BOUNDED : ORCH);
     const check = await c.goalCampaignTableStopReleaseCheck(w.store, w.adapter);
     assert.ok(check.ok, check.reason);
-    const terms = kind === 'KP' ? kpTerms(w.store, check.plan) : { ...w.store.consent.binding, launchFactsSha256: 'd'.repeat(64) };
+    const terms = kind === 'KP' ? kpTerms(w.store, check.plan) : { ...w.store.consent.binding, restartReleaseStopSeq: check.plan.stopSeq };
     const nextId = `campaign-${f.plan.tableId}-${c.goalCampaignBinding(f.plan, terms).bindingSha256.slice(0, 12)}`;
     const continueOwner = s => c.continueGoalCampaignAfterTableStop(f.cwd, f.plan, terms, f.time(), s, f.port(s), 'publication retry');
     let seq = 0;
