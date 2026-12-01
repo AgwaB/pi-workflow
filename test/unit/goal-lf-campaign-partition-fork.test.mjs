@@ -3,6 +3,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -865,7 +867,15 @@ test('R2-LA-PUBLISH: LD re-bound before commit fences sibling admission and repl
   try { await assert.rejects(amend(la), /LD before commit/); }
   finally { setRunLeaseTestHooksForTests(); }
   const sibling = await f.resume(ids[1]);
-  assert.equal((await noStart(sibling.store, sibling.adapter, f.time)).publication, true);
+  const messages = [];
+  const idle = new Error('end publication wait');
+  await assert.rejects(c.runGoalCampaign(sibling.store, { ...sibling.adapter,
+    start: () => assert.fail('started before LD commit'), idle: async () => { throw idle; },
+  }, f.time, step => messages.push(c.formatGoalCampaignWait(sibling.store.campaignId, step))), error => error === idle);
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /table continuation publication is incomplete; retry/);
+  assert.ok(messages[0].includes(`/workflow goal campaign continue ${la.campaignId} on the source worker`));
+  assert.doesNotMatch(messages[0], /backoff|until/);
   const owner = await f.open(la.campaignId);
   const child = await amend(owner);
   assert.deepEqual((await f.view()).pendingPublications, []);
@@ -873,6 +883,223 @@ test('R2-LA-PUBLISH: LD re-bound before commit fences sibling admission and repl
   assert.equal((await f.journal()).filter(e => e.type === 'run' && e.campaignId === child.campaignId).length, 1);
   assert.equal((await c.verifyGoalCampaignLedger(child, f.port(child))).kind, 'verified');
   assert.equal((await sibling.step()).status, 'achieved');
+});
+
+for (const point of ['admission', 'claim CAS', 'table veto']) {
+  test(`R3-STOP-IO: entry EIO at ${point} cannot leave a local-only table verdict`, async t => {
+    const f = await fixture({ runs: 9, kp: false }), ids = await f.fork(), w = await f.resume(ids[0]), sibling = await f.resume(ids[1]);
+    const entryPath = join(entriesPath(f), '00000000.json');
+    const before = await f.journal();
+    const io = Object.assign(new Error('journal read EIO'), { code: 'EIO' });
+    let fail = false, hits = 0;
+    const original = fs.readFile;
+    const mock = t.mock.method(fs, 'readFile', async (file, ...args) => {
+      if (fail && file === entryPath) { hits++; throw io; }
+      return original(file, ...args);
+    });
+    syncBuiltinESMExports();
+    const ledger = disk(w.store.dir);
+    if (point === 'admission') {
+      const live = w.adapter.currentBindingSha256;
+      w.adapter.currentBindingSha256 = () => { fail = true; return live(); };
+    } else if (point === 'claim CAS') {
+      setRunLeaseTestHooksForTests({ onAfterExclusiveLink({ file }) {
+        if (file === join(f.journalDir, 'shards', '1.claim.json')) fail = true;
+      } });
+    } else {
+      // Force a real trusted-ledger mismatch, but keep journal reads healthy until stopWith must publish its veto.
+      json(join(w.store.dir, 'ledger.json'), { ...ledger, updatedAt: ledger.updatedAt + 1 });
+      const read = w.store.readLedger;
+      w.store.readLedger = () => { fail = true; return read(); };
+    }
+    try { await assert.rejects(w.step(), error => error === io); }
+    finally { mock.mock.restore(); syncBuiltinESMExports(); setRunLeaseTestHooksForTests(); }
+    assert.ok(hits > 0);
+    assert.equal(f.started.length, 0);
+    assert.equal(disk(w.store.dir).runs[0].status, point === 'claim CAS' ? 'starting' : 'pending');
+    assert.equal(disk(w.store.dir).stopReason, undefined);
+    assert.deepEqual(await f.journal(), before);
+    // Without reopening W1, admission after recovery must agree with what the table actually knows.
+    assert.equal((await sibling.step()).status, 'achieved');
+    if (point === 'table veto') {
+      setRunLeaseTestHooksForTests({ onBeforeAtomicRename({ file }) {
+        if (file === join(w.store.dir, 'ledger.json')) throw new Error('after tamper veto');
+      } });
+      try { await assert.rejects(w.step(), /after tamper veto/); }
+      finally { setRunLeaseTestHooksForTests(); }
+      assert.equal(disk(w.store.dir).state, ledger.state);
+      assert.equal((await f.view()).tableStop.reason, 'tampered');
+      assert.equal((await noStart(sibling.store, sibling.adapter, f.time)).reason, 'table-stopped');
+      assert.equal((await w.step()).reason, 'tampered');
+      assert.equal(disk(w.store.dir).stopReason, 'tampered');
+    }
+    assert.equal(f.started.length, 1);
+    if (point === 'claim CAS') {
+      const owner = await f.resume(ids[0]);
+      assert.equal(disk(owner.store.dir).runs[0].status, 'pending');
+      assert.equal((await owner.step()).status, 'achieved');
+      assert.equal((await f.journal()).filter(e => e.type === 'claim' && e.index === 1).length, 1);
+    }
+  });
+}
+
+test('R3-STOP-IO: verified hash corruption refuses both workers without a local-only stop', async () => {
+  const f = await fixture({ runs: 9, kp: false }), ids = await f.fork();
+  const a = await f.resume(ids[0]), b = await f.resume(ids[1]);
+  const path = join(entriesPath(f), '00000000.json'), original = disk(entriesPath(f), '00000000.json');
+  json(path, { ...original, prevSha256: '0'.repeat(64) });
+  assert.equal((await f.view()).journalOk, false);
+  for (const w of [a, b]) {
+    const before = disk(w.store.dir);
+    assert.equal((await noStart(w.store, w.adapter, f.time)).reason, 'tampered');
+    assert.deepEqual(disk(w.store.dir), before);
+  }
+  assert.equal(f.started.length, 0);
+  json(path, original);
+  assert.equal((await b.step()).status, 'achieved');
+});
+
+test('R3-LIVE-OBSERVE: failed running append, real resume observes live and later settles the same attempt once', async t => {
+  const f = await fixture({ runs: 9, kp: false }), ids = await f.fork(), w = await f.resume(ids[0]);
+  const { default: extension, goalCampaignRunnerForTests } = await import('../../.tmp/unit/extension.js');
+  const commands = new Map(), handlers = new Map(), notices = [];
+  let notifyLive, timer;
+  const checkedLive = new Promise(resolve => { notifyLive = resolve; });
+  extension({ on(name, fn) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); }, registerCommand(name, value) { commands.set(name, value); },
+    registerTool() {}, getThinkingLevel() { return 'medium'; }, sendMessage() {} });
+  const ctx = { cwd: f.cwd, hasUI: true, mode: 'tui', model: profile,
+    modelRegistry: { getAvailable: () => [{ provider: profile.provider, id: profile.model, name: profile.model, reasoning: true }] },
+    sessionManager: { getSessionId: () => 'lf-r3', getSessionFile: () => join(f.cwd, 'session.jsonl'), getCwd: () => f.cwd },
+    ui: { notify(msg) { notices.push(String(msg)); if (String(msg).includes('waiting for that same run')) notifyLive(); },
+      setStatus() {}, setWidget() {}, input: async () => assert.fail('unexpected input'),
+      select: async title => String(title).startsWith('Resume this campaign?') ? 'Run' : 'Cancel' } };
+  for (const fn of handlers.get('session_start') ?? []) await fn({}, ctx);
+  const shutdown = async () => { for (const fn of handlers.get('session_shutdown') ?? []) await fn({}, ctx); };
+  t.after(() => clearTimeout(timer));
+  setRunLeaseTestHooksForTests({ onBeforeExclusiveLink({ file }) {
+    if (file.startsWith(entriesPath(f)) && disk(w.store.dir).runs[0].status === 'running') throw new Error('running append failed');
+  } });
+  try { await assert.rejects(w.step(), /running append failed/); }
+  finally { setRunLeaseTestHooksForTests(); }
+  const id = disk(w.store.dir).runs[0].goalRunId;
+  assert.equal(id, 'fake-1-0');
+  const runDir = join(f.cwd, '.pi', 'workflows', id);
+  mkdirSync(runDir, { recursive: true });
+  json(join(runDir, 'run.json'), { schemaVersion: 1, runId: id, cwd: f.cwd, status: 'running', goalParticipation: {},
+    tasks: [{ taskId: 'task-1', kind: 'goal', status: 'running', pid: process.pid }] });
+  try {
+    await commands.get('workflow').handler(`goal campaign resume ${w.store.campaignId}`, ctx);
+    await Promise.race([checkedLive, goalCampaignRunnerForTests(f.cwd), new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('live observation timed out')), 15_000);
+    })]);
+    assert.ok(notices.some(msg => msg.includes('waiting for that same run')), notices.join('\n'));
+    assert.deepEqual((await f.view()).inFlight.map(e => [e.index, e.boundMicros]), [[1, w.store.consent.binding.inFlightBoundMicros]]);
+    assert.ok(!(await f.journal()).some(e => e.type === 'settling' || e.status === 'unknown' || e.type === 'table-stop'));
+    assert.equal(disk(w.store.dir).runs[0].goalRunId, id);
+  } finally { clearTimeout(timer); await shutdown(); }
+  // Offline fixture supplies the achieved outcome of this same attempt (no model and no second launch).
+  const owner = await f.resume(ids[0]);
+  f.outcomes.set(id, { status: 'running' });
+  const steps = [];
+  assert.deepEqual(await c.runGoalCampaign(owner.store, { ...owner.adapter,
+    start: () => assert.fail('must not start a second run while resolving the live attempt'),
+    idle: async () => { f.outcomes.set(id, OK); await owner.store.requestControl('pause'); },
+  }, f.time, step => steps.push(step)), { kind: 'paused' });
+  assert.equal(steps[0].liveRun, true);
+  const entries = await f.journal();
+  assert.deepEqual(entries.filter(e => e.settlementSeq !== undefined).map(e => [e.goalRunId, e.status, e.settledCostMicros]), [[id, 'achieved', 100]]);
+  assert.ok(!entries.some(e => e.status === 'unknown' || e.type === 'table-stop'));
+  assert.equal((await f.view()).settledCostMicros, 100);
+  assert.equal(f.started.length, 1);
+});
+
+for (const outcome of [OK, UNKNOWN]) {
+  test(`R3-CANCEL-FENCE: staging ENOSPC during cancel replays ${outcome.status} before stopping`, async () => {
+    const f = await fixture({ runs: 9, kp: false }), ids = await f.fork(), g = gate(), w = await f.resume(ids[0], () => outcome, g.hold);
+    const operation = w.step();
+    await Promise.race([g.entered, operation]);
+    await w.store.requestControl('cancel');
+    const enospc = Object.assign(new Error('staging disk full'), { code: 'ENOSPC' });
+    setRunLeaseTestHooksForTests({ onBeforeExclusiveLink({ file }) {
+      if (file.startsWith(join(f.journalDir, 'settlements'))) throw enospc;
+    } });
+    try { g.release(); await assert.rejects(operation, error => error === enospc); }
+    finally { setRunLeaseTestHooksForTests(); }
+    const before = await f.view();
+    assert.deepEqual(before.pendingSettlements, [1]);
+    assert.equal(disk(w.store.dir).runs[0].status, 'running');
+    const fence = (await f.journal()).find(e => e.type === 'settling');
+    assert.equal(existsSync(join(f.journalDir, 'settlements', `${fence.seq}.json`)), false);
+    const sibling = await f.resume(ids[1]);
+    assert.equal((await noStart(sibling.store, sibling.adapter, f.time)).settlement, true);
+    const owner = await f.resume(ids[0]);
+    assert.equal((await owner.store.readControl()).cancel, true);
+    assert.equal((await noStart(owner.store, owner.adapter, f.time)).reason, outcome === OK ? 'cancelled' : 'unknown');
+    assert.deepEqual((await f.view()).pendingSettlements, []);
+    assert.deepEqual((await f.journal()).filter(e => e.settlementSeq === fence.seq).map(e => e.status), [outcome.status]);
+    assert.equal((await f.view()).settledCostMicros, outcome.settledCostMicros ?? 0);
+    if (outcome === OK) assert.equal((await sibling.step()).status, 'achieved');
+    else assert.equal((await noStart(sibling.store, sibling.adapter, f.time)).reason, 'table-stopped');
+    assert.equal(f.started.filter(e => e.campaignId === ids[0]).length, 1);
+  });
+}
+
+test('R3-CANCEL-FENCE: cancelled held run acknowledges a missing staging file without resuming in place', async () => {
+  const f = await fixture({ runs: 9, kp: false }), ids = await f.fork();
+  const w = await f.resume(ids[0], () => ({ ...UNKNOWN, status: 'interrupted' }));
+  assert.equal((await w.step()).kind, 'paused');
+  setRunLeaseTestHooksForTests({ onBeforeExclusiveLink({ file }) {
+    if (file.startsWith(join(f.journalDir, 'settlements'))) throw Object.assign(new Error('held staging disk full'), { code: 'ENOSPC' });
+  } });
+  try { await assert.rejects(w.step(), { code: 'ENOSPC' }); }
+  finally { setRunLeaseTestHooksForTests(); }
+  assert.deepEqual((await f.view()).pendingSettlements, [1]);
+  await w.store.requestControl('cancel');
+  const owner = await f.resume(ids[0]);
+  owner.adapter.resumeInPlace = () => assert.fail('cancelled run resumed in place');
+  assert.equal((await noStart(owner.store, owner.adapter, f.time)).reason, 'cancelled');
+  assert.deepEqual((await f.view()).pendingSettlements, []);
+  assert.equal(disk(owner.store.dir).runs[0].status, 'paused', 'the Goal record is still held, not falsely billed as finished');
+  assert.equal((await f.view()).settledCostMicros, 0);
+  assert.equal(f.started.length, 1);
+});
+
+test('R3-KP-RETRY-TARGET: retry after own release and a later released sibling stop inherits only the source run', async () => {
+  const f = await fixture({ runs: 100, kp: false }), ids = await f.fork();
+  const finishKP = (store, plan) => c.continueGoalCampaignAfterTableStop(f.cwd, f.plan, kpTerms(store, plan), f.time(), store, f.port(store), 'R3 KP');
+  const stopWorker = async (worker, cost) => {
+    const w = await f.resume(ids[worker], () => UNKNOWN);
+    assert.equal((await w.step()).reason, 'unknown');
+    f.outcomes.set(`fake-${worker + 1}-0`, { ...BOUNDED, settledCostMicros: cost });
+    const check = await c.goalCampaignTableStopReleaseCheck(w.store, w.adapter);
+    assert.ok(check.ok, check.reason);
+    return [w.store, check.plan];
+  };
+  const [a, releaseA] = await stopWorker(0, 300);
+  setRunLeaseTestHooksForTests({ onBeforeExclusiveLink({ file }) {
+    if (file.startsWith(join(f.journalDir, 'continuations'))) throw new Error('after KP release, before intent');
+  } });
+  try { await assert.rejects(finishKP(a, releaseA), /after KP release/); }
+  finally { setRunLeaseTestHooksForTests(); }
+  assert.equal(await c.recoverGoalCampaignContinuation(a), null);
+  const [b, releaseB] = await stopWorker(1, 750);
+  const childB = await finishKP(b, releaseB);
+  assert.equal((await childB.readLedger()).settledCostMicros, 750);
+  const owner = await f.open(ids[0]), p = f.port(owner);
+  assert.equal((await c.verifyGoalCampaignLedger(owner, p, f.time)).kind, 'verified');
+  const retry = await c.goalCampaignTableStopReleaseCheck(owner, p);
+  assert.ok(retry.ok, retry.reason);
+  assert.equal(retry.plan.alreadyReleased, true);
+  assert.deepEqual([retry.plan.stopSeq, retry.plan.index, retry.plan.goalRunId, retry.plan.unknownTrial.settledCostMicros],
+    [releaseA.stopSeq, 1, 'fake-1-0', 300]);
+  const child = await finishKP(owner, retry.plan);
+  assert.equal((await child.readLedger()).settledCostMicros, 300);
+  assert.equal((await finishKP(owner, retry.plan)).campaignId, child.campaignId);
+  const entries = await f.journal();
+  assert.deepEqual(entries.filter(e => e.type === 'table-stop-release').map(e => [e.stopSeq, e.settledCostMicros]), [[releaseA.stopSeq, 300], [releaseB.stopSeq, 750]]);
+  assert.equal(entries.filter(e => e.type === 'retire' && e.campaignId === ids[0]).length, 1);
+  assert.equal((await f.view()).settledCostMicros, 1050);
+  assert.equal(f.started.length, 2);
 });
 
 const canonical = value => value === null || typeof value !== 'object' ? JSON.stringify(value)

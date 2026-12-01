@@ -5130,7 +5130,7 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 		// LA (a8 runs 238/249, reboot): a run still marked running that this process did not admit, with no live supervisor and
 		// no live task process, can never finish: UNKNOWN (orphaned), bounded below (KQ ledger bound) -> unknown-trial under K.
 		if (run.status === "running") return await campaign.goalCampaignRunOrphaned(ctx.cwd, runId, run, goalCampaignRunIds.has(`${ctx.cwd}\0${runId}`))
-			? { status: "unknown" as const, requests: null, settledCostMicros: null, orphaned: true as const } : null;
+			? { status: "unknown" as const, requests: null, settledCostMicros: null, orphaned: true as const } : { status: "running" as const };
 		// JV-C5: a blocked (host-work UNKNOWN) run is still UNKNOWN, but its cost is bounded: known orchestration + known paid
 		// frames + the worst case of its unknown frames (goal-paid-unknown evidence). Unreadable -> null (unknown cost, stops).
 		if (run.status === "blocked") {
@@ -5175,7 +5175,7 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 	};
 	const boundedOutcomeOf = async (runId: string) => {
 		const outcome = await outcomeOf(runId);
-		return outcome && await boundUnknown(runId, outcome);
+		return outcome?.status === "running" ? outcome : outcome && await boundUnknown(runId, outcome);
 	};
 
 	const planRoot = dirname(store.consent.planPath);
@@ -5245,8 +5245,10 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 					await pause();
 					continue;
 				}
-				if (record.status !== "running") break;
-				if (deadlineMs !== null && Date.now() - startedAt > deadlineMs) {
+				if (record.status !== "running") {
+					const outcome = await boundedOutcomeOf(runId);
+					if (outcome?.status !== "running") return outcome ?? { status: "unknown", requests: null, settledCostMicros: null };
+				} else if (deadlineMs !== null && Date.now() - startedAt > deadlineMs) {
 					emit(ctx, `Campaign ${store.campaignId}: run ${runId} is still running after ${Math.round(deadlineMs / 60_000)} min ` +
 						"(3x the plan's worst time per run); Pi cancels it and the campaign stops as UNKNOWN.", "warning");
 					await controlWorkflowGoal("cancel", record, ctx, api, goalProduct, runSignal).catch(() => undefined);
@@ -5254,9 +5256,8 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 				}
 				await pause();
 			}
-			return (await boundedOutcomeOf(runId)) ?? { status: "unknown", requests: null, settledCostMicros: null };
 		},
-		// After restart only a finished run can be observed; a run that was going in another session is UNKNOWN.
+		// A confirmed live run keeps its existing claim; only an orphaned or unreadable run follows UNKNOWN handling.
 		observe: boundedOutcomeOf,
 		// KB (v3): an infra-restart backoff waits here; the Pi session ending detaches the campaign (held paused, wait kept).
 		async idle(ms) {
@@ -5374,7 +5375,7 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 		try { liveNow = await live(); } catch { liveNow = null; }
 		const kind = campaign.goalCampaignResumeKind(ledger, liveNow);
 		if (kind === "stopped" || kind === "complete") { emit(ctx, campaign.formatGoalCampaignStatus(ledger), "info"); return; }
-		if (kind === "new-consent") {
+		if (kind === "new-consent" && !(await store.readControl()).cancel) {
 			const plan = await campaign.readGoalCampaignPlan(store.consent.planPath);
 			const terms = await goalCampaignLiveTerms(ctx, api, store.consent.binding, plan);
 			if (terms.signIn.startsWith("refused")) { emit(ctx, `Campaign not resumed: sign-in ${terms.signIn}.`, "warning"); return; }
@@ -5400,12 +5401,15 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 			const last = await campaign.runGoalCampaign(running, port, Date.now,
 				(step) => {
 					if (step.kind === "ran" && !runSignal.aborted) emit(ctx, `Campaign ${running.campaignId}: run ${step.index} ${step.status}.`, "info");
-					if (step.kind === "waiting" && !runSignal.aborted) emit(ctx, step.settlement
-						? `Campaign ${running.campaignId}: no new run can start while table settlement for run ${step.index} is incomplete.`
-						: `Campaign ${running.campaignId}: run ${step.index} waits for its infra-restart backoff until ${new Date(step.until).toISOString()} (nothing else of this worker to start).`, "info");
+					if (step.kind === "waiting" && !runSignal.aborted) emit(ctx, campaign.formatGoalCampaignWait(running.campaignId, step), "info");
 				});
 			if (runSignal.aborted) return;
-			emit(ctx, campaign.formatGoalCampaignStatus(await running.readLedger()), last.kind === "complete" ? "info" : "warning");
+			const ledger = await running.readLedger();
+			if (last.kind === "stopped" && last.reason === "tampered" && ledger.stopReason !== "tampered") {
+				emit(ctx, `Campaign ${running.campaignId}: the table journal is damaged; no new run started and no local stop was written.`, "warning");
+				return;
+			}
+			emit(ctx, campaign.formatGoalCampaignStatus(ledger), last.kind === "complete" ? "info" : "warning");
 		} catch (error) {
 			if (!runSignal.aborted) emit(ctx, `Campaign ${running.campaignId} stopped with an error: ${error instanceof Error ? error.message : String(error)}`, "error");
 		} finally {
