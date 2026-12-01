@@ -18,7 +18,7 @@ import {
 	type GoalWorkspaceCandidate,
 	type GoalWorkspacePath,
 } from "./goal-workspace.js";
-import { acquireRunFileLease, isWorkflowRunLeaseLive, listRunRecords, readCompiledWorkflow, readRunRecord, workflowRunDir,
+import { acquireRunFileLease, assertWorkflowRunNotVoided, isWorkflowRunLeaseLive, listRunRecords, readCompiledWorkflow, readRunRecord, workflowRunDir,
 	writeJsonAtomicDurable } from "./store.js";
 import type { CompiledTask, GoalWorkflowSpec, WorkflowRunRecord } from "./types.js";
 
@@ -123,6 +123,8 @@ export async function readWorkflowGoalRecoveredBy(cwd: string, runId: string,
 export async function claimWorkflowGoalRecovery(cwd: string, runId: string): Promise<() => Promise<void>> {
 	const lease = await acquireRunFileLease(cwd, runId, "goal-recovery", 0);
 	if (!lease) throw new Error(`Goal run ${runId} is being recovered by another command; try again after it finishes`);
+	try { await assertWorkflowRunNotVoided(cwd, runId); }
+	catch (error) { await lease.release(); throw error; }
 	return () => lease.release();
 }
 
@@ -353,6 +355,7 @@ async function recoverySeed(cwd: string, definition: GoalWorkflowSpec, generatio
 export async function planWorkflowGoalRecovery(cwd: string, runIdOrPrefix: string,
 	isLive: (runId: string) => boolean): Promise<WorkflowGoalRecoveryLaunch> {
 	const run = await readRunRecord(cwd, runIdOrPrefix);
+	await assertWorkflowRunNotVoided(cwd, run.runId);
 	if (run.parentRunId || run.goalChild)
 		throw new Error("Goal recovery applies to a root Goal run; recover its root run instead");
 	if (!run.goalParticipation) throw new Error(`Run ${run.runId} is not an ordinary Goal run`);

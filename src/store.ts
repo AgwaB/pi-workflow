@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { isDeepStrictEqual, types } from "node:util";
 import { assertWorkflowNativeHostContext, resolveWorkflowNativeHostContext } from "./workflow-native-host-context.js";
 import { constants as fsConstants, type Stats } from "node:fs";
+import { threadId } from "node:worker_threads";
 import {
 	cp,
 	link,
@@ -61,6 +62,17 @@ export const FAIL_FAST_CANCELLED_STATUS_DETAIL = "fail_fast_cancelled";
 const LEASE_ABSOLUTE_STALE_MS = 7 * 24 * 60 * 60 * 1000;
 const INDEX_LOCK_WAIT_MS = 5_000;
 const INDEX_LOCK_RETRY_MS = 50;
+// Share ownership across copies of this module in the same JS isolate. Worker
+// threads have separate heaps but the same PID, so give them separate tokens.
+const localOwnerPrefix = threadId === 0 ? `${process.pid}-` : `${process.pid}-t${threadId}-`;
+const lockOwnersKey = Symbol.for("pi-workflow.store.active-lock-owners");
+const lockOwnersGlobal = globalThis as typeof globalThis & { [lockOwnersKey]?: Set<string> };
+const activeLockOwners = lockOwnersGlobal[lockOwnersKey] ??= new Set<string>();
+const newLockOwner = () => `${localOwnerPrefix}${randomBytes(12).toString("hex")}`;
+function isLocalLockOwner(ownerId: string): boolean {
+	if (!ownerId.startsWith(localOwnerPrefix)) return false;
+	return /^[0-9a-f]+$/u.test(ownerId.slice(localOwnerPrefix.length));
+}
 const DEFAULT_INDEX_UPDATE_DEBOUNCE_MS = 500;
 const RUN_FILE_LEASE_RELEASE_RETRY_DELAYS_MS = [0, 10, 25] as const;
 let indexUpdateDebounceMs = DEFAULT_INDEX_UPDATE_DEBOUNCE_MS;
@@ -92,6 +104,7 @@ type RunLeaseTestHooks = {
 		lockFile: string;
 		reclaimFile: string;
 	}) => void | Promise<void>;
+	onBeforeAbandonLock?: (context: { lockFile: string; ownerId: string }) => void | Promise<void>;
 	onBeforeReleaseLockRename?: (context: {
 		lockFile: string;
 		releaseFile: string;
@@ -181,6 +194,15 @@ export function workflowsRoot(cwd: string): string {
 export function workflowRunDir(cwd: string, runId: string): string {
 	assertSafeRunId(runId);
 	return join(workflowsRoot(cwd), runId);
+}
+
+export const WORKFLOW_PRESTART_VOID_FILE = "campaign-prestart-void.json";
+
+/** A permanent negative authority, checked even if its contents are unreadable. */
+export async function assertWorkflowRunNotVoided(cwd: string, runId: string): Promise<void> {
+	try { await lstat(join(workflowRunDir(cwd, runId), WORKFLOW_PRESTART_VOID_FILE)); }
+	catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+	throw new Error(`Workflow run ${runId} was voided before start by campaign continuation and cannot run`);
 }
 
 export function workflowRunPath(cwd: string, runId: string): string {
@@ -1365,7 +1387,7 @@ async function acquireFileLeaseInDirectory(
 ): Promise<RunFileLease | undefined> {
 	await ensureDir(dir);
 	const lockFile = join(dir, `${name}.lock`);
-	const ownerId = `${process.pid}-${randomBytes(6).toString("hex")}`;
+	const ownerId = newLockOwner();
 	const deadline = Date.now() + Math.max(0, waitMs);
 	acquireSignal?.throwIfAborted();
 	while (!(await acquireLock(lockFile, ownerId))) {
@@ -1556,7 +1578,7 @@ export async function withRunLease<T>(
 	const dir = workflowRunDir(cwd, runId);
 	await ensureDir(dir);
 	const lockFile = join(dir, "supervisor.lock");
-	const ownerId = `${process.pid}-${randomBytes(3).toString("hex")}`;
+	const ownerId = newLockOwner();
 	let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
 	let heartbeatInFlight: Promise<void> | undefined;
 	const lock = await acquireLock(lockFile, ownerId);
@@ -1747,9 +1769,16 @@ async function acquireLock(
 		}
 	};
 
-	if (await tryCreate()) return true;
-	if (await reclaimStaleLock(lockFile)) return tryCreate();
-	return false;
+	// Register before open(wx): another waiter can see the new file before
+	// the creator's promise resolves. Keep it active through release/abandonment.
+	activeLockOwners.add(ownerId);
+	let acquired = false;
+	try {
+		acquired = await tryCreate() || (await reclaimStaleLock(lockFile) && await tryCreate());
+		return acquired;
+	} finally {
+		if (!acquired) activeLockOwners.delete(ownerId);
+	}
 }
 
 async function reclaimStaleLock(lockFile: string): Promise<boolean> {
@@ -1834,9 +1863,13 @@ async function staleSupervisorLockOwnerWasNeverPublished(
 async function lockReclaimDecision(
 	lockFile: string,
 	snapshot: LockSnapshot,
+	useLocalCustody = true,
 ): Promise<LockReclaimDecision> {
+	const local = useLocalCustody && snapshot.pid === process.pid && isLocalLockOwner(snapshot.ownerId);
+	if (local && activeLockOwners.has(snapshot.ownerId)) return { reclaimable: false, durablyAbandoned: false };
 	if (await isRunFileLeaseDurablyAbandoned(lockFile, snapshot.ownerId))
 		return { reclaimable: true, durablyAbandoned: true };
+	if (local) return { reclaimable: true, durablyAbandoned: false };
 	const now = Date.now();
 	const leaseStale = now - snapshot.mtimeMs > LEASE_STALE_MS;
 	const absoluteStale =
@@ -1869,6 +1902,7 @@ async function markRunFileLeaseAbandoned(
 	lockFile: string,
 	ownerId: string,
 ): Promise<void> {
+	await runLeaseTestHooks.onBeforeAbandonLock?.({ lockFile, ownerId });
 	const file = runFileLeaseAbandonmentPath(lockFile, ownerId);
 	if (!file) throw new Error(`Unsafe run-file lease owner: ${ownerId}`);
 	try {
@@ -1968,6 +2002,14 @@ async function releaseRunFileLockWithRetries(
 	lockFile: string,
 	ownerId: string,
 ): Promise<boolean> {
+	try {
+		return await releaseOrAbandonLock(lockFile, ownerId);
+	} finally {
+		activeLockOwners.delete(ownerId);
+	}
+}
+
+async function releaseOrAbandonLock(lockFile: string, ownerId: string): Promise<boolean> {
 	// Heartbeats are stopped and joined before this function is called; handle
 	// releases are single-flight. Keep ownership private throughout the bounded
 	// rename attempts. Advertising abandonment first would let a reclaimer
@@ -2405,7 +2447,15 @@ export async function writeRunRecord(
 	else recordRunProgress(cwd, run);
 	if (firstWrite || isTerminalWorkflowStatus(run.status)) {
 		cancelScheduledIndexUpdate(cwd, run.runId);
-		await updateIndex(cwd, run.runId, abortSignal);
+		try {
+			await updateIndex(cwd, run.runId, abortSignal);
+		} catch {
+			assertLeaseNotAborted(abortSignal);
+			// run.json is already committed; a derived cache must not turn that
+			// publication into a failed launch with no run ID. Reads can rebuild it.
+			process.emitWarning(`Workflow index update failed after publishing run ${run.runId}; the run record is intact.`,
+				{ code: "WORKFLOW_INDEX_UPDATE_FAILED" });
+		}
 		assertLeaseNotAborted(abortSignal);
 	} else {
 		scheduleIndexUpdate(cwd, run.runId);
@@ -3445,7 +3495,7 @@ export async function updateIndex(
 ): Promise<WorkflowIndexRecord> {
 	assertLeaseNotAborted(abortSignal);
 	const lockFile = join(workflowsRoot(cwd), "index.lock");
-	const ownerId = `${process.pid}-${randomBytes(3).toString("hex")}`;
+	const ownerId = newLockOwner();
 	await ensureDir(workflowsRoot(cwd));
 	assertLeaseNotAborted(abortSignal);
 	await acquireLockWithWait(lockFile, ownerId);
@@ -4084,7 +4134,9 @@ export async function isWorkflowRunLeaseLive(
 	const lockFile = join(dir, "supervisor.lock");
 	try {
 		const lock = await readLockSnapshot(lockFile);
-		if (lock) return !(await lockReclaimDecision(lockFile, lock)).reclaimable;
+		// Observation is conservative: only an actual acquisition under the
+		// rename/recheck protocol can use the process-local custody shortcut.
+		if (lock) return !(await lockReclaimDecision(lockFile, lock, false)).reclaimable;
 		for (const file of [
 			join(dir, "supervisor.json"),
 			supervisorLeasePath(cwd, runId),

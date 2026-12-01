@@ -36,6 +36,7 @@ import { goalInvocationRequest } from "./goal-workflow-generated-template.js";
 import { collectWorkflowProfileStageSlots, workflowDefinitionFingerprint } from "./execution-profile.js";
 import { describeGoalProviderProvenance, resolveGoalProviderExtension } from "./goal-provider-extension.js";
 import { parseGoalWorkflowSpec } from "./goal-workflow-schema.js";
+import { findPrestartWorkflow, hasPrestartVoid, PrestartProofError, provePrestartWorkflow, readPrestartMetadata, voidPrestartWorkflow } from "./goal-campaign-prestart.js";
 
 export const GOAL_CAMPAIGN_TITLE = "Run this campaign?";
 export const GOAL_CAMPAIGN_STOP_LINE_TITLE = "Stop line";
@@ -80,6 +81,7 @@ export interface GoalCampaignTerms {
 	readonly partition?: GoalCampaignPartition;
 	/** KP: this continuation records the stopping run of a table stop as an unknown-trial cell under the sealed K rule. */
 	readonly reclassified?: GoalCampaignReclassification;
+	readonly preStartRelease?: GoalCampaignPreStartRelease;
 	/** LD: this continuation runs under the corrected unknown-trial bound rule (bound-rule amendment; absent = KQ). */
 	readonly unknownBound?: GoalCampaignUnknownBoundRule;
 }
@@ -91,6 +93,12 @@ export interface GoalCampaignUnknownBoundRule { readonly schema: "goal-campaign-
 export interface GoalCampaignReclassification {
 	readonly schema: "goal-campaign-unknown-trial-reclassification-v1"; readonly stopSeq: number; readonly index: number;
 	readonly goalRunId: string; readonly settledCostMicros: number;
+}
+/** KS: identifies the single voided attempt and makes the successor consent distinct. */
+export interface GoalCampaignPreStartRelease {
+	readonly schema: "goal-campaign-prestart-release-v1";
+	readonly stopSeq: number; readonly index: number; readonly attempt: number;
+	readonly consentSha256: string | null; readonly orphanRunId: string | null;
 }
 /** JP (parent decision: PROCESS-level parallelism). Worker k of n owns the shards whose sealed order position i (0-based,
  * i = index - 1) satisfies i mod n == k - 1. Every worker runs its own campaign with in-process concurrency 1; the stop line,
@@ -149,7 +157,8 @@ export const goalCampaignUnknownTrialMax = (runs: number) => Math.floor(runs * 2
 export const goalCampaignUnknownTrialMaxV2 = (runs: number) => Math.ceil(runs * 5 / 100);
 export const GOAL_CAMPAIGN_UNKNOWN_TRIALS_V2_REASON = "owner decision 2026-11-25";
 export interface GoalCampaignInfraRestart {
-	readonly goalRunId: string; readonly startedAt?: number; readonly endedAt: number; readonly chargedMicros: number;
+	readonly goalRunId?: string; readonly startedAt?: number; readonly endedAt: number; readonly chargedMicros: number;
+	readonly preStartStopSeq?: number;
 	/** KB (v3): the next attempt of this trial starts no earlier than this (endedAt + the sealed backoff). */
 	readonly notBefore?: number;
 }
@@ -170,6 +179,7 @@ export interface GoalCampaignBinding {
 	readonly partition?: GoalCampaignPartition;
 	/** KP: see GoalCampaignTerms.reclassified. */
 	readonly reclassified?: GoalCampaignReclassification;
+	readonly preStartRelease?: GoalCampaignPreStartRelease;
 	/** LD: see GoalCampaignTerms.unknownBound. */
 	readonly unknownBound?: GoalCampaignUnknownBoundRule;
 }
@@ -436,6 +446,7 @@ export function goalCampaignBinding(plan: GoalCampaignPlan, terms: GoalCampaignT
 		...(terms.unknownTrials !== undefined ? { unknownTrials: sealedUnknownTrials(plan, terms.unknownTrials) } : {}),
 		...goalCampaignConcurrencyBinding(plan), ...goalCampaignPartitionBinding(plan, terms),
 		...(terms.reclassified !== undefined ? { reclassified: sealedReclassification(terms) } : {}),
+		...(terms.preStartRelease !== undefined ? { preStartRelease: sealedPreStartRelease(terms.preStartRelease, plan.runs) } : {}),
 		...(terms.unknownBound !== undefined ? { unknownBound: sealedUnknownBound(terms.unknownBound) } : {}) };
 	if (terms.signIn !== undefined && (typeof terms.signIn !== "string" || !terms.signIn)) refuse("sign-in identity invalid");
 	return { binding, bindingSha256: sha(canonical(binding)) };
@@ -521,6 +532,13 @@ function sealedReclassification(terms: GoalCampaignTerms): GoalCampaignReclassif
 		|| Object.keys(r).length !== 5) return refuse("unknown-trial reclassification invalid (it needs the sealed unknown-trial rule)");
 	return { schema: "goal-campaign-unknown-trial-reclassification-v1", stopSeq: r.stopSeq as number, index: r.index as number,
 		goalRunId: r.goalRunId, settledCostMicros: r.settledCostMicros as number };
+}
+function sealedPreStartRelease(r: GoalCampaignPreStartRelease, runs: number): GoalCampaignPreStartRelease {
+	if (!isRecord(r) || r.schema !== "goal-campaign-prestart-release-v1" || !count(r.stopSeq) || !count(r.index, 1) || r.index > runs
+		|| !count(r.attempt) || !(r.consentSha256 === null || typeof r.consentSha256 === "string" && HEX.test(r.consentSha256))
+		|| !(r.orphanRunId === null || typeof r.orphanRunId === "string" && SAFE_TASK_ID.test(r.orphanRunId) && r.consentSha256 !== null)
+		|| Object.keys(r).length !== 6) return refuse("pre-start release identity is invalid");
+	return r;
 }
 function sealedInfraRestart(plan: GoalCampaignPlan, given: unknown): GoalCampaignInfraRestartRule {
 	const rule = isRecord(given) && given.schema === "goal-campaign-infra-restart-v4" ? goalCampaignInfraRestartRuleV4(plan)
@@ -880,13 +898,14 @@ async function stopWith(store: GoalCampaignStore, fallback: GoalCampaignLedger |
 // settlement fences and publication intents precede the affected writes; they are not acknowledgments of ledger state.
 export interface GoalCampaignJournalEntry {
 	readonly schema: "goal-campaign-journal-v1"; readonly tableSha256: string; readonly seq: number; readonly prevSha256: string;
-	readonly at: number; readonly type: "claim" | "claim-denied" | "release" | "run" | "settling" | "publishing" | "retire" | "fork" | "table-stop" | "rules-amendment" | "table-stop-release";
+	readonly at: number; readonly type: "claim" | "claim-denied" | "release" | "run" | "settling" | "publishing" | "retire" | "fork" | "table-stop" | "rules-amendment" | "table-stop-release" | "prestart-void";
 	readonly campaignId: string; readonly index?: number;
 	/** Partition settlement fence, keyed by the exact run attempt. Terminal entries acknowledge its sequence. */
 	readonly attempt?: number; readonly settlementSeq?: number; readonly settlementIndex?: number;
 	/** Claim CAS identity (denials have no index and never affect existing run accounting). */
 	readonly admissionId?: string; readonly deniedIndex?: number;
 	readonly releaseForStopSeq?: number;
+	readonly preStart?: GoalCampaignPreStartRelease;
 	/** LF: atomic commit with the complete ordered set of successors. */
 	readonly fork?: GoalCampaignForkMarker;
 	/** KB: an infra-failed (or released) run's sealed backoff end. */
@@ -1077,8 +1096,14 @@ function pendingPublications(entries: readonly GoalCampaignJournalEntry[]): Goal
 	const pending = new Map<string, GoalCampaignJournalEntry>();
 	for (const entry of entries) {
 		if (entry.type === "publishing") pending.set(entry.campaignId, entry);
-		else if (entry.type === "retire" && pending.get(entry.campaignId)?.publicationSha256 === entry.publicationSha256)
-			pending.delete(entry.campaignId);
+		// KS: releasing the stop and fencing worker admission is one journal CAS.
+		else if (entry.type === "table-stop-release" && entry.preStart)
+			pending.set(entry.campaignId, { ...entry, publicationIndex: entry.index });
+		else if (entry.type === "retire") {
+			const fence = pending.get(entry.campaignId);
+			if (fence && (fence.preStart ? entry.publicationSha256 !== undefined : fence.publicationSha256 === entry.publicationSha256))
+				pending.delete(entry.campaignId);
+		}
 	}
 	return [...pending.values()];
 }
@@ -1271,7 +1296,7 @@ function journalDifference(ledger: GoalCampaignLedger, entries: readonly GoalCam
 			&& (ledger.stopReason === "unknown" || ledger.stopReason === "table-stopped")) releasedCells.add(entry.index!);
 		else releasedCells.delete(entry.index!);
 		const ownReleasedUnknown = entry.type === "table-stop-release" && entry.campaignId === ledger.campaignId && ledger.state === "stopped"
-			&& ledger.runs[entry.index - 1]?.status === "unknown" && ledger.runs[entry.index - 1]?.goalRunId === entry.goalRunId
+			&& ledger.runs[entry.index - 1]?.status === "unknown" && ledger.runs[entry.index - 1]?.goalRunId === (entry.preStart ? undefined : entry.goalRunId)
 			&& ledger.runs[entry.index - 1]?.settledCostMicros === undefined;
 		if ((entry.type === "run" && entry.status === "infra-failed") || (entry.type === "table-stop-release" && !ownReleasedUnknown)) failed.push(entry);
 		if (entry.type === "release" || entry.type === "table-stop-release") last.delete(entry.index); else last.set(entry.index, entry);
@@ -1280,7 +1305,7 @@ function journalDifference(ledger: GoalCampaignLedger, entries: readonly GoalCam
 	// KB: and the same backoff end (a removed or moved wait is a difference).
 	for (const entry of failed) {
 		const run = ledger.runs[entry.index! - 1];
-		if (!run?.restarts?.some((r) => r.goalRunId === entry.goalRunId && r.chargedMicros === entry.settledCostMicros
+		if (!run?.restarts?.some((r) => r.goalRunId === entry.goalRunId && r.preStartStopSeq === entry.preStart?.stopSeq && r.chargedMicros === entry.settledCostMicros
 			&& (r.notBefore ?? null) === (entry.notBefore ?? null)))
 			return `run ${entry.index} infra restart differs from the journal`;
 	}
@@ -1508,13 +1533,13 @@ async function verifyLedgerRecords(store: GoalCampaignStore, port: Pick<GoalCamp
 	const ledger = await readRawLedger(store);
 	const binding = store.consent.binding;
 	let problem: string | null = null;
+	let lineage: Set<string> | null = null;
 	const journal = await readJournal(journalDirOf(store), binding.tableSha256);
 	if (!journal.ok) {
 		if (binding.partition) return { kind: "stopped", reason: "tampered" }; // no durable veto can be appended
 		problem = "the campaign journal of this table was changed outside Pi";
 	}
 	else {
-		let lineage: Set<string> | null = null;
 		try { lineage = lineageOf(store, await consentChain(store)); } catch { problem = "an earlier campaign's consent record is damaged"; }
 		if (lineage) problem = journalDifference(ledger, journal.entries, lineage);
 	}
@@ -1535,6 +1560,12 @@ async function verifyLedgerRecords(store: GoalCampaignStore, port: Pick<GoalCamp
 				// KB (v3): a recorded wait is exactly the sealed backoff of that restart (restarts recorded under v2 have none).
 				const waitOk = restart.notBefore === undefined || (v3plus(rule) && count(restart.endedAt)
 					&& restart.notBefore === restart.endedAt + (rule.backoffMs?.[j] ?? Number.NaN));
+				if (isRecord(restart) && restart.preStartStopSeq !== undefined) {
+					if (!v4(rule) || !waitOk || !lineage || !await verifyPreStartRestart(store, journal.entries, lineage, run.index, j, restart))
+						problem = `run ${run.index} pre-start restart ${j + 1} differs from its void or release`;
+					restartsTotal++;
+					continue;
+				}
 				if (!isRecord(restart) || typeof restart.goalRunId !== "string" || !waitOk
 					|| !(v2 ? count(restart.chargedMicros) && restart.chargedMicros >= rule.chargeMicros : restart.chargedMicros === rule.chargeMicros)
 					|| !await runRecordIn(store, run.index, j)) { problem = `run ${run.index} restart ${j + 1} damaged`; break; }
@@ -2065,7 +2096,7 @@ async function createLocked(...args: Parameters<typeof publishCampaign>): Promis
 }
 
 async function publishCampaign(cwd: string, plan: GoalCampaignPlan, terms: GoalCampaignTerms, now: number,
-	previous?: GoalCampaignStore, release?: { readonly goalRunId: string; readonly index: number; readonly at: number;
+	previous?: GoalCampaignStore, release?: { readonly goalRunId?: string; readonly preStart?: GoalCampaignPreStartRelease; readonly index: number; readonly at: number;
 		readonly chargedMicros: number; readonly notBefore: number; readonly clearedTamperVerdict?: true; readonly unknownTrial?: true },
 	/** LA: runs still marked running whose Goal run was proven orphaned in this process (under the step lock); carried as
 	 * running, so the continuation's first step settles each from its own records (UNKNOWN, bounded). */
@@ -2095,7 +2126,9 @@ async function publishCampaign(cwd: string, plan: GoalCampaignPlan, terms: GoalC
 			|| (release !== undefined && carried.state === "stopped" && (carried.stopReason === "unknown" || carried.stopReason === "table-stopped"))
 			// KD: a "tampered" mark the release check set aside (full re-verification in this process; see goalCampaignTableStopReleaseCheck).
 			|| (release?.clearedTamperVerdict === true && carried.state === "stopped" && carried.stopReason === "tampered" && reverified.has(previous));
-		if (!held || carried.runs.some((run) => (run.status === "unknown" && !(release && run.goalRunId === release.goalRunId && run.settledCostMicros === undefined))
+		const isReleasedRun = (run: GoalCampaignRunEntry) => release && run.index === release.index && run.status === "unknown" &&
+			run.goalRunId === (release.preStart ? undefined : release.goalRunId) && run.settledCostMicros === undefined;
+		if (!held || carried.runs.some((run) => (run.status === "unknown" && !isReleasedRun(run))
 			|| run.status === "infrastructure" || run.status === "interrupted" || run.status === "starting"
 			|| (run.status === "running" && !(carryOrphans && typeof run.goalRunId === "string" && carryOrphans.has(run.goalRunId)))))
 			refuse("only a campaign held by a setup change can continue under a new consent");
@@ -2114,8 +2147,9 @@ async function publishCampaign(cwd: string, plan: GoalCampaignPlan, terms: GoalC
 				// KP: the stopping run becomes its unknown-trial cell at its bounded cost (the sealed K rule), not a restart.
 				run.status = "unknown-trial"; run.settledCostMicros = release.chargedMicros; run.endedAt ??= release.at;
 				carried.settledCostMicros += release.chargedMicros;
-			} else if (run && run.status === "unknown" && run.goalRunId === release.goalRunId) {
-				run.restarts = [...(run.restarts ?? []), { goalRunId: release.goalRunId, ...(run.startedAt !== undefined ? { startedAt: run.startedAt } : {}),
+			} else if (run && isReleasedRun(run)) {
+				run.restarts = [...(run.restarts ?? []), { ...(release.goalRunId !== undefined ? { goalRunId: release.goalRunId } : {}),
+					...(release.preStart ? { preStartStopSeq: release.preStart.stopSeq } : {}), ...(run.startedAt !== undefined ? { startedAt: run.startedAt } : {}),
 					endedAt: release.at, chargedMicros: release.chargedMicros, notBefore: release.notBefore }];
 				run.status = "pending";
 				delete run.goalRunId; delete run.startedAt; delete run.endedAt; delete run.requests; delete run.settledCostMicros;
@@ -2166,7 +2200,7 @@ async function publishCampaign(cwd: string, plan: GoalCampaignPlan, terms: GoalC
 	return store;
 }
 
-type ContinuationKind = "LA" | "LD" | "KP" | "KB";
+type ContinuationKind = "LA" | "LD" | "KP" | "KB" | "KS";
 interface ContinuationIntent {
 	readonly schema: "goal-campaign-continuation-v1";
 	readonly kind: ContinuationKind;
@@ -2235,7 +2269,9 @@ async function finishContinuation(previous: GoalCampaignStore, intent: Continuat
 	const journal = await readJournal(journalDir, previous.consent.binding.tableSha256);
 	const cause = journal.entries[intent.causeSeq];
 	if (!journal.ok || !cause || sha(canonical(cause)) !== intent.causeSha256
-		|| cause.type !== (intent.kind === "LA" || intent.kind === "LD" ? "rules-amendment" : "table-stop-release"))
+		|| cause.type !== (intent.kind === "LA" || intent.kind === "LD" ? "rules-amendment" : "table-stop-release")
+		|| (intent.kind === "KS" && (!cause.preStart || canonical(intent.consent.binding.preStartRelease ?? null) !== canonical(cause.preStart)
+			|| !await checkPreStartVoid(previous, journal.entries, cause.campaignId, cause.preStart))))
 		return refuse("the winning continuation amendment or release changed");
 	await syncFileAndDirectory(journalEntryPath(journalDir, cause.seq));
 	await syncFileAndDirectory(continuationIntentPath(previous));
@@ -2288,7 +2324,7 @@ async function retryContinuation(previous: GoalCampaignStore, plan: GoalCampaign
 	Promise<GoalCampaignStore | null> {
 	const intent = await readContinuationIntent(previous);
 	if (!intent) return null;
-	if (!(intent.kind === kind || (kind === "release" && (intent.kind === "KP" || intent.kind === "KB")))
+	if (!(intent.kind === kind || (kind === "release" && (intent.kind === "KP" || intent.kind === "KB" || intent.kind === "KS")))
 		|| intent.consent.bindingSha256 !== goalCampaignBinding(plan, terms).bindingSha256 || intent.consent.planPath !== plan.planPath)
 		return refuse("retry continuation with the already consented binding and amendment");
 	if (!previous.consent.binding.partition) {
@@ -2396,7 +2432,7 @@ export async function goalCampaignRunCostBinding(store: GoalCampaignStore, goalR
 			const parent = storeFor(campaignDir(cwdOf(store), source.campaignId), source, store.shards);
 			const ledger = await readRawLedger(parent);
 			return { binding: source.binding, ids: new Set(ledger.runs.flatMap((run) =>
-				[...(run.goalRunId ? [run.goalRunId] : []), ...(run.restarts ?? []).map((restart) => restart.goalRunId)])) };
+				[...(run.goalRunId ? [run.goalRunId] : []), ...(run.restarts ?? []).flatMap((restart) => restart.goalRunId ? [restart.goalRunId] : [])])) };
 		})();
 		forkCostBases.set(store, basis);
 	}
@@ -2410,7 +2446,7 @@ async function partitionForkPlan(store: GoalCampaignStore, workers: number, port
 	if (b.partition || goalCampaignConcurrency(b) !== 1) return refuse("partition fork requires an unpartitioned, one-run-at-a-time source");
 	const plan = await readGoalCampaignPlan(store.consent.planPath);
 	// A KP release is a historical event, not another reclassification in each worker's new consent.
-	const { reclassified: _historical, ...base } = b;
+	const { reclassified: _historical, preStartRelease: _preStart, ...base } = b;
 	const bindings = Array.from({ length: workers }, (_, i) => {
 		const terms = { ...base, partition: goalCampaignPartition(i + 1, workers) };
 		const next = goalCampaignBinding(plan, terms);
@@ -2750,8 +2786,11 @@ export function goalCampaignRunConfirm(store: GoalCampaignStore, shard: GoalCamp
 			const others = ledger.runs.filter((entry) => entry !== run && (entry.status === "starting" || entry.status === "running"));
 			if (ledger.state !== "running" || control.pause || control.cancel || run?.status !== "starting"
 				|| others.some((entry) => entry.status === "starting") || others.length >= goalCampaignConcurrency(store.consent.binding)) return false;
-			return await recordCampaignRunConsent(store, shard, fingerprint, request, sha(canonical(JSON.parse(JSON.stringify(preview)))), now(),
-				attemptOf(run));
+			const attempt = attemptOf(run);
+			const journal = await readJournal(journalDirOf(store), store.consent.binding.tableSha256);
+			if (!journal.ok || journal.entries.some(e => e.type === "prestart-void" && e.campaignId === store.campaignId &&
+				e.preStart?.index === shard.index && e.preStart.attempt === attempt)) return false;
+			return await recordCampaignRunConsent(store, shard, fingerprint, request, sha(canonical(JSON.parse(JSON.stringify(preview)))), now(), attempt);
 		} catch {
 			return false;
 		}
@@ -2823,6 +2862,8 @@ export function formatGoalCampaignWait(campaignId: string, step: Extract<GoalCam
  * frame sent); never for a paid-stage UNKNOWN (even provably unbilled), drift, tamper, interruption or a damaged journal. */
 export interface GoalCampaignTableStopReleasePlan {
 	readonly stopSeq: number; readonly stopCampaignId: string; readonly index: number; readonly goalRunId: string;
+	/** For KS, goalRunId is informational (empty if no orphan was published); the proof is authoritative. */
+	readonly preStart?: GoalCampaignPreStartRelease;
 	/** Restarts this trial already had (journal), so the released one is restart number priorRestarts + 1. */
 	readonly priorRestarts: number;
 	/** Another worker already wrote the release (and the amendment) for this stop. */
@@ -2887,7 +2928,7 @@ async function tableStopReleaseCheck(store: GoalCampaignStore, port: Pick<GoalCa
 			last.delete(entry.index); else last.set(entry.index, entry);
 	}
 	const unknown = [...last.values()].filter((entry) => entry.type === "run" && entry.status === "unknown");
-	if (unknown.length !== 1 || unknown[0]!.campaignId !== stop.campaignId || typeof unknown[0]!.goalRunId !== "string")
+	if (unknown.length !== 1 || unknown[0]!.campaignId !== stop.campaignId)
 		return no(`${unknown.length} UNKNOWN run(s) before the table stop; exactly one, of the stopping worker, can be released`);
 	const run = unknown[0]!;
 	if (run.settledCostMicros !== undefined) return no(`run ${run.index} has a bounded cost (a paid-stage UNKNOWN), not an orchestration-only failure`);
@@ -2898,6 +2939,8 @@ async function tableStopReleaseCheck(store: GoalCampaignStore, port: Pick<GoalCa
 	if (journal.entries.slice(anchorSeq + 1).some((entry) => entry.type === "claim" && !released))
 		return no("a run was started after the table stop");
 	const owner = stop.campaignId === store.campaignId;
+	if (run.goalRunId === undefined) return await preStartReleaseCheck(store, ledger, journal.entries, run, stop, stopSeq, released);
+	if (typeof run.goalRunId !== "string") return no("invalid Goal run ID in the table stop");
 	const forkLineage = partition && (store.consent.partitionFork || (await consentChain(store)).some((consent) => consent.partitionFork));
 	if (!owner && !released && forkLineage) return no("only the stopping worker can first release this stop; wait for its recorded release");
 	const observation = owner || !released || !reclassifies(released) ? await observeRun(port, run.goalRunId!) : null;
@@ -2952,10 +2995,162 @@ async function tableStopReleaseCheck(store: GoalCampaignStore, port: Pick<GoalCa
 		...(tamperVerdict ? { clearedTamperVerdict: true as const } : {}), ...(unsentOnly ? { unsentOnly: true as const } : {}) } };
 }
 
+function preStartMarker(store: GoalCampaignStore, campaignId: string, proof: GoalCampaignPreStartRelease): Record<string, unknown> {
+	return { ...proof, schema: "goal-campaign-prestart-void-v1", campaignId, tableSha256: store.consent.binding.tableSha256 };
+}
+
+async function checkPreStartVoid(store: GoalCampaignStore, entries: readonly GoalCampaignJournalEntry[], campaignId: string,
+	proof: GoalCampaignPreStartRelease): Promise<boolean> {
+	try {
+		sealedPreStartRelease(proof, store.shards.length);
+		return entries.some(e => e.type === "prestart-void" && e.campaignId === campaignId && canonical(e.preStart ?? null) === canonical(proof)) &&
+			(proof.orphanRunId === null || await hasPrestartVoid(cwdOf(store), proof.orphanRunId, preStartMarker(store, campaignId, proof)));
+	} catch { return false; }
+}
+
+async function verifyPreStartRestart(store: GoalCampaignStore, entries: readonly GoalCampaignJournalEntry[], lineage: ReadonlySet<string>,
+	index: number, attempt: number, restart: GoalCampaignInfraRestart): Promise<boolean> {
+	const release = entries.find(e => e.type === "table-stop-release" && e.stopSeq === restart.preStartStopSeq && e.preStart);
+	return !!release?.preStart && lineage.has(release.campaignId) && release.index === index && release.preStart.index === index && release.preStart.attempt === attempt &&
+		restart.goalRunId === (release.preStart.orphanRunId ?? undefined) && release.goalRunId === restart.goalRunId && restart.chargedMicros === 0 &&
+		release.settledCostMicros === 0 && restart.endedAt === release.at && restart.notBefore !== undefined && restart.notBefore === release.notBefore &&
+		await checkPreStartVoid(store, entries, release.campaignId, release.preStart);
+}
+
+async function preStartReleaseCheck(store: GoalCampaignStore, ledger: GoalCampaignLedger, entries: readonly GoalCampaignJournalEntry[],
+	run: GoalCampaignJournalEntry, stop: GoalCampaignJournalEntry, stopSeq: number, released: GoalCampaignJournalEntry | undefined): ReturnType<typeof tableStopReleaseCheck> {
+	const no = (reason: string) => ({ ok: false as const, reason });
+	const index = run.index!, b = store.consent.binding, rule = b.infraRestart;
+	const owner = store.campaignId === stop.campaignId;
+	if (!rule || !v4(rule)) return no("a pre-start restart needs the already sealed infra-restart v4 rule");
+	if (ledger.runs.some(e => ["starting", "running", "paused", "infrastructure", "interrupted"].includes(e.status) ||
+		(e.status === "unknown" && (!owner || e.index !== index)))) return no("this worker has another open or UNKNOWN run");
+	if ((!owner && !released) || (released && !released.preStart)) return no("only the stopping worker can prove and release this pre-start stop");
+	const knownVoid = entries.find(e => e.type === "prestart-void" && e.campaignId === stop.campaignId && e.preStart?.stopSeq === stopSeq);
+	let proof: GoalCampaignPreStartRelease;
+	try {
+		if (!owner) {
+			proof = released!.preStart!;
+			if (pendingPublications(entries).some(e => e.campaignId === stop.campaignId))
+				return no("the stopping worker has not committed its continuation; retry there first");
+		} else {
+			const own = ledger.runs[index - 1], shard = store.shards[index - 1];
+			if (!shard || !own || own.status !== "unknown" || own.goalRunId !== undefined || own.settledCostMicros !== undefined ||
+				!goalCampaignOwns(b.partition, index) || (await store.readControl()).cancel)
+				return no("the stopping worker's own ledger does not show an uncancelled pre-start UNKNOWN");
+			const attempt = attemptOf(own);
+			const history = entries.slice(0, run.seq).filter(e => e.index === index &&
+				((e.type === "run" && e.status === "infra-failed") || (e.type === "table-stop-release" && !reclassifies(e))));
+			if (history.length !== attempt) return no("the attempt number differs from the table restart history");
+			const claim = await readPrestartMetadata(claimPath(store, index, attempt));
+			const journalClaim = entries.slice(0, run.seq).reverse().find(e => e.type === "claim" && e.campaignId === store.campaignId && e.index === index);
+			if (!claim || !journalClaim || claim.schema !== "goal-campaign-shard-claim-v1" || claim.tableSha256 !== b.tableSha256 ||
+				claim.campaignId !== store.campaignId || claim.index !== index || (claim.attempt ?? 0) !== attempt || !count(claim.claimedAt) ||
+				(journalClaim.attempt !== undefined && journalClaim.attempt !== attempt) || journalClaim.admissionId !== claim.admissionId ||
+				entries.slice(journalClaim.seq + 1, run.seq).some(e => e.index === index && (e.type === "run" || e.type === "release" || e.type === "claim")))
+				return no("the failed start has no unambiguous table claim for this attempt");
+			const plan = await readGoalCampaignPlan(store.consent.planPath);
+			const definitionPath = await insideReal(dirname(plan.planPath), shard.definitionPath);
+			const bytes = await readFile(definitionPath);
+			if (plan.tableSha256 !== b.tableSha256 || plan.shardListSha256 !== b.shardListSha256 || sha(bytes) !== shard.definitionSha256)
+				return no("the campaign's sealed plan or shard definition changed");
+			const definition = parseGoalWorkflowSpec(JSON.parse(bytes.toString("utf8")));
+			const definitionFingerprint = workflowDefinitionFingerprint(definition);
+			const submittedTask = goalCampaignShardRequest(plan.tableId, shard);
+			const requestSha256 = sha(goalInvocationRequest(definition, submittedTask));
+			const consent = await readPrestartMetadata(join(store.dir, "runs", runConsentName(index, attempt)));
+			if (consent && (consent.schema !== "goal-campaign-run-consent-v1" || consent.provenance !== "campaign-consent" ||
+				consent.campaignId !== store.campaignId || consent.campaignBindingSha256 !== store.consent.bindingSha256 ||
+				consent.consentRecordSha256 !== sha(canonical(store.consent)) || consent.index !== index || (consent.attempt ?? 0) !== attempt ||
+				consent.approvalId !== shard.approvalId || consent.definitionSha256 !== shard.definitionSha256 ||
+				consent.definitionFingerprint !== definitionFingerprint || consent.requestSha256 !== requestSha256 ||
+				!count(consent.confirmedAt) || consent.confirmedAt < claim.claimedAt || consent.confirmedAt > run.at ||
+				typeof consent.previewSha256 !== "string" || !HEX.test(consent.previewSha256) || typeof consent.mac !== "string" || !HEX.test(consent.mac)))
+				return no("the campaign run-consent record does not match the sealed claim and invocation");
+			const earlierRuns = new Set(history.flatMap(e => e.goalRunId ? [e.goalRunId] : []));
+			const since = typeof consent?.confirmedAt === "number" ? consent.confirmedAt : claim.claimedAt;
+			const orphan = await findPrestartWorkflow(cwdOf(store), { definitionPath, definitionFingerprint, submittedTask, requestSha256, since, earlierRuns });
+			if (orphan) {
+				if (!consent) return no("a matching workflow run exists without its campaign run-consent record");
+				if (!SAFE_TASK_ID.test(orphan)) return no("the matching workflow run ID is unsafe");
+				await provePrestartWorkflow(cwdOf(store), orphan);
+			}
+			proof = { schema: "goal-campaign-prestart-release-v1", stopSeq, index, attempt, consentSha256: consent ? sha(canonical(consent)) : null,
+				orphanRunId: orphan ?? null };
+		}
+		if (proof.index !== index || proof.stopSeq !== stopSeq || (knownVoid && canonical(knownVoid.preStart) !== canonical(proof)) ||
+			(released && (canonical(released.preStart) !== canonical(proof) || released.index !== index || released.campaignId !== stop.campaignId ||
+				released.goalRunId !== (proof.orphanRunId ?? undefined) || released.settledCostMicros !== 0 ||
+				released.notBefore !== released.at + (rule.backoffMs?.[proof.attempt] ?? 0))) ||
+			((knownVoid || released) && !await checkPreStartVoid(store, entries, stop.campaignId, proof)))
+			return no("the recorded pre-start void or release differs from the proof");
+	} catch (error) {
+		return no(`cannot prove a pre-start failure from the complete workflow inventory and its task/supervisor records${error instanceof PrestartProofError ? `: ${error.message}` : ""}`);
+	}
+	if (proof.attempt >= rule.perShard) return no("the shard restart cap is used up");
+	const view = goalCampaignTableViewOf(true, entries, 0);
+	if (!released && view.restarts >= rule.perCampaign) return no("the table restart cap is used up");
+	return { ok: true, plan: { stopSeq, stopCampaignId: stop.campaignId, index, goalRunId: proof.orphanRunId ?? "", priorRestarts: proof.attempt,
+		alreadyReleased: released !== undefined, preStart: proof, ...(ledger.stopReason === "tampered" ? { clearedTamperVerdict: true as const } : {}) } };
+}
+
+async function continuePreStart(cwd: string, plan: GoalCampaignPlan, terms: GoalCampaignTerms, now: number, previous: GoalCampaignStore,
+	release: GoalCampaignTableStopReleasePlan, proof: GoalCampaignPreStartRelease): Promise<GoalCampaignStore> {
+	const b = previous.consent.binding, rule = b.infraRestart!;
+	const { binding, bindingSha256 } = goalCampaignBinding(plan, terms);
+	if (resolve(cwd) !== resolve(cwdOf(previous)) || binding.tableSha256 !== b.tableSha256 || binding.shardListSha256 !== b.shardListSha256 ||
+		canonical(binding.partition ?? null) !== canonical(b.partition ?? null) || canonical(binding.infraRestart) !== canonical(rule) ||
+		canonical(binding.unknownTrials ?? null) !== canonical(b.unknownTrials ?? null) || canonical(binding.unknownBound ?? null) !== canonical(b.unknownBound ?? null) ||
+		binding.stopLineMicros !== b.stopLineMicros || terms.reclassified !== undefined || canonical(terms.preStartRelease ?? null) !== canonical(proof))
+		return refuse("pre-start continuation must consent to this void and keep the sealed rules, table, worker and stop line");
+	const id = `campaign-${plan.tableId}-${bindingSha256.slice(0, 12)}`;
+	await assertNewContinuationId(cwd, id, previous);
+	let journal = await readJournal(journalDirOf(previous), b.tableSha256);
+	if (!journal.ok) return refuse("campaign journal is damaged");
+	const isVoid = (e: GoalCampaignJournalEntry) => e.type === "prestart-void" && e.preStart?.stopSeq === proof.stopSeq;
+	const isRelease = (e: GoalCampaignJournalEntry) => e.type === "table-stop-release" && e.stopSeq === proof.stopSeq;
+	if (!release.alreadyReleased) {
+		if (previous.campaignId !== release.stopCampaignId) return refuse("only the stopping worker can void the failed attempt");
+		if (proof.orphanRunId)
+			await voidPrestartWorkflow(cwd, proof.orphanRunId, preStartMarker(previous, previous.campaignId, proof));
+		await appendJournal(previous, { type: "prestart-void", campaignId: previous.campaignId, preStart: proof }, now, entries => entries.some(isVoid));
+		journal = await readJournal(journalDirOf(previous), b.tableSha256);
+		const voidEntry = journal.entries.find(isVoid);
+		if (!journal.ok || !voidEntry || !await checkPreStartVoid(previous, journal.entries, previous.campaignId, proof))
+			return refuse("the pre-start void was not recorded");
+		await syncFileAndDirectory(journalEntryPath(journalDirOf(previous), voidEntry.seq));
+		if (b.partition && !await reserveTableSlot(previous, "restart", rule.perCampaign, `prestart:${proof.stopSeq}`))
+			return refuse("the table's restart cap is used up");
+		await appendJournal(previous, { type: "table-stop-release", campaignId: previous.campaignId, index: proof.index,
+			...(proof.orphanRunId ? { goalRunId: proof.orphanRunId } : {}), preStart: proof, settledCostMicros: 0,
+			notBefore: now + (rule.backoffMs?.[proof.attempt] ?? 0), stopSeq: proof.stopSeq }, now, entries => entries.some(isRelease));
+	}
+	const recorded = await readJournal(journalDirOf(previous), b.tableSha256);
+	const entry = recorded.entries.find(isRelease);
+	if (!recorded.ok || !entry || canonical(entry.preStart ?? null) !== canonical(proof) || entry.settledCostMicros !== 0 ||
+		entry.notBefore !== entry.at + (rule.backoffMs?.[proof.attempt] ?? 0) ||
+		!await checkPreStartVoid(previous, recorded.entries, release.stopCampaignId, proof))
+		return refuse("the recorded pre-start release differs from the consent");
+	return await createLocked(cwd, plan, terms, now, previous, { goalRunId: proof.orphanRunId ?? undefined, preStart: proof, index: proof.index,
+		at: entry.at, chargedMicros: 0, notBefore: entry.notBefore, clearedTamperVerdict: release.clearedTamperVerdict },
+		undefined, undefined, { kind: "KS", cause: entry });
+}
+
 /** KB: the continuation consent header (shown above the full consent of the amended rules). */
 export function formatGoalCampaignContinuation(store: GoalCampaignStore, ledger: GoalCampaignLedger, view: GoalCampaignTableView,
 	release: GoalCampaignTableStopReleasePlan, toRule: GoalCampaignInfraRestartRule, width = 100): string {
 	if (release.unknownTrial) return formatUnknownTrialContinuation(store, ledger, view, release, release.unknownTrial, width);
+	if (release.preStart) {
+		const proof = release.preStart;
+		const tableRestarts = view.restarts + (release.alreadyReleased ? 0 : 1);
+		return ["Continue this table after its stop?",
+			`  Shard ${proof.index}, attempt ${proof.attempt}: failed before task start (journal stop ${proof.stopSeq}). Cost $0; no unknown-trial cell used.`,
+			proof.orphanRunId ? `  Orphan workflow run ${proof.orphanRunId} is permanently voided before retry and cannot run or resume.`
+				: "  The workflow inventory shows no run created for the failed start; that attempt is permanently voided.",
+			`  Under the unchanged sealed v4 rule: shard ${proof.index} restart ${proof.attempt + 1}/${toRule.perShard}; table restart ${tableRestarts}/${toRule.perCampaign}.`,
+			`  Only the next attempt of this shard can start, after the sealed backoff (${(toRule.backoffMs?.[proof.attempt] ?? 0) / 1000} s).`, ""]
+			.flatMap(line => indentWrap(line, width)).join("\n");
+	}
 	const b = store.consent.binding, from = b.infraRestart;
 	const own = ledger.runs.filter((run) => goalCampaignOwns(ledger.partition, run.index));
 	const ownDone = own.filter((run) => TERMINAL.has(run.status) && run.status !== "refused-drift" && run.status !== "unknown").length;
@@ -3034,6 +3229,7 @@ export async function continueGoalCampaignAfterTableStop(cwd: string, plan: Goal
 		if (retry) return retry;
 		const check = await tableStopReleaseCheck(previous, port);
 		if (!check.ok) return refuse(`table stop cannot be released: ${check.reason}`);
+		if (check.plan.preStart) return await continuePreStart(cwd, plan, terms, now, previous, check.plan, check.plan.preStart);
 		if (check.plan.unknownTrial) return await continueAsUnknownTrial(cwd, plan, terms, now, previous, check.plan, check.plan.unknownTrial, note);
 		if (terms.reclassified !== undefined) return refuse("this table stop is not released as an unknown-trial cell");
 		const toRule = terms.infraRestart;

@@ -45,6 +45,7 @@ import {
 	toProjectPath,
 	updateIndex,
 	withRunLease,
+	assertWorkflowRunNotVoided,
 	outsideRunLeaseContext,
 	registerWorkflowStopFence,
 	workflowRunPath,
@@ -4013,6 +4014,7 @@ export async function resumeRun(
 	options: WorkflowScheduleOptions = {},
 ): Promise<ResumeRunSummary> {
 	const current = await readRunRecord(cwd, runIdOrPrefix);
+	await assertWorkflowRunNotVoided(cwd, current.runId);
 	let childResumeAdmission: PreparedWorkflowGoalChildAdmission | undefined;
 	if (current.goalChild) {
 		if (!options.goalChildRecovery)
@@ -4078,6 +4080,7 @@ export async function resumeRun(
 
 	const resetTaskIds: string[] = [];
 	const updated = await withRunLease(cwd, current.runId, async (leaseSignal) => {
+		await assertWorkflowRunNotVoided(cwd, current.runId);
 		assertResumeLeaseActive(leaseSignal);
 		const run = await readRunRecord(cwd, current.runId);
 		assertRunResumableForResume(run);
@@ -4388,7 +4391,9 @@ export async function scheduleRun(
 	options: WorkflowScheduleOptions = {},
 ): Promise<WorkflowRunRecord | undefined> {
 	let hostWakeSnapshot: Array<readonly [GoalHostWorkQueue, number]> = [];
+	await assertWorkflowRunNotVoided(cwd, runId);
 	return withRunLease(cwd, runId, async (leaseSignal) => {
+		await assertWorkflowRunNotVoided(cwd, runId);
 		assertScheduleLeaseActive(leaseSignal);
 		hostWakeSnapshot = [...(liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${runId}`)?.hostWork?.values() ?? [])]
 			.map(queue => [queue, queue.wakeGeneration] as const);
