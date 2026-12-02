@@ -1,22 +1,25 @@
 import { dirname, join, resolve } from "node:path";
-import { readJson, syncFileAndDirectory, writeJsonExclusive } from "./store.js";
+import { assertSafeRunId, isSafeRunId, readJson, syncFileAndDirectory, writeJsonExclusive } from "./store.js";
 
 export type GoalRecoveryWinner =
 	| { readonly kind: "ordinary"; readonly successorRunId: string }
 	| { readonly kind: "campaign"; readonly campaignId: string; readonly stopSeq: number };
 
 function winnerPath(cwd: string, runId: string): string {
-	if (!/^[a-zA-Z0-9_-]+$/u.test(runId)) throw new Error("Invalid Goal recovery source ID");
-	// Keep arbitration artifacts (including staging temps) out of the original's
-	// strictly enumerated execution evidence and of the workflow run inventory.
-	return join(resolve(cwd), ".pi", "workflow-goal-recovery-winners", `${runId}.json`);
+	assertSafeRunId(runId);
+	// Preserve the original CAS path for IDs it could already represent. Encode
+	// other IDs in a disjoint namespace (bounded components, no Unicode folding).
+	const dir = join(resolve(cwd), ".pi", "workflow-goal-recovery-winners");
+	if (/^[a-zA-Z0-9_-]{1,250}$/u.test(runId)) return join(dir, `${runId}.json`);
+	const chunks = Buffer.from(runId, "utf16le").toString("hex").match(/.{1,100}/gu)!;
+	return join(dir, "encoded", ...chunks.slice(0, -1), `${chunks.at(-1)}.json`);
 }
 
 export async function readGoalRecoveryWinner(cwd: string, runId: string): Promise<GoalRecoveryWinner | undefined> {
 	const saved = await readJson<Record<string, unknown> | null>(winnerPath(cwd, runId));
 	if (saved === undefined) return;
 	if (saved?.schema === "goal-recovery-winner-v1" && saved.runId === runId) {
-		if (saved.kind === "ordinary" && typeof saved.successorRunId === "string")
+		if (saved.kind === "ordinary" && isSafeRunId(saved.successorRunId) && saved.successorRunId !== runId)
 			return { kind: "ordinary", successorRunId: saved.successorRunId };
 		if (saved.kind === "campaign" && typeof saved.campaignId === "string" && typeof saved.stopSeq === "number" && Number.isSafeInteger(saved.stopSeq))
 			return { kind: "campaign", campaignId: saved.campaignId, stopSeq: saved.stopSeq };
@@ -30,12 +33,19 @@ export async function commitGoalRecoveryWinner(cwd: string, runId: string, choos
 	const path = winnerPath(cwd, runId);
 	if (!await writeJsonExclusive(path, { schema: "goal-recovery-winner-v1", runId, ...choose }, undefined, assertOwner)) {
 		const winner = await readGoalRecoveryWinner(cwd, runId);
-		if (winner?.kind === "ordinary")
-			throw new Error(`Goal run ${runId} already reserved ordinary recovery as ${winner.successorRunId}; check its publication status`);
-		if (winner?.kind !== "campaign" || choose.kind !== "campaign" || winner.campaignId !== choose.campaignId || winner.stopSeq !== choose.stopSeq)
+		if (winner?.kind === "ordinary") {
+			if (choose.kind !== "ordinary" || winner.successorRunId !== choose.successorRunId)
+				throw new Error(`Goal run ${runId} already reserved ordinary recovery as ${winner.successorRunId}; check its publication status`);
+		} else if (winner?.kind !== "campaign" || choose.kind !== "campaign" || winner.campaignId !== choose.campaignId || winner.stopSeq !== choose.stopSeq)
 			throw new Error(`Goal run ${runId} already has a pending campaign restart; check campaign ${winner?.campaignId ?? "status"}`);
-		// The owning campaign can replay an interrupted publication of the same release.
+		// Only the same reservation can finish an interrupted publication.
 	}
 	await syncFileAndDirectory(path);
-	await syncFileAndDirectory(dirname(path));
+	// Encoded IDs may introduce more than one directory component.
+	const root = join(resolve(cwd), ".pi", "workflow-goal-recovery-winners");
+	for (let directory = dirname(path); ; directory = dirname(directory)) {
+		await syncFileAndDirectory(directory);
+		if (directory === root) break;
+	}
+	await assertOwner();
 }

@@ -178,7 +178,7 @@ test('IX-M4 (R3): a not-achieved / format-failure run with known cost continues;
   const s2 = await setup();
   let waits = 0;
   const p2 = runtimePort(s2.store, s2.plan, s2.live, () => (++waits === 1 ? { status: 'interrupted', requests: null, settledCostMicros: 400_000 }
-    : { status: 'achieved', requests: 9, settledCostMicros: 1_000_000 }), { resumeInPlace: async () => true });
+    : { status: 'achieved', requests: 9, settledCostMicros: 1_000_000 }), { resumeInPlace: async (_id, commitReset) => { await commitReset(async () => {}); return true; } });
   assert.deepEqual(await c.stepGoalCampaign(s2.store, p2), { kind: 'paused' });
   assert.equal((await s2.store.readLedger()).state, 'paused');
   await s2.store.requestControl('resume');

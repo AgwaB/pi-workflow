@@ -189,10 +189,10 @@ for (const [cut, damage] of [['retire link', null], ['retire link', 'competing c
   }
   p.start = () => assert.fail('must resume the same Goal run');
   let resumed = 0;
-  p.resumeInPlace = async runId => {
+  p.resumeInPlace = async (runId, commitReset) => {
     assert.equal(runId, 'fake-1-0');
     assert.equal((await f.journal())[seq].successor, childId);
-    f.outcomes.set(runId, OK); resumed++;
+    await commitReset(async () => { f.outcomes.set(runId, OK); resumed++; });
     return true;
   };
   const another = await f.open(childId);
@@ -246,9 +246,9 @@ for (const damage of [null, 'competing claim', 'authoritative run still running'
     const child = await create(reopened), cp = f.port(child);
     let resumed = 0;
     cp.start = () => assert.fail('must not dispatch a new shard');
-    cp.resumeInPlace = async runId => {
+    cp.resumeInPlace = async (runId, commitReset) => {
       assert.equal(runId, 'fake-1-0');
-      f.outcomes.set(runId, OK); resumed++; return true;
+      await commitReset(async () => { f.outcomes.set(runId, OK); resumed++; }); return true;
     };
     assert.equal((await c.stepGoalCampaign(child, cp, f.time)).status, 'achieved');
     const entries = await f.journal();

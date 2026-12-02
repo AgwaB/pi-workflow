@@ -96,6 +96,7 @@ import {
 	readFreshIndex,
 	readJson,
 	readRunRecord,
+	requestWorkflowStop,
 	type RunFileLease,
 	workflowRunDir,
 	writeJsonAtomic,
@@ -3253,6 +3254,7 @@ async function startWorkflowRunFromRequest(
 	goalPolicyHost?: WorkflowGoalPolicyHost,
 	goalRecovery?: WorkflowGoalRecoveryPlan,
 	beforeGoalRecoveryPublication?: (successorRunId?: string) => Promise<void>,
+	reservedRecoveryRunId?: string,
 ): Promise<{ run: Awaited<ReturnType<typeof runWorkflowSpec>>; text: string }> {
 	const workflow = request.workflow.trim();
 	const task = request.task.trim();
@@ -3319,7 +3321,7 @@ async function startWorkflowRunFromRequest(
 			...(autoLaunchBinding ? { autoLaunchBinding } : {}),
 			...(launchSignal ? { launchSignal } : {}),
 			...(goalPolicyHost ? { goalPolicyHost } : {}),
-			...(goalRecovery ? { goalRecovery, beforeGoalRecoveryPublication } : {}),
+			...(goalRecovery ? { goalRecovery, beforeGoalRecoveryPublication, runId: reservedRecoveryRunId } : {}),
 			...profileSelection,
 		}),
 	);
@@ -5020,15 +5022,27 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 		const { going, approvedStarting, releaseHeld } = await store.requestControl(sub);
 		// Pause lets admitted runs finish. Cancelling known runs can race with settlement;
 		// an already approved launch without an ID is handled by the runner once it has one.
-		const unconfirmed: string[] = [];
-		for (const id of sub === "cancel" ? going : []) {
-			try {
-				const { run } = await commands.resolveOrdinaryWorkflowGoal(ctx.cwd, id, true);
-				if (run.status === "running") await controlWorkflowGoal(sub, run, ctx, api, goalProduct);
-			} catch { unconfirmed.push(id); }
+		const requested: string[] = [], unconfirmed: string[] = [];
+		if (sub === "cancel") {
+			// Request all known active Goals before attempting host-dependent cleanup. A different Pi
+			// can persist the stop even if only the original host can confirm it (including after a reset).
+			const active: WorkflowRunRecord[] = [];
+			for (const id of going) {
+				try {
+					const { run } = await commands.resolveOrdinaryWorkflowGoal(ctx.cwd, id, true);
+					if (run.status !== "running") continue;
+					await requestWorkflowStop(ctx.cwd, run.runId);
+					requested.push(id); active.push(run);
+				} catch { unconfirmed.push(id); }
+			}
+			for (const run of active) {
+				try { await controlWorkflowGoal(sub, run, ctx, api, goalProduct); }
+				catch { unconfirmed.push(run.runId); }
+			}
 		}
-		const starting = approvedStarting.length ? ` Already approved shard(s) ${approvedStarting.join(", ")} had no Goal run ID at the time of the request; they may still start or dispatch${sub === "cancel" ? " before the runner can stop them" : ""}.` : "";
-		const pending = unconfirmed.length ? ` Could not confirm stop for ${unconfirmed.join(", ")}; check Goal status.` : "";
+		const starting = approvedStarting.length ? ` Already approved shard(s) ${approvedStarting.join(", ")} had no Goal run ID at the time of the request; they may still start or dispatch within their existing request ceilings${sub === "cancel" ? " before the runner can stop them" : ""}.` : "";
+		const pending = (requested.length ? ` Stop requested for Goal(s) ${requested.join(", ")} (including any resuming in place).` : "") +
+			(unconfirmed.length ? ` Could not confirm stop for ${unconfirmed.join(", ")}; check Goal status.` : "");
 		emit(ctx, sub === "pause" ? `Campaign ${store.campaignId} pauses: ${approvedStarting.length ? "no further run approvals" : "no next run starts"}${going.length ? `; ${going.length} run${going.length === 1 ? "" : "s"} going finish${going.length === 1 ? "es" : ""} first (each limited by its own request ceiling)` : ""}.${starting}`
 			: `Cancellation recorded for campaign ${store.campaignId}; no further run approvals.${releaseHeld ? " The recorded restart release stays on hold; no successor can start from it." : ""}${starting}${pending}`,
 			unconfirmed.length || approvedStarting.length ? "warning" : "info");
@@ -5280,11 +5294,11 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 			try { await waitForWorkflowFeedbackRetry(ms, runSignal); }
 			catch (error) { if (runSignal.aborted) throw new campaign.GoalCampaignDetachedError(); throw error; }
 		},
-		async resumeInPlace(runId) {
+		async resumeInPlace(runId, commitReset) {
 			const { run } = await commands.resolveOrdinaryWorkflowGoal(ctx.cwd, runId, true);
 			if (run.status !== "interrupted") return false;
-			await controlWorkflowGoal("resume", run, ctx, api, goalProduct);
-			return (await readRunRecord(ctx.cwd, runId)).status === "running";
+			await controlWorkflowGoal("resume", run, ctx, api, goalProduct, runSignal, commitReset);
+			return true;
 		},
 	};
 	if (forkWorkers !== undefined) {
@@ -5461,6 +5475,7 @@ async function controlWorkflowGoal(
 	api: ExtensionAPI,
 	goalProduct: { runtime: WorkflowGoalEngineRuntime } | undefined,
 	operationSignal = workflowUiSignalForCwd(ctx.cwd),
+	commitReset?: Parameters<typeof resumeRun>[3],
 ): Promise<string> {
 	operationSignal.throwIfAborted();
 	const commands = await import("./goal-workflow-commands.js");
@@ -5473,7 +5488,11 @@ async function controlWorkflowGoal(
 	try {
 		operationSignal.throwIfAborted();
 		if (action === "resume") {
-			updated = (await resumeRun(ctx.cwd, run.runId, { dynamicUi: dynamicUiFromContext(ctx), goalPolicyHost: host })).run;
+			updated = (await resumeRun(ctx.cwd, run.runId, { dynamicUi: dynamicUiFromContext(ctx), goalPolicyHost: host },
+				reset => {
+					operationSignal.throwIfAborted();
+					return commitReset ? commitReset(reset) : reset();
+				})).run;
 		} else {
 			// pause stops after the model requests in flight finish (their usage
 			// stays known, so the run can resume); cancel stops at once.
@@ -5620,7 +5639,7 @@ async function recoverWorkflowGoal(
 			},
 			ctx, api, uiSessionSignal,
 			launchCapture ?? workflowSlashLaunchCapture("run", "named-workflow", "off", launch.task, `goal recover ${run.runId}`),
-			undefined, launchSignal, host, launch.plan, claim.assertCanPublish,
+			undefined, launchSignal, host, launch.plan, claim.assertCanPublish, claim.reservedRunId,
 		);
 		recovered = result.run.runId;
 		await recovery.completeWorkflowGoalRecovery(ctx.cwd, run.runId, recovered);

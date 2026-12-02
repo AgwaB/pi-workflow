@@ -425,6 +425,69 @@ for (const cancelFirst of [true, false]) test(`R2-01: KI child ${cancelFirst ? '
   assert.equal(f.started.length, cancelFirst ? 1 : 2);
 });
 
+for (const concurrency of [1, 2]) for (const cancelFirst of [true, false])
+  test(`R3-01: ${concurrency === 1 ? 'serial' : 'parallel'} in-place resume, ${cancelFirst ? 'cancel first' : 'reset first'}`, { timeout: 10000 }, async t => {
+    const path = makePlan(1), original = await c.readGoalCampaignPlan(path);
+    // Exercise the retained in-process parallel runner without changing the live plan loader's JP restriction.
+    const plan = { ...original, concurrency };
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'campaign-resume-order-')));
+    t.after(() => { rmSync(cwd, { recursive: true, force: true }); rmSync(join(path, '..'), { recursive: true, force: true }); });
+    const store = await c.createGoalCampaign(cwd, plan, baseTerms, 1);
+    const live = async () => store.consent.bindingSha256;
+    const held = { status: 'interrupted', requests: null, settledCostMicros: null };
+    const p = port(() => store, plan, live, () => held, [], { t: 10 });
+    assert.equal((await c.runGoalCampaign(store, p)).kind, 'paused');
+    const id = (await store.readLedger()).runs[0].goalRunId;
+    const dir = join(cwd, '.pi', 'workflows', id), record = join(dir, 'run.json');
+    const stop = join(dir, 'stop-intent.json');
+    mkdirSync(dir, { recursive: true });
+    const save = status => writeFileSync(record, JSON.stringify({ schemaVersion: 1, cwd, runId: id,
+      goalParticipation: { schemaVersion: 1, goalPaths: ['goal'], resumeRequired: false },
+      tasks: [{ taskId: 't', specId: 'goal.main', kind: 'goal', status }] }));
+    save('interrupted');
+    const { workflowGoalCampaignCommand } = await import(U + 'extension.js');
+    const notices = [], ctx = { cwd, hasUI: true, ui: { notify: text => notices.push(text) } };
+    const ready = Promise.withResolvers(), proceed = Promise.withResolvers();
+    let resets = 0, dispatches = 0;
+    const resumed = c.runGoalCampaign(store, { ...p,
+      start() { assert.fail('must not start a new Goal'); },
+      async resumeInPlace(runId, commitReset) {
+        assert.equal(runId, id);
+        if (cancelFirst) { ready.resolve(); await proceed.promise; }
+        await commitReset(async () => { resets++; save('pending'); });
+        if (!cancelFirst) { ready.resolve(); await proceed.promise; }
+        if (!existsSync(stop)) dispatches++;
+        return true;
+      },
+    });
+    try {
+      await Promise.race([ready.promise, resumed.then(() => assert.fail('did not reach the reset boundary'))]);
+      await workflowGoalCampaignCommand(`cancel ${store.campaignId}`, ctx, {}, { runtime: {} });
+      assert.match(notices.at(-1), /no further run approvals/);
+      assert.doesNotMatch(notices.at(-1), /had no Goal run ID/);
+      if (cancelFirst) assert.doesNotMatch(notices.at(-1), /Stop requested/);
+      else {
+        assert.match(notices.at(-1), new RegExp(`Stop requested for Goal\\(s\\) ${id}.*resuming in place`));
+        assert.equal(JSON.parse(readFileSync(stop)).runId, id);
+      }
+    } finally { proceed.resolve(); }
+    assert.deepEqual(await resumed, { kind: 'stopped', reason: 'cancelled' });
+    assert.equal(resets, cancelFirst ? 0 : 1);
+    assert.equal(dispatches, 0);
+    assert.equal((await store.readLedger()).runs[0].goalRunId, id);
+  });
+
+test('R3-03: serial and parallel Run consent show the same cancel boundary', async t => {
+  const path = makePlan(2), plan = await c.readGoalCampaignPlan(path);
+  t.after(() => rmSync(join(path, '..'), { recursive: true, force: true }));
+  for (const concurrency of [1, 2]) {
+    const text = c.formatGoalCampaignConsent({ ...plan, concurrency }, baseTerms, 1000);
+    assert.match(text, /cancel: blocks further run approvals, including in-place resumes/);
+    assert.match(text, /already approved run without a Goal run ID may still start or dispatch requests within its existing request ceiling/);
+    assert.match(text, /Once the Goal run ID is known, Pi requests a stop/);
+  }
+});
+
 test('R2-03: actual CLI cancels a release with no intent and does not prompt for Run', async t => {
   const f = await staleResult(t, { n: 1, runs: 3 });
   const source = f.w.store, terms = f.nextTerms(await f.check());

@@ -282,8 +282,8 @@ export interface GoalCampaignRunPort {
 	observe(goalRunId: string): Promise<GoalCampaignRunObservation>;
 	/** KB: wait up to ms during an infra-restart backoff (throws GoalCampaignDetachedError when the session ends). */
 	idle?(ms: number): Promise<void>;
-	/** Existing in-place Goal resume (same run, same ceiling); false when it cannot pick up in place. */
-	resumeInPlace(goalRunId: string): Promise<boolean>;
+	/** Existing same-ID resume; the host must route permission publication and task reset through the gate before scheduling. */
+	resumeInPlace(goalRunId: string, commitReset: (reset: () => Promise<void>) => Promise<void>): Promise<boolean>;
 }
 export interface GoalCampaignStore {
 	readonly dir: string; readonly campaignId: string; readonly consent: GoalCampaignConsentRecord; readonly shards: readonly GoalCampaignShard[];
@@ -716,11 +716,11 @@ export function formatGoalCampaignConsent(plan: GoalCampaignPlan, terms: GoalCam
 		"  While it runs",
 		...(parallel > 1 ? ["    • Any UNKNOWN, infrastructure failure, setup change or records changed outside Pi: no next run starts; " +
 			"runs already going finish (each limited by its own request ceiling), then the campaign stops. pause: no next run starts; " +
-			"runs already going finish, then it is paused. cancel: stops all runs going at once."] : []),
+			"runs already going finish, then it is paused."] : []),
 		`    • ${parallel > 1 ? "" : "pause: no next run starts; the run going finishes (limited by its own request ceiling), then it is paused. "}resume: Pi shows the progress and asks Run / Cancel; ` +
 			"it continues with the next run under this same consent only if nothing changed; otherwise you are asked for a new " +
-			`consent or the resume is refused.${parallel > 1 ? "" : " cancel: no next run starts and the run going (once it has its Goal run id) is stopped at once; a " +
-				"run just approved that has no run id yet may still continue within its own request ceiling."} A run paused in the middle may also ask its own Goal resume question.`,
+			"consent or the resume is refused. A run paused in the middle may also ask its own Goal resume question.",
+		`    • ${CAMPAIGN_CANCEL_TERMS}`,
 		"    • Pi stays usable while the campaign runs: use /workflow goal campaign pause|resume|cancel <campaign-id> or /workflow goal status " +
 			"in this same session at any time. " +
 			"If Pi quits, the campaign is paused.",
@@ -736,6 +736,9 @@ export function formatGoalCampaignConsent(plan: GoalCampaignPlan, terms: GoalCam
 	];
 	return lines.flatMap((line) => indentWrap(line, width)).join("\n");
 }
+
+const CAMPAIGN_CANCEL_TERMS = "cancel: blocks further run approvals, including in-place resumes. An already approved run without a Goal run ID " +
+	"may still start or dispatch requests within its existing request ceiling. Once the Goal run ID is known, Pi requests a stop.";
 
 const TERMINAL: ReadonlySet<GoalCampaignRunStatus> = new Set(["achieved", "not-achieved", "format-failure", "unknown", "infrastructure", "refused-drift", "interrupted", "unknown-trial"]);
 const STOPPING: Partial<Record<GoalCampaignRunStatus, GoalCampaignStopReason>> = {
@@ -1911,6 +1914,43 @@ async function replayPartitionTransitions(store: GoalCampaignStore, now: number)
 	return result;
 }
 
+/** Shared by both runners. Read control at the actual reset boundary, not before the host's resume checks.
+ * Publish the existing ID as running before the engine can publish permission or reset tasks. A crash at
+ * this point is observation-only on reopen; no new format, claim or run consent is needed. */
+async function resumeCampaignRun(store: GoalCampaignStore, port: GoalCampaignRunPort, ledger: GoalCampaignLedger,
+	run: GoalCampaignRunEntry, now: () => number): Promise<"resumed" | "unavailable" | "paused" | "cancelled"> {
+	const mutation = campaignSourceMutation.getStore();
+	if (mutation?.store !== store) return refuse("campaign resume mutation lease unavailable");
+	if (!run.goalRunId) return "unavailable";
+	let attempted = false, committed = false;
+	let blocked: "paused" | "cancelled" | undefined;
+	const result = await port.resumeInPlace(run.goalRunId, async (reset) => {
+		if (attempted) return refuse("campaign resume permission was already checked");
+		attempted = true;
+		await withCampaignControlLease(store, async () => {
+			const control = await store.readControl();
+			if (control.cancel || control.pause) {
+				blocked = control.cancel ? "cancelled" : "paused";
+				return refuse(`campaign ${blocked}; Goal resume was not applied`);
+			}
+			ledger.state = "running";
+			run.status = "running"; ledger.updatedAt = now();
+			await store.writeLedger(ledger);
+			await journalRun(store, run, now());
+			await campaignCommitFence()!();
+			await reset();
+			committed = true;
+		}, mutation.assertOwner);
+	}).catch(error => {
+		if (attempted && !blocked) throw error;
+		return false;
+	});
+	if (blocked) return blocked;
+	if (committed) return "resumed"; // The Goal may already have settled or been stopped by the time the host returns.
+	if (result || attempted) return refuse("Goal resume did not complete its campaign publication");
+	return "unavailable";
+}
+
 async function stepLocked(store: GoalCampaignStore, port: GoalCampaignRunPort, now: () => number,
 	releaseMutation: () => Promise<void>): Promise<GoalCampaignStepResult> {
 	await assertPartitionForkCommitted(store);
@@ -1968,9 +2008,13 @@ async function stepLocked(store: GoalCampaignStore, port: GoalCampaignRunPort, n
 			: run.status === "paused" ? { kind: "paused" } : { kind: "ran", index: run.index, status: run.status };
 	}
 	if (decision.kind === "resume-run" && run) {
-		ledger.state = "running";
-		const resumed = run.goalRunId ? await port.resumeInPlace(run.goalRunId).catch(() => false) : false;
-		if (!resumed) {
+		const resumed = await resumeCampaignRun(store, port, ledger, run, now);
+		if (resumed === "cancelled" || resumed === "paused") {
+			const result = resumed === "cancelled" ? { kind: "stopped", reason: "cancelled" } as const : { kind: "paused" } as const;
+			finish(ledger, result); ledger.updatedAt = now(); await store.writeLedger(ledger);
+			return result;
+		}
+		if (resumed === "unavailable") {
 			const intent = await beginSettlement(store, run, now());
 			run.status = "interrupted"; run.endedAt = now();
 			const stop = { kind: "stopped", reason: "interrupted" } as const;
@@ -1978,8 +2022,6 @@ async function stepLocked(store: GoalCampaignStore, port: GoalCampaignRunPort, n
 			await writeSettlement(store, ledger, runJournalBody(store, run), now(), intent);
 			return stop;
 		}
-		run.status = "running"; ledger.updatedAt = now(); await store.writeLedger(ledger);
-		await journalRun(store, run, now());
 		if (!store.consent.binding.partition) await releaseMutation(); // serial: allow observation of the durable running entry
 		return await waitRun(store, port, ledger, run, now);
 	}
@@ -2912,6 +2954,7 @@ export function formatGoalCampaignResume(store: GoalCampaignStore, ledger: GoalC
 		`    • ${next ? `${open ? "Then" : "Next"}: run ${next.index}${next.status === "paused" ? " (resumes in place)" : ""}.` : "No run left."} ` +
 			`Each run up to ${b.perRunCeiling} requests. Session model ${b.pin}. Sign-in: ${b.signIn ?? "not recorded"}.`,
 		"    • Runs go on without asking again only while the plan, pin, sign-in and launch setup are unchanged.",
+		`    • ${CAMPAIGN_CANCEL_TERMS}`,
 	];
 	return lines.flatMap((line) => indentWrap(line, width)).join("\n");
 }
@@ -4285,13 +4328,14 @@ async function tickConcurrentLocked(store: GoalCampaignStore, port: GoalCampaign
 /** JL: resume in place a run held when this runner began (as the sequential resume-run), then track it. */
 async function resumeConcurrent(store: GoalCampaignStore, port: GoalCampaignRunPort, ledger: GoalCampaignLedger, run: GoalCampaignRunEntry,
 	now: () => number): Promise<ConcurrentTick> {
+	const resumed = await resumeCampaignRun(store, port, ledger, run, now);
+	if (resumed === "resumed") return { kind: "track", index: run.index, goalRunId: run.goalRunId! };
+	if (resumed !== "unavailable") return { kind: "progress" }; // Re-read control and drain any other in-flight runs.
 	ledger.state = "running";
-	const resumed = run.goalRunId ? await port.resumeInPlace(run.goalRunId).catch(() => false) : false;
-	if (!resumed) { run.status = "interrupted"; run.endedAt = now(); }
-	else run.status = "running";
+	run.status = "interrupted"; run.endedAt = now();
 	ledger.updatedAt = now(); await store.writeLedger(ledger);
 	await journalRun(store, run, now());
-	return resumed ? { kind: "track", index: run.index, goalRunId: run.goalRunId! } : { kind: "progress", step: { kind: "ran", index: run.index, status: "interrupted" } };
+	return { kind: "progress", step: { kind: "ran", index: run.index, status: "interrupted" } };
 }
 
 /** JL: the sequential start (ledger "starting" first, exclusive claim, journal, normal Goal launch) without waiting for the run. */

@@ -216,7 +216,8 @@ import { createGoalHostWorkQueue, goalHostGenerationWorkId, goalHostWorkBlockedM
 import { reserveWorkflowGoalNativeFactory } from "./goal-execution-native-factory.js";
 import { goalPaidUnknownEvidence } from "./goal-paid-unknown-evidence.js";
 import { goalPaidAnswerTexts, type GoalPaidAnswerText } from "./goal-paid-answer-text.js";
-import { readWorkflowGoalRecoveredBy, type WorkflowGoalRecoveryPlan } from "./goal-workflow-recovery.js";
+import { assertGoalRecoveryStaging, readWorkflowGoalRecoveredBy, type WorkflowGoalRecoveryPlan } from "./goal-workflow-recovery.js";
+import { readGoalRecoveryWinner } from "./goal-recovery-winner.js";
 import { goalGenerationLimit } from "./goal-workflow-schema.js";
 import {
 	assertWorkflowGoalProfileExceptionCurrent,
@@ -1826,9 +1827,13 @@ async function runLoadedWorkflowSpecInNativeHostScope(
 		: undefined;
 	if (launchCapture) assertValidWorkflowRunLaunchCapture(launchCapture);
 	const runId = options.runId ?? makeRunId();
+	const replayRecovery = options.runId && options.beforeGoalRecoveryPublication ? options.goalRecovery : undefined;
 	const ancestryRootRunId = childCapture?.rootRunId ?? options.parentRunId ?? runId;
 	options.launchSignal?.throwIfAborted();
-	await assertWorkflowRunAvailable(cwd, runId);
+	if (replayRecovery) {
+		await options.beforeGoalRecoveryPublication!();
+		await assertGoalRecoveryStaging(cwd, runId, replayRecovery);
+	} else await assertWorkflowRunAvailable(cwd, runId);
 	options.launchSignal?.throwIfAborted();
 	const goalPolicyAdmissions = new Map<string, PreparedWorkflowGoalPolicyAdmission>();
 	if (options.goalPolicyHost) {
@@ -1947,7 +1952,7 @@ async function runLoadedWorkflowSpecInNativeHostScope(
 	assertNoInitialLiveBindings();
 	try {
 		await options.beforeGoalRecoveryPublication?.();
-		if (launchCapture?.command.state === "captured")
+		if (!replayRecovery && launchCapture?.command.state === "captured")
 			await prepareWorkflowLaunchCommandArtifactPath(cwd, runId);
 		options.launchSignal?.throwIfAborted();
 		initialized = await withRunLease(cwd, run.runId, async (leaseSignal) => {
@@ -1959,6 +1964,11 @@ async function runLoadedWorkflowSpecInNativeHostScope(
 				throw new Error(
 					`Cannot initialize workflow run ${run.runId}: a persisted run already exists`,
 				);
+			}
+			if (replayRecovery) {
+				await options.beforeGoalRecoveryPublication!();
+				await assertGoalRecoveryStaging(cwd, runId, replayRecovery);
+				if (launchCapture?.command.state === "captured") await prepareWorkflowLaunchCommandArtifactPath(cwd, runId);
 			}
 			await assertRunLeaseOwnership(cwd, run.runId, leaseSignal);
 			options.launchSignal?.throwIfAborted();
@@ -2031,8 +2041,12 @@ async function runLoadedWorkflowSpecInNativeHostScope(
 			return persisted;
 		});
 	} catch (error) {
-		if (options.autoLaunchBinding || (options.beforeGoalRecoveryPublication && !options.runId))
-			await removeUnpublishedRunDirectory(cwd, run.runId);
+		if (options.autoLaunchBinding || (options.beforeGoalRecoveryPublication && !options.runId)) {
+			// A failed first launch must not clean up a directory now owned by replay.
+			const reserved = options.goalRecovery && await readGoalRecoveryWinner(cwd, options.goalRecovery.fromRunId)
+				.then(winner => winner?.kind === "ordinary" && winner.successorRunId === runId, () => true);
+			if (!reserved) await removeUnpublishedRunDirectory(cwd, run.runId);
+		}
 		throw error;
 	}
 	if (!initialized) {
@@ -4021,6 +4035,7 @@ export async function resumeRun(
 	cwd: string,
 	runIdOrPrefix: string,
 	options: WorkflowScheduleOptions = {},
+	commitReset: (reset: () => Promise<void>) => Promise<void> = reset => reset(),
 ): Promise<ResumeRunSummary> {
 	const current = await readRunRecord(cwd, runIdOrPrefix);
 	await assertWorkflowRunNotVoided(cwd, current.runId);
@@ -4126,6 +4141,8 @@ export async function resumeRun(
 		);
 		const resumePermissions = await assertOrdinaryGoalResume(run, activeCompiledFlow);
 		assertResumeLeaseActive(leaseSignal);
+		// Campaign admission wraps only the permission/reset transaction, not host validation or dispatch.
+		await commitReset(async () => {
 		if (!planned) {
 			await resumeLeaseMutation(cwd, run.runId, leaseSignal, async () => {
 				for (const publish of resumePermissions) publish();
@@ -4137,7 +4154,7 @@ export async function resumeRun(
 				}
 				if (resetTaskIds.length > 0) await writeRunRecord(cwd, run, leaseSignal);
 			});
-			return run;
+			return;
 		}
 
 		if (!prepared) {
@@ -4210,6 +4227,7 @@ export async function resumeRun(
 				status: "applied",
 			} as WorkflowInvalidationJournal;
 			await writeRunRecord(cwd, run, leaseSignal);
+		});
 		});
 		return run;
 	});

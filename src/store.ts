@@ -1081,6 +1081,7 @@ export async function writeJsonAtomic(
 	value: unknown,
 	abortSignal?: AbortSignal,
 	commitFence?: (finalCheck: boolean) => void | Promise<void>,
+	createOnly = false,
 ): Promise<void> {
 	const lease = runLeaseContext.getStore();
 	const activeAbortSignal = abortSignal ?? lease?.abortSignal;
@@ -1101,6 +1102,7 @@ export async function writeJsonAtomic(
 		temporaryCreated = true;
 		try {
 			await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`, "utf8");
+			if (createOnly) await handle.sync();
 		} finally {
 			await handle.close();
 		}
@@ -1111,8 +1113,15 @@ export async function writeJsonAtomic(
 		await assertLeaseContextOwnership(lease);
 		await commitFence?.(true);
 		assertLeaseNotAborted(activeAbortSignal);
-		await rename(temp, file);
-		temporaryCreated = false;
+		if (createOnly) {
+			await assertLeaseContextOwnership(lease);
+			// The reserved ID can be replayed, but the first publication can never be replaced.
+			await link(temp, file);
+			await syncFileAndDirectory(file);
+		} else {
+			await rename(temp, file);
+			temporaryCreated = false;
+		}
 		if (lease) {
 			await runLeaseTestHooks.onAfterAtomicRename?.({
 				file,
@@ -2446,7 +2455,7 @@ export async function writeRunRecord(
 					if (observedPublication) throw new Error("Workflow run already published");
 					await beforeFirstPublication(finalCheck);
 				}
-			});
+			}, beforeFirstPublication !== undefined);
 		} finally {
 			await topology.release();
 		}
