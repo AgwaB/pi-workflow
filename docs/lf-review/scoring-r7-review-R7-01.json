@@ -1,0 +1,113 @@
+{
+  "summary": "BLOCKED. R6-01의 원래 반례는 해소됐습니다. 일반 재동의의 retire까지 기록되면 자식이 부모의 paused run을 새 claim 없이 정산해도 인정합니다. 그러나 retire journal 쓰기 한 번만 실패하면 엔진은 그 자식의 재개·정산을 허용하는 반면, 채점기는 이후의 정상 정산을 영구 거부합니다. 생성 진입점 자체의 누락은 찾지 못했습니다. 점수 산식의 새 오류나 보호 파일 3개의 변경도 발견하지 못했습니다.",
+  "changedFiles": [],
+  "verification": {
+    "status": "읽기 전용 정적 검토 완료. 명령·테스트·채점은 실행하지 않았습니다.",
+    "evidence": [
+      "엔진 src에서 campaign consent·ledger 생성 지점과 createLocked 호출자를 역추적했습니다. 자식 원장을 만드는 곳은 publishCampaign과 forkGoalCampaign이며, 명명된 continuation의 재발행은 finishContinuation을 통합니다.",
+      "fix6의 3-worker 회귀는 restart 순번 1에서 원 claim, 같은 run ID, 자식 정산 fence의 복구, 답 1건과 정확한 비용을 단언합니다. 반면 retire append 실패 회귀는 중단 직후 pending까지만 확인하고, 그 자식을 다시 여는 대신 다른 worker로 넘어갑니다.",
+      "부모의 score-tests.log에는 Node 67/67 통과, 실패·건너뜀 0건이 기록돼 있습니다. Python OK는 부모 보고입니다. 실측 요약에는 running head 3개, recoveryPending 0개, 원장·shard 합계 각각 196234268 micros, 승인 adapter 불일치 5개가 기록돼 있습니다.",
+      "score.py·final-answers.mjs·SCORER-PINS.json을 현재본과 봉인본 양쪽에서 읽어 텍스트를 대조했습니다. 세 파일 모두 제공된 전체 diff에 변경이 없고 양쪽 APPROVED-IDENTITY.json의 승인 digest도 같습니다.",
+      "주 점수는 네 구성값의 합을 60으로 나눕니다. answer-invalid의 포함·제외 분모, 검증된 KS 이전 시도의 관측 비용 0, fork 이전 비용의 단일 합산을 추적한 범위에서 별도 산술 오류는 찾지 못했습니다."
+    ]
+  },
+  "blockers": [
+    "R7-01: 일반 재동의의 마지막 retire append가 실패한 뒤 엔진이 허용한 자식 재개는, 같은 run의 비용과 terminal fence가 정상 커밋돼도 채점할 수 없습니다."
+  ],
+  "limitations": [
+    "SHA256SUMS와 보호 파일의 바이트 해시는 독립 재계산하지 않았습니다.",
+    "R7-01은 배포본과 동일하다고 지정된 엔진 소스의 도달 가능한 경로입니다. 제공된 실측 캡처에서 이미 발생했다는 판정은 아닙니다.",
+    "현재 실측은 이미 fork 이후입니다. 아래 serial 전용 두 항목은 현재 worker의 차단 사유와 구분했습니다."
+  ],
+  "details": {
+    "verdict": "BLOCKED",
+    "resolved": [
+      {
+        "id": "R6-01",
+        "resolved": true,
+        "note": "v1 표식·superseded 부모 원장·retire journal이 모두 있는 원래 반례에서는 같은 partition, 허용된 binding 변경, 원 claim·run consent, run ID·시작 시각·restart 순번을 연결합니다. 자식의 정산은 같은 시도에 한 번만 귀속됩니다."
+      }
+    ],
+    "findings": [
+      {
+        "id": "R7-01",
+        "severity": "blocker",
+        "fileLine": "score/evidence.mjs:434-449, 507-513; score/e2e-lfks.test.mjs:919-941; 엔진 src/goal-campaign.ts:1007-1019, 2185-2199, 2339-2346, 2385-2402, 2602-2616",
+        "scenario": "paused 셀이 있는 fork worker의 일반 재동의에서 자식 consent·ledger, 부모 v1 표식과 superseded 원장까지 쓰고 마지막 retire append만 실패합니다. 부모를 다시 열면 엔진은 표식에서 successor를 알려 줍니다. 그 자식에는 partitionFork도 continuationPublication도 없으므로 자식 resume는 누락된 retire journal을 요구하지 않습니다. 사용자가 Run을 승인하면 같은 Goal을 재개해 자식 fence와 terminal을 커밋할 수 있습니다.",
+        "impact": "중단 직후의 발행 보류는 맞습니다. 문제는 그다음입니다. 자식의 첫 활동부터 채점기는 이를 'retire commit 전 실행' 오류로 바꾸며, retire 항목이 없어 승계 증명도 만들지 않습니다. 일반 재동의에는 재발행할 intent가 없으므로 부모의 recoverGoalCampaignContinuation이나 재캡처로는 해소되지 않습니다. 기록 변조나 두 번째 장애 없이 정상 유료 결과를 포함한 표 전체가 막힙니다.",
+        "minimalFix": "일반 v1 승계에도 자식 실행 전 완료되는 멱등 retire 복구를 두십시오. 부모 표식·superseded 원장, 자식 consent·초기 셀, 원 claim이 일치할 때만 누락된 retire를 완성하고, 그 전에는 자식 실행과 채점 발행을 모두 보류하는 방식입니다. 채점기에서 단순히 조상 claim이나 표식 하나만 인정하는 완화는 피하십시오.",
+        "regressionTest": "기존 retire append 실패 fixture에서 멈추지 말고 바로 그 자식 ID를 독립 reopen하여 resume하십시오. 중간에는 발행되지 않고, 복구 후 retire가 자식 활동보다 앞에 정확히 하나 존재하며, 같은 run의 terminal·답·비용이 각각 한 번만 인정돼야 합니다. 다른 successor나 경쟁 claim으로는 복구되지 않아야 합니다."
+      },
+      {
+        "id": "R7-02",
+        "severity": "minor",
+        "fileLine": "score/evidence.mjs:379-386, 400-403; 엔진 src/goal-campaign.ts:3550-3576, 3620-3629; 엔진 test/unit/goal-ld-campaign-bound-amendment.test.mjs:219-226",
+        "scenario": "LD는 비용을 바꿀 기존 셀이 없어도 규칙을 개정할 수 있습니다. 엔진 테스트도 rebounds: []인 승계를 명시적으로 허용합니다. 그러나 fix6의 구 serial LD 판별은 e.rebounds.length가 참이어야 합니다. paused 셀은 승계하되 정정할 다른 셀이 없는 pre-intent 형식에서는 유효한 LD journal이 있어도 kind를 얻지 못합니다.",
+        "impact": "구 형식의 자식이 같은 run을 정산하면 claim 세대 불일치로 거부됩니다. 현재 intent 형식의 빈 LD는 이 조건을 타지 않으므로 현재 fork worker의 차단 근거는 아닙니다.",
+        "minimalFix": "구 serial LD에서도 빈 배열을 유효한 개정으로 인정하되, LD from/to digest, 부모 발행자, retire 전 순서, 정확한 binding 전이 및 paused 셀 승계 증명은 유지하십시오.",
+        "regressionTest": "pre-intent serial LA 변환 회귀와 별도로, paused 셀 하나와 rebounds: []인 v1 LD 기록을 검사하십시오. 같은 run의 후속 정산은 통과하고 LD amendment를 제거한 경우는 실패해야 합니다."
+      },
+      {
+        "id": "R7-03",
+        "severity": "minor",
+        "fileLine": "score/evidence.mjs:569-588, 830-833; 엔진 src/goal-campaign.ts:1312-1329, 1380-1396, 2168-2172",
+        "scenario": "serial A가 paused 셀을 B에 정상 승계하고, B가 같은 run을 achieved로 원장에 쓴 뒤 terminal append 하나만 실패합니다. 이 시점에는 fix6이 B의 원장 정산을 인정합니다. 이후 B를 정상 pause하고 C로 계속하여 이미 종결된 셀을 그대로 복사하면, C에 대한 ledgerOnly 검사는 원 claim 발행자 A까지 모든 원장에 같은 achieved 셀이 있어야 한다고 요구합니다. A의 올바른 상태는 achieved가 아니라 paused입니다.",
+        "impact": "비용·답·claim이 전혀 바뀌지 않았는데 head만 B에서 C로 바뀌면 인정하던 정산이 불일치가 됩니다. serial journal 지연 뒤 추가 승계가 있어야 하며, 현재 3-worker 구간에서 새로 생기는 경로는 아닙니다.",
+        "minimalFix": "종결 셀을 변경 없이 복사한 구간은 실제 정산한 세대 B까지만 대조하고, B부터 원 claim까지는 이미 검증한 열린 셀 승계 증명을 사용하십시오.",
+        "regressionTest": "A→B의 paused 승계 후 B의 terminal append만 실패시키고, B에서의 원장 단독 채택과 B→C 이후의 채택 결과를 비교하십시오. 답·비용은 같아야 하며, C의 복사본이나 A→B의 claim 세대를 바꾸면 거부해야 합니다."
+      }
+    ],
+    "handoffPathAudit": [
+      {
+        "enginePath": "src/extension.ts:5378-5386 → createGoalCampaign(previous) → publishCampaign",
+        "coveredCorrectly": false,
+        "note": "paused 셀 허용, starting·running 거부 및 정상 완료된 v1 승계 처리는 맞습니다. 단일 쓰기 실패 후 자식이 실제로 실행 가능한 경계가 목록 설명에서 빠졌습니다(R7-01)."
+      },
+      {
+        "enginePath": "src/goal-campaign.ts:3380-3430, 3482-3517 — LA",
+        "coveredCorrectly": true,
+        "note": "paused 셀은 허용합니다. running 셀은 부모 자신의 run이 고아이고 비용을 한정할 수 있다고 엔진이 확인해 carryOrphans에 넣은 경우만 통과합니다. starting은 거부합니다."
+      },
+      {
+        "enginePath": "src/goal-campaign.ts:3545-3576, 3601-3630 — LD",
+        "coveredCorrectly": false,
+        "note": "현재 intent 경로의 상태 구분은 맞습니다. paused 셀 승계와 별도 종결 셀의 비용 정정은 다른 일이며, 정정 건수는 0일 수도 있습니다. 구 serial 호환 규칙만 이 마지막 경우를 놓칩니다(R7-02)."
+      },
+      {
+        "enginePath": "src/goal-campaign.ts:2942-3000, 3304-3334 — KP",
+        "coveredCorrectly": true,
+        "note": "해제 대상 UNKNOWN은 unknown-trial로 바뀝니다. 다른 paused 셀은 공통 publisher가 복사할 수 있고, starting·running은 허용하지 않습니다. owner의 최초 해제와 peer의 기존 해제 채택은 구분됩니다."
+      },
+      {
+        "enginePath": "src/goal-campaign.ts:2980-3000, 3233-3279 — KB/KF",
+        "coveredCorrectly": true,
+        "note": "배포 엔진에서는 partition의 시작된 run에 대한 restart 해제입니다. 다른 paused 셀은 복사 가능하고 starting·running은 거부합니다. 보고서의 구 serial 호환 분기는 현재 엔진의 생성 경로가 아닙니다. 현재 엔진은 unpartitioned KB/KF를 journal 쓰기 전에 거부합니다."
+      },
+      {
+        "enginePath": "src/goal-campaign.ts:3020-3029, 3107-3147 — KS",
+        "coveredCorrectly": true,
+        "note": "owner와 peer 모두 preStartReleaseCheck에서 starting·running·paused를 거부합니다. 0원 restart 이력을 넘기는 것과 열린 실행을 넘기는 것은 다릅니다."
+      },
+      {
+        "enginePath": "src/goal-campaign.ts:2474-2490, 2525-2557 — LF fork",
+        "coveredCorrectly": true,
+        "note": "부모 캠페인은 paused일 수 있지만 셀은 미해결 상태일 수 없습니다. 재시작 이력이 붙은 pending 셀은 복사할 수 있으나 진행 중인 Goal 승계는 아닙니다."
+      },
+      {
+        "enginePath": "src/goal-campaign.ts:2267-2346 — finishContinuation / retryContinuation / recoverGoalCampaignContinuation",
+        "coveredCorrectly": true,
+        "note": "기존 intent의 자식을 완성하거나 이미 커밋된 자식을 반환할 뿐 새 승계를 고르지 않습니다. 일반 v1 retire에는 이 복구가 적용되지 않습니다."
+      },
+      {
+        "enginePath": "src/extension.ts:5101 → createGoalCampaign(previous 없음)",
+        "coveredCorrectly": true,
+        "note": "독립 확인한 제외 경로입니다. 최초 생성과 직접 --worker 생성은 부모 원장을 받지 않으므로 열린 셀 승계 목록에서 제외하는 것이 맞습니다."
+      }
+    ],
+    "notReviewed": [
+      "실측 작업 폴더, 답 원문, 개별 shard의 실제 품질 점수",
+      "구 엔진 바이너리를 이용한 pre-intent 기록 재현",
+      "배포 재빌드, adapter 승인 해시 갱신 및 재봉인"
+    ]
+  }
+}

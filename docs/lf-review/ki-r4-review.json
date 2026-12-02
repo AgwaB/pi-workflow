@@ -1,0 +1,38 @@
+{
+  "summary": "CLEAR_WITH_NOTES. 종결된 headless 작업의 양의 안전 정수 PID는 엔진이 SDK 시도에서 읽어 보존한 값이다. 해당 worker가 실행됐다는 증거이지, 유료 lane이 시작됐다는 증거는 아니다. PID만으로 유료 진행을 구별하던 경로는 찾지 못했다. KI의 나머지 증명과 KB·KS의 거절 조건은 유지된다. 새 테스트는 판독기 회귀를 적절히 검사한다. 지적은 PID가 항상 남는다고 단정한 주석 한 건뿐이다.",
+  "changedFiles": [],
+  "verification": {
+    "status": "읽기 전용 정적 검토 완료. HEAD ref 149795f와 제공 diff의 변경부를 소스·테스트에 대조했다. 빌드·테스트·실측 검사는 직접 실행하지 않았다.",
+    "evidence": [
+      "src/subagent-backend.ts:4450-4503,4927-4941,6809-6820: refresh는 해당 SDK 시도의 workerPid, pid, 기존 task.pid 순으로 값을 취한다. stale은 interrupted로 변환한다. 일반 종결 경로는 result를 기록·적용하고 backendHandle과 backendFiles를 삭제하지만 PID는 지우지 않는다. src/store.ts:2422-2442,3821-3838,3879-3892: 종결 상태 설정도 PID를 지우지 않고 run을 그대로 저장한다. 반면 resume을 위해 pending으로 초기화할 때는 PID까지 지운다.",
+      "src/goal-campaign-interrupted-proof.ts:39-101: PID가 없어도 되며, 있으면 양의 안전 정수여야 한다. 이 검사를 통과해도 backendHandle·backendFiles·launchToken 중 하나라도 남으면 거절한다. 단일 launch barrier와 consumed 상태의 headless launch authority, backend run/attempt 식별자, terminal result, 활성 attempt가 없는 단일 SDK mirror의 종결 상태를 계속 대조한다.",
+      "src/goal-campaign-interrupted-proof.ts:103-끝: 허용 대상은 stale root planner, 또는 완료 planner와 stale 최초 result worker뿐이다. skipped 상태의 goal.main에는 PID가 여전히 금지된다. 전자는 dynamic 디렉터리가 없어야 하고, 후자는 generation 0의 result 슬롯 하나, 생성 이벤트 하나, compiled task와 재투영한 state가 일치해야 한다. 두 분기 모두 native·paid 흔적이나 별도 recovery successor가 있으면 거절한다.",
+      "src/engine.ts:7551-7611 및 src/engine-run-graph.ts:1721-1746: 최초 result를 만들면 정책은 그 result를 의존성으로 두고 pending으로 돌아간다. result가 interrupted이면 정책은 native handoff로 진행하지 않고 skipped가 된다. native controller는 driver 실행 전 원 run의 goal-native-control 저장소를 연다(src/goal-native-run-paths.ts:10-17, src/goal-execution-controller.ts:143-152). 따라서 이 worker PID를 허용하는 것은 초기 orchestration 비용까지 0이라고 판정하는 변경이 아니다.",
+      "test/unit/goal-kf-campaign-unsent-release.test.mjs:240-247 및 KI-01·KI-02: 정상 fixture는 정책 task를 제외한 종결 worker에 PID를 기록하므로 두 KI 분기의 허용 사례를 다룬다. 문자열 PID와 남은 backendHandle을 각각 독립적으로 주입해 proof=false, paid cost 미확정, release 거절을 검사한 뒤 복원한다.",
+      "src/goal-campaign.ts:2975-3006,3064-3115,4458-4467 및 src/extension.ts:5158-5174: 변경된 증명은 interrupted run에서만 호출된다. 같은 KI 증명을 쓰는 관측·가격 판독·release 재검증에는 의도한 완화가 적용되지만, owner·동의·재시작 한도 검사는 그대로다. KB의 UNKNOWN/failed 분기와 KS의 prestart 증명은 별개다. 특히 KS의 pristine pending task 허용 필드에는 pid가 없고 supervisor 생존 검사도 유지된다(src/goal-campaign-prestart.ts:105-150)."
+    ]
+  },
+  "blockers": [],
+  "limitations": [
+    "SHA256SUMS는 읽었으나 해시를 독립 재계산하지 않았다. build 성공, 호환 테스트 20/20, 이전 PID 금지 조건을 복원한 mutant의 실패, 실측 run 64의 proof=true는 context.txt의 보고다.",
+    "fixture는 SDK snapshot에서 PID를 전달하는 대신 종결 후 run.json에 추가한다. 따라서 새 테스트가 직접 검증하는 것은 판독기이며, 실제 writer의 PID 보존은 소스로 확인했다."
+  ],
+  "details": {
+    "verdict": "CLEAR_WITH_NOTES",
+    "findings": [
+      {
+        "id": "KI-R4-01",
+        "severity": "minor",
+        "consequence": "display-only",
+        "fileLine": "src/goal-campaign-interrupted-proof.ts:45-48; test/unit/goal-kf-campaign-unsent-release.test.mjs:243-245",
+        "scenario": "SDK 시도에 workerPid와 pid가 모두 없고 기존 task.pid도 없으면, 정상 종결 후에도 PID는 없다.",
+        "impact": "“every real run does”라는 주석이 writer의 보장보다 강하다. 판독기 자체는 PID 부재를 허용하므로 해제·회계 판정에는 영향이 없다.",
+        "minimalFix": "두 주석을 “SDK에서 관측한 worker PID는 정상 종결 후에도 남을 수 있다”로 바꾼다. 조건식은 변경할 필요가 없다."
+      }
+    ],
+    "notReviewed": [
+      "실측 작업 폴더, 실제 프로세스 생존 여부, 계정 청구 및 배포 결과",
+      "직전 r3의 기존 findings와 5cbf646→149795f PID 변경 밖의 재시작·복구 로직 전반"
+    ]
+  }
+}

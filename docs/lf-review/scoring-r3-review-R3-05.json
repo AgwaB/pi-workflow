@@ -1,0 +1,114 @@
+{
+  "summary": "BLOCKED — R2-01~06의 원래 반례와 LFKS-03의 KS 잔여분은 교정됐다. 다만 3-worker 엔진이 실제로 복구하는 두 쓰기 경계에서 채점기는 여전히 CURRENT를 발행할 수 있다. 하나는 KP/KB의 stop 전용 amendment 직후이고, 다른 하나는 drift 표 중지는 커밋됐지만 worker 원장은 아직 갱신되지 않은 시점이다. 전자는 비용·종결 분류, 후자는 head 상태·PARTIAL 판정에 영향을 준다. 두 경계를 고치기 전에는 adapter 재봉인을 권하지 않는다.",
+  "changedFiles": [],
+  "verification": {
+    "status": "읽기 전용 정적 검토 완료. 명령 실행·파일 수정·재채점 없음.",
+    "evidence": [
+      "fix2.diff의 변경은 score/collect.mjs, score/evidence.mjs, score/e2e-ks.test.mjs, score/e2e-lfks.test.mjs 네 파일이다. 현재 코드의 검증 조건을 goal-campaign.ts의 실제 쓰기 순서 및 LF·KS 엔진 시나리오와 대조했다.",
+      "score-tests.log에는 Node 46 pass, 0 fail, 0 skip이 기록돼 있다. Python OK는 부모가 제공한 결과이며 재실행하지 않았다. 추가 테스트는 성공 로그만 확인하는 것이 아니라 중단 시점, 비용, pending과 손상의 구별, 잘못된 표식·해제·시각의 거부를 단언한다.",
+      "live-capture-check-summary.json의 해당 시점에는 running head 3개, recoveryPending 0개, 원장과 shard 합계 각각 139044689 µUSD, 승인 adapter 해시 불일치 5개다. 아래 중단이 그 캡처에서 발생했다는 뜻은 아니다.",
+      "제공된 봉인본 대비 전체 diff에 score.py·final-answers.mjs·SCORER-PINS.json의 차이가 없다. SCORER-PINS.json은 양쪽 내용도 대조했다. 보호 파일의 바이트 동일성 근거는 제공 diff이며, 해시를 독립 재계산한 것은 아니다.",
+      "검토한 정상 커밋 경로에서는 answer-invalid의 0 포함/제외, 검증된 KS의 관측 비용 0, 상속 종결 셀 비용의 단일 합산, 0 ms의 시간 표본 포함, 모든 head를 보는 완료 조건 자체에서 새 산식 오류를 찾지 못했다. 차단 사유는 그 산식에 넘겨도 되는 기록 시점의 판별이다."
+    ]
+  },
+  "blockers": [
+    "R3-01: KP/KB 해제를 위한 amendment가 영속화된 뒤 release append 하나가 실패하면 복구 중인 UNKNOWN을 발행할 수 있다.",
+    "R3-02: partition drift의 journal 선행 중지를 읽지 않아 원장 갱신 전에는 발행하고, 반대로 restart 대기 shard의 정상 중지 원장 갱신 후에는 계속 복구 대기로 둘 수 있다."
+  ],
+  "limitations": [
+    "SHA256SUMS 목록과 제공 diff를 사용했다. 해시 재계산, 테스트 재현, 배포 dist 재빌드는 하지 않았다.",
+    "아래에서 엔진의 정상 쓰기 순서로 도달하는 경계와, 불일치 기록에 대한 방어 검사를 구분했다. 후자나 같은 shard에서 여러 예외가 겹치는 경우만으로 BLOCKED를 판정하지 않았다."
+  ],
+  "details": {
+    "verdict": "BLOCKED",
+    "resolved": [
+      {
+        "id": "R2-01",
+        "resolved": true,
+        "note": "serial LD는 종결 append가 빠진 같은 run의 journal prefix를 허용하되 claim 계보, restart 순번, source의 from 비용, 자식의 정정 셀·run, retire를 대조한다. 실제 append 실패 후 LD를 완료하는 검사가 있다."
+      },
+      {
+        "id": "R2-02",
+        "resolved": true,
+        "note": "ID 없는 stopped UNKNOWN에서 고아 void 표식을 journal과 독립적으로 발견한다. after-marker에서는 일반 UNKNOWN과 달리 pending이며, 표식과 발견 경로가 snapshot·권한 검사에 들어간다. 테스트는 evaluate 거부와 CURRENT 부재까지 확인한다."
+      },
+      {
+        "id": "R2-03",
+        "resolved": true,
+        "note": "원래 반례인 partition claim + 최종 원장 단독 쌍을 serial 지연으로 채택하지 않는다. 실제 열린 fence이면 pending, fence가 없거나 열린 fence의 attempt가 다르면 불일치다. 닫힌 fence의 순번 검증에는 별도의 R3-03이 있다."
+      },
+      {
+        "id": "R2-04",
+        "resolved": true,
+        "note": "LA는 형제 여부 대신 같은 표의 최초 from/to 승자, 공유 stop line, 자식 consent와 intent의 cause를 확인한다. fork 전 serial 승자 채택 및 나중의 중복 승자 거부를 검사한다."
+      },
+      {
+        "id": "R2-05",
+        "resolved": true,
+        "note": "fork 전 종결 셀은 모든 partition 계보 복사본을 source와 대조하고 커밋된 LD 비용만 예외로 둔다. 시간은 source에서 가져온다. 아직 pending인 셀의 이미 끝난 이전 attempt는 원래 지적과 별개인 R3-04다."
+      },
+      {
+        "id": "R2-06",
+        "resolved": true,
+        "note": "KB/KF release가 이미 쓰였고 owner intent가 없는 원래 경계는 정확한 stop·amendment·run·charge·backoff일 때만 pending이다. 두 종류 모두 복구 후 단일 charge를 검사한다. release 자체가 아직 없는 더 이른 경계는 R3-01이다."
+      },
+      {
+        "id": "LFKS-03",
+        "resolved": true,
+        "note": "지적된 KS marker-only, release 후 승계 중단, retire 전 자식, 열린 settlement/publication 및 partition의 원장 단독 종결은 발행을 막는다. 이 결과가 release 전용 amendment나 drift 중지까지 검증한다는 뜻은 아니다."
+      }
+    ],
+    "findings": [
+      {
+        "id": "R3-01",
+        "severity": "blocker",
+        "fileLine": "score/evidence.mjs:317-360, 401-405, 489-520; 엔진 goal-campaign.ts:3257-3267, 3316-3327; goal-lf-campaign-partition-fork.test.mjs:819-850",
+        "scenario": "엔진 테스트의 ‘KP retry before release’에서는 정확한 stop에 결부된 rules-amendment(releaseForStopSeq)를 기록하고 바로 다음 release 링크에서 한 번 실패한다. KB도 같은 순서다. 이때 intent도 열린 settlement도 없고, 기존 UNKNOWN 원장과 마지막 run은 서로 일치한다. 채점기는 table-stop-release부터 검사하므로 이 영속화된 복구 단서를 보지 않는다.",
+        "impact": "재시도하면 같은 amendment를 재사용해 KP는 비용 있는 unknown-trial, KB는 charge가 있는 restart 대기가 된다. 그 전 고정 기록에서는 기존 비용 불명 UNKNOWN으로 발행할 수 있다. 마지막 미해결 시행이고 다른 head도 끝났다면 KB 재시작을 앞두고 EXECUTION-COMPLETE까지 가능하다. 여러 장애나 기록 위조가 필요하지 않다.",
+        "minimalFix": "현재 미해제 stop을 정확히 가리키는 최초 releaseForStopSeq amendment를 별도로 대조하고, 대응 release 전에는 recoveryPending으로 둔다. 일반 LA/LD amendment 전체를 pending으로 만들거나 미래 비용을 선반영하지 않는다.",
+        "regressionTest": "생산자 KP retry before release 기록 그대로, 그리고 KB의 같은 경계에서 problems는 비고 pending이 생기며 evaluate가 발행 전에 멈추는지 검사한다. 재시도 뒤에는 amendment·release 각 1개와 정확한 비용·시행 상태를 확인한다."
+      },
+      {
+        "id": "R3-02",
+        "severity": "major",
+        "fileLine": "score/evidence.mjs:401-405, 503-520; score/run-scoring.mjs:104-110; 엔진 goal-campaign.ts:1767-1782, 1939-1948; goal-lf-campaign-partition-fork.test.mjs:584-621",
+        "scenario": "partition drift에서 엔진은 stopBeforeLedgerSha256를 담은 table-stop을 먼저 쓰고 원장을 나중에 바꾼다. 엔진 테스트의 ‘ledger rename fails’처럼 한 번 멈추면 형제의 시작은 이미 금지되지만 owner 원장은 running이다. 검증기는 pendingSettlements와 pendingPublications만 가져오며, 이 stop의 원장 선행조건은 검사하지 않는다. 반대쪽 경계도 있다. stopIndex가 backoff 중인 첫 pending shard이면 정상 쓰기 완료 후 원장 셀은 refused-drift, journal 시행은 awaiting-restart인데, 검증기는 원장 상태가 pending이 아니라는 이유로 계속 pending을 반환한다.",
+        "impact": "중지 적용 전에는 오래된 running head를 발행할 수 있다. 모든 시행 종결 후 마지막 head가 complete로 넘어갈 단계에서 drift가 나면 PARTIAL 여부까지 달라진다. 반대로 중지 적용 후에는 더 쓸 기록이 없는데도 정상적인 부분 표 발행이 막힌다. 계획 파일 자체가 달라질 필요는 없다. 엔진 테스트처럼 live binding을 일시적으로 재계산하지 못해도 이 경로를 탄다.",
+        "minimalFix": "엔진 replayPartitionTransitions와 같이 활성 stop의 campaign과 stopBeforeLedgerSha256가 현재 원장에 맞으면 pending으로 둔다. 이미 적용된 drift는 stopIndex·stopped/drift·refused-drift와 기존 restart 이력을 대조해 안정된 미실행 상태로 인정한다.",
+        "regressionTest": "같은 drift를 원장 rename 직전과 직후에 각각 캡처한다. 전자는 발행 금지, 후자는 정상 PARTIAL이어야 한다. stopIndex가 과거 infra-failed charge를 가진 backoff shard인 경우에도 charge는 한 번만 남고 영구 pending이 되지 않아야 한다."
+      },
+      {
+        "id": "R3-03",
+        "severity": "minor",
+        "fileLine": "score/collect.mjs:303-314, 559-568; score/evidence.mjs:317-329, 437-454",
+        "scenario": "닫힌 partition fence는 fence와 terminal의 attempt가 서로 같은지만 검사한다. 둘이 함께 1을 가리키지만 실제 claim·원장의 첫 attempt가 0인 불일치에서는 settled.has와 cnt 검사를 통과한다. 시행 및 consent 검사는 journal 필드가 아닌 재구성한 순번 0을 사용한다.",
+        "impact": "다른 순번의 종결 증명을 첫 시행의 것으로 인정할 수 있다. R2-03 테스트의 열린 fence 하나만 바꾸는 경우와 다르다. 정상 생산자의 단일 쓰기 실패가 두 기록의 순번을 함께 바꾸지는 않으므로 차단 근거로 삼지 않았다.",
+        "minimalFix": "partition 일반 정산은 fence·terminal뿐 아니라 해당 claim 세대와 그때까지의 커밋된 restart 수에도 순번을 결부한다. serial 지연 및 LD publication 예외와 분리한다.",
+        "regressionTest": "claim/consent와 원장은 attempt 0으로 유지하고 닫힌 fence 및 terminal만 함께 attempt 1인 불일치 쌍을 거부하는지 검사한다."
+      },
+      {
+        "id": "R3-04",
+        "severity": "minor",
+        "fileLine": "score/collect.mjs:414-430, 650-652, 693-711; 엔진 goal-campaign.ts:2476-2490, 2544-2551",
+        "scenario": "serial infra-failed 후 backoff 중인 pending 셀도 fork할 수 있다. 셀 자체는 종결이 아니지만 restarts[0]은 이미 끝난 serial 시행이고 fork snapshot에 봉인돼 있다. inheritedCells는 종결 셀만 담으므로 이후 owner의 이 restart 복사본에서 startedAt만 달라져도 source와 대조하지 않는다.",
+        "impact": "비용·run ID·notBefore를 모두 보존한 채 발행되는 이전 attemptMin을 바꿀 수 있다. 정상 복사만으로 값이 달라지는 것은 아니므로 R2-05의 원래 종결 셀 결함과 구별했다.",
+        "minimalFix": "fork 시점 pending 셀의 restarts도 불변 prefix로 대조하고 해당 prefix의 시간은 source에서 읽는다. fork 뒤 새 restart와 최종 시행만 owner에서 읽는다.",
+        "regressionTest": "일반 infra restart backoff 중 fork하고 owner가 나중에 성공한 이력에서, 상속 restart의 startedAt만 다른 복사본은 거부하고 정상 후속 attempt는 허용하는지 검사한다."
+      },
+      {
+        "id": "R3-05",
+        "severity": "minor",
+        "fileLine": "score/evidence.mjs:253-275; 엔진 goal-campaign.ts:1560-1573, 2989-2994, 3255-3274",
+        "scenario": "같은 shard에 선행 KS 또는 KB release가 있고 다시 KB/KF를 적용하면 producer의 release 쓰기는 infra-failed run만 센 priorRestarts로 backoff를 정하지만, reopen 검증은 모든 restart를 포함한 원장 순번 j로 backoff를 검증한다. 채점기는 앞의 쓰기 쪽 규칙만 따른다.",
+        "impact": "예를 들어 이전 KS가 하나이고 일반 infra-failed가 없으면 두 번째 restart가 300초가 아닌 60초로 기록돼도 채점은 통과할 수 있고 엔진의 전체 reopen 검증은 거부한다. 동일 shard에 특수 해제가 연속되어야 하므로 이번 차단 판정의 전제는 아니다.",
+        "minimalFix": "writer와 reopen reader의 순번 규칙을 먼저 일치시킨다. 그전까지 둘이 충돌하는 기록은 정상 확정 결과가 아니라 명시적 불일치로 보고한다.",
+        "regressionTest": "동일 shard의 KS 뒤 KB/KF fixture에서 release 작성뿐 아니라 자식의 독립 reopen 검증과 채점 판정이 같은지 확인한다."
+      }
+    ],
+    "notReviewed": [
+      "실측 작업 폴더, 답 원문, 개별 시행의 실제 품질 점수",
+      "테스트·채점 재실행, 승인 해시 갱신 및 재봉인",
+      "a9r 발행 경로 밖의 a8 aggregate.mjs·report.mjs 독립 동작"
+    ]
+  }
+}
