@@ -1094,7 +1094,10 @@ export async function assertNotGoalCampaignShard(cwd: string, runId: string): Pr
 			const successor = await readConsentRecord(dir, id);
 			if (successor.continues !== entry.campaignId || successor.binding.tableSha256 !== entry.tableSha256) continue;
 			const ledger = await readRawLedger(storeFor(dir, successor, []));
-			if (ledger.runs.some(row => row.goalRunId === runId)) { owners.add(id); owner = id; }
+			// Fork ledgers share the same snapshot; only the shard's worker owns the row.
+			if (ledger.runs.some(row => row.goalRunId === runId && goalCampaignOwns(successor.binding.partition, row.index))) {
+				owners.add(id); owner = id;
+			}
 		}
 	}
 	throw new GoalCampaignShardCommandError(`Goal ${runId} is a shard of campaign ${owner}; use /workflow goal campaign resume ${owner} or /workflow goal campaign continue ${owner}.`);

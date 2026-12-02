@@ -244,6 +244,8 @@ for (const damage of [null, 'competing claim', 'authoritative run still running'
     finally { setRunLeaseTestHooksForTests(); }
     assert.equal(await c.goalCampaignSuccessor(reopened), null);
     const child = await create(reopened), cp = f.port(child);
+    await assert.rejects(c.assertNotGoalCampaignShard(f.cwd, 'fake-1-0'),
+      new RegExp(`/workflow goal campaign resume ${child.campaignId}`));
     let resumed = 0;
     cp.start = () => assert.fail('must not dispatch a new shard');
     cp.resumeInPlace = async (runId, commitReset) => {
@@ -264,6 +266,12 @@ test('LF: KP head forks into three workers; inherited outcomes and cost count on
   for (const re of [/Worker 1\/3/, /Worker 2\/3/, /Worker 3\/3/, /Shared stop line/, /per worker.*total/, /K = 1 per table/, /unchanged/, /Timing metrics are not comparable/]) assert.match(text, re);
   const ids = await f.fork(), headLedger = await f.head.readLedger();
   assert.equal(headLedger.stopReason, 'superseded');
+  const blocked = headLedger.runs[0];
+  const owningWorker = ids.find((_, i) => c.goalCampaignOwns(c.goalCampaignPartition(i + 1, ids.length), blocked.index));
+  assert.equal(blocked.goalRunId, 'fake-1-0');
+  assert.ok(owningWorker);
+  await assert.rejects(c.assertNotGoalCampaignShard(f.cwd, blocked.goalRunId),
+    new RegExp(`/workflow goal campaign resume ${owningWorker}`));
   const { reclassified, ...headBinding } = f.head.consent.binding;
   assert.ok(reclassified);
   const workers = [];
