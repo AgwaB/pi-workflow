@@ -2235,13 +2235,13 @@ async function stepLocked(store: GoalCampaignStore, port: GoalCampaignRunPort, n
 }
 
 /**
- * JD (parallel-jc-review F1): thrown by a port's wait when the extension that owns the campaign runner stops it (Pi session
- * shutdown or replacement). The run is NOT settled: the ledger keeps it as running and the campaign is held as paused, so
+ * Thrown by a port's wait when the runner detaches (Pi session shutdown/replacement or exhausted observation retries).
+ * The run is NOT settled: the ledger keeps it as running and the campaign is held as paused, so
  * `resume` first observes that run's own record (finished -> settled, interrupted -> resumes in place, unreadable ->
  * UNKNOWN as before) and the person chooses Run / Cancel again.
  */
 export class GoalCampaignDetachedError extends Error {
-	constructor() { super("campaign runner stopped by its Pi session"); this.name = "GoalCampaignDetachedError"; }
+	constructor(reason = "campaign runner stopped by its Pi session") { super(reason); this.name = "GoalCampaignDetachedError"; }
 }
 
 async function waitRun(store: GoalCampaignStore, port: GoalCampaignRunPort, ledger: GoalCampaignLedger, run: GoalCampaignRunEntry,

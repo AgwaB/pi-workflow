@@ -482,7 +482,14 @@ test('R5-02: damaged unrelated campaigns do not veto a known ordinary launch or 
     if (phase === 'dag-eligibility') { scheduled.push(runId); throw new Error('offline fixture stops before model dispatch'); }
   } });
   await assert.rejects(resumeRun(f.cwd, f.id, { goalPolicyHost: f.host }), /shard of campaign/);
+  const shardConsent = join(f.store.dir, 'runs', '1.consent.json');
+  const { goalRunId, ...legacy } = JSON.parse(readFileSync(shardConsent, 'utf8'));
+  assert.equal(goalRunId, f.id);
+  writeFileSync(shardConsent, JSON.stringify(legacy));
+  await assert.rejects(resumeRun(f.cwd, f.id, { goalPolicyHost: f.host }), /shard of campaign/);
+  writeFileSync(shardConsent, '{');
+  await assert.rejects(resumeRun(f.cwd, f.id, { goalPolicyHost: f.host }), /cannot rule out campaign ownership/);
   await assert.rejects(resumeRun(f.cwd, ambiguous.runId, { goalPolicyHost: standalone }), /cannot rule out campaign ownership/);
-  await resumeRun(f.cwd, ordinary.runId, { goalPolicyHost: standalone });
+  await assert.rejects(resumeRun(f.cwd, ordinary.runId, { goalPolicyHost: standalone }), /offline fixture stops before model dispatch/);
   assert.deepEqual(scheduled, [ordinary.runId]);
 });

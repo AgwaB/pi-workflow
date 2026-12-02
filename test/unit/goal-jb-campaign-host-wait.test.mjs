@@ -9,6 +9,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compileScienceShardTableV1 } from '../../.tmp/unit/goal-execution-science-shard-table.js';
@@ -54,8 +57,8 @@ function makePlan() {
 }
 
 
-async function runCampaign(t, made) {
-  const { default: workflowExtension } = await import('../../.tmp/unit/extension.js');
+async function startCampaign(t, made) {
+  const { default: workflowExtension, goalCampaignRunnerForTests } = await import('../../.tmp/unit/extension.js');
   const commands = new Map(), handlers = new Map(), asked = [], notices = [];
   workflowExtension({ on(name, fn) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); }, registerCommand(name, value) { commands.set(name, value); },
     registerTool() {}, getThinkingLevel() { return 'medium'; }, sendMessage() {} });
@@ -68,19 +71,22 @@ async function runCampaign(t, made) {
         return String(title).startsWith('Run this campaign?') ? 'Run' : 'Cancel'; } } };
   for (const fn of handlers.get('session_start') ?? []) await fn({}, ctx);
   t.after(async () => { for (const fn of handlers.get('session_shutdown') ?? []) await fn({}, ctx).catch(() => undefined); });
-  await commands.get('workflow').handler('goal campaign SHARD-PLAN.json --stop-line 1000', ctx).catch(error => notices.push(`ERROR ${error?.message ?? error}`));
-  // JD: the command returns after the consent; the extension-owned runner carries the runs (join it when the module has one).
-  const { goalCampaignRunnerForTests } = await import('../../.tmp/unit/extension.js');
-  await goalCampaignRunnerForTests?.(made.dir);
+  const command = args => commands.get('workflow').handler(args, ctx);
+  await command('goal campaign SHARD-PLAN.json --stop-line 1000').catch(error => notices.push(`ERROR ${error?.message ?? error}`));
+  // JD: the command returns after consent; the extension-owned runner carries the runs.
+  const done = goalCampaignRunnerForTests(made.dir);
   const root = join(made.dir, '.pi', 'workflow-campaigns');
   const [id] = readdirSync(root).filter(name => name.startsWith('campaign-'));
-  const ledger = JSON.parse(readFileSync(join(root, id, 'ledger.json'), 'utf8'));
-  return { asked, notices, ledger, dir: join(root, id) };
+  const dir = join(root, id);
+  return { asked, notices, done, dir, ledger: () => JSON.parse(readFileSync(join(dir, 'ledger.json'), 'utf8')),
+    cancel: () => command(`goal campaign cancel ${id}`) };
 }
 
 test('JB-RT: the real campaign start+wait keeps the Goal host bound: run 1 reaches its own terminal state, no goal_host_resume_required', { timeout: 180_000 }, async t => {
   const made = makePlan();
-  const { asked, notices, ledger, dir } = await runCampaign(t, made);
+  const f = await startCampaign(t, made);
+  await f.done;
+  const { asked, notices, dir } = f, ledger = f.ledger();
   const runs = ledger.runs.map(r => {
     if (!r.goalRunId) return { ...r, run: null };
     const run = JSON.parse(readFileSync(join(made.dir, '.pi', 'workflows', r.goalRunId, 'run.json'), 'utf8'));
@@ -109,4 +115,140 @@ test('JB-RT: the real campaign start+wait keeps the Goal host bound: run 1 reach
   assert.equal(second.goalRunId, undefined, report);
   assert.deepEqual(fetches, [], 'no network request of any kind');
   t.diagnostic(report);
+});
+
+async function liveCampaign(t) {
+  const made = makePlan();
+  assert.equal((await readGoalCampaignPlan(made.path)).cost, null);
+  const engine = await import('../../.tmp/unit/engine.js');
+  const store = await import('../../.tmp/unit/store.js');
+  const { setWorkflowFeedbackPollMsForTests } = await import('../../.tmp/unit/extension.js');
+  const workflowRoot = join(made.dir, '.pi', 'workflows');
+  let id, lease, dispatches = 0;
+  setWorkflowFeedbackPollMsForTests(10);
+  engine.setDynamicControllerHooksForTests({ async onSchedulerObservation({ cwd, runId, phase }) {
+    if (cwd !== made.dir) return;
+    if (phase === 'pre-schedule') {
+      id = runId;
+      // Hold the scheduler at its real lease boundary: launch returns with a watcher and pending work.
+      lease = await store.acquireRunFileLease(cwd, runId, 'supervisor');
+      assert.ok(lease);
+    }
+    if (phase === 'dag-eligibility') { ++dispatches; throw new Error('offline fixture stops before dispatch'); }
+  } });
+  const release = async () => { const held = lease; lease = undefined; await held?.release(); };
+  t.after(async () => {
+    t.mock.restoreAll(); syncBuiltinESMExports();
+    await engine.stopWorkflowWatchersForTests([made.dir]);
+    await release();
+    store.setRunLeaseTestHooksForTests(); engine.setDynamicControllerHooksForTests(); setWorkflowFeedbackPollMsForTests();
+  });
+  const f = await startCampaign(t, made);
+  const until = async predicate => {
+    for (let i = 0; i < 300 && !predicate(); i++) {
+      if (f.ledger().state === 'stopped' || f.ledger().state === 'paused') break;
+      await sleep(10);
+    }
+    assert.ok(predicate(), JSON.stringify({ ledger: f.ledger(), notices: f.notices }));
+  };
+  await until(() => f.ledger().runs[0].status === 'running');
+  assert.equal(f.ledger().runs[0].goalRunId, id);
+  assert.ok(engine.hasWorkflowRunWatcher(made.dir, id));
+  return { ...f, id, cwd: made.dir, engine, store, workflowRoot, release, until, dispatches: () => dispatches };
+}
+
+function activePolls(t, f, onPoll = () => {}) {
+  const readFile = fs.readFile;
+  let polls = 0;
+  t.mock.method(fs, 'readFile', (file, ...args) => {
+    if (file === join(f.dir, 'control.json')) onPoll(++polls);
+    return readFile(file, ...args);
+  });
+  syncBuiltinESMExports();
+  return () => polls;
+}
+
+// The one-shot lstat fault is aimed at the ordinary Goal inventory scan, not refreshRun's exact record.
+test('R5-01: the real serial port bypasses extra running reads, retries outcome reads, and cancels the same ID', { timeout: 20_000 }, async t => {
+  const f = await liveCampaign(t);
+  const probe = join(f.workflowRoot, 'r5-probe');
+  mkdirSync(probe);
+  const lstat = fs.lstat;
+  let armed = true, failures = 0, outcomeReads = 0, stopIntent;
+  t.mock.method(fs, 'lstat', (file, ...args) => {
+    if (file === probe) {
+      ++outcomeReads;
+      if (armed) { armed = false; ++failures; throw new Error('offline one-shot inventory read failure'); }
+    }
+    return lstat(file, ...args);
+  });
+  const polls = activePolls(t, f);
+  await f.until(() => polls() >= 2);
+  assert.equal(failures, 0, 'a live run uses its refreshed record, not the inventory');
+  assert.equal(f.ledger().runs[0].goalRunId, f.id);
+  armed = false; // Let the actual cancel command identify the Goal; inject again when it publishes stop.
+  f.store.setRunLeaseTestHooksForTests({ async onAfterStopIntentWrite({ file }) {
+    stopIntent = JSON.parse(readFileSync(file, 'utf8'));
+    outcomeReads = 0;
+    armed = true;
+    await f.release();
+  } });
+  await f.cancel();
+  await f.done;
+  assert.equal(stopIntent?.runId, f.id);
+  assert.equal(failures, 1, 'the first outcome scan after stop failed');
+  assert.ok(outcomeReads >= 2, 'the released run was observed again after the read fault');
+  assert.equal(f.ledger().stopReason, 'cancelled');
+  assert.equal((await f.store.readRunRecord(f.cwd, f.id)).status, 'interrupted');
+  assert.equal(f.ledger().runs[0].status, 'paused');
+  assert.equal(f.dispatches(), 0);
+  assert.deepEqual(fetches, []);
+});
+
+test('R5-01: exhausted observations hold the unreadable Goal as an exact cancellation target', { timeout: 20_000 }, async t => {
+  const f = await liveCampaign(t);
+  const runPath = join(f.workflowRoot, f.id, 'run.json'), readFile = fs.readFile;
+  let unreadable = true, failures = 0, stopIntent;
+  t.mock.method(fs, 'readFile', (file, ...args) => {
+    if (unreadable && file === runPath) { ++failures; throw new Error('offline repeated run read failure'); }
+    return readFile(file, ...args);
+  });
+  syncBuiltinESMExports();
+  await f.done;
+  assert.ok(failures >= 30);
+  assert.equal(f.ledger().state, 'paused');
+  assert.equal(f.ledger().runs[0].status, 'running');
+  assert.equal(f.ledger().runs[0].goalRunId, f.id);
+  unreadable = false;
+  f.store.setRunLeaseTestHooksForTests({ async onAfterStopIntentWrite({ file }) {
+    stopIntent = JSON.parse(readFileSync(file, 'utf8'));
+    await f.release();
+  } });
+  await f.cancel();
+  assert.equal(stopIntent?.runId, f.id);
+  assert.equal((await f.store.readRunRecord(f.cwd, f.id)).status, 'interrupted');
+  assert.equal(f.dispatches(), 0);
+  assert.deepEqual(fetches, []);
+});
+
+test('R5-03: a no-estimate campaign keeps a live watcher past one hour but settles a confirmed orphan', { timeout: 20_000 }, async t => {
+  const f = await liveCampaign(t);
+  const now = Date.now;
+  let elapsed = 0, stops = 0;
+  t.mock.method(Date, 'now', () => now() + elapsed);
+  const polls = activePolls(t, f, n => { if (n === 2) elapsed = 3_600_001; });
+  f.store.setRunLeaseTestHooksForTests({ async onAfterStopIntentWrite() { ++stops; await f.release(); } });
+  await f.until(() => polls() >= 3);
+  assert.equal(elapsed, 3_600_001);
+  assert.equal(stops, 0);
+  assert.ok(f.engine.hasWorkflowRunWatcher(f.cwd, f.id));
+  assert.equal(f.ledger().runs[0].status, 'running');
+  await f.engine.stopWorkflowWatchersForTests([f.cwd]);
+  await f.release();
+  await f.done;
+  assert.equal(f.ledger().stopReason, 'unknown');
+  assert.equal(f.ledger().runs[0].status, 'unknown');
+  assert.equal(stops, 0);
+  assert.equal(f.dispatches(), 0);
+  assert.deepEqual(fetches, []);
 });

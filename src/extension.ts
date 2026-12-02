@@ -5149,12 +5149,14 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 		const legacy = await campaign.goalCampaignStartedUnknownBoundMicros(ctx.cwd, runId, { ...boundInput, legacyKq: true });
 		return campaign.goalCampaignBoundedUnknownOutcome(outcome, bound, legacy);
 	};
+	// A historical launch ID is not liveness. Only a currently installed watcher, live
+	// supervisor lease or live task can keep an otherwise orphaned run in flight.
+	const runningOutcomeOf = async (run: WorkflowRunRecord) =>
+		await campaign.goalCampaignRunOrphaned(ctx.cwd, run.runId, run, hasWorkflowRunWatcher(ctx.cwd, run.runId))
+			? { status: "unknown" as const, requests: null, settledCostMicros: null, orphaned: true as const } : { status: "running" as const };
 	const outcomeOf = async (runId: string) => {
 		const { run, tasks } = await commands.resolveOrdinaryWorkflowGoal(ctx.cwd, runId, true);
-		// A historical launch ID is not liveness. Only a currently installed watcher, live
-		// supervisor lease or live task can keep an otherwise orphaned run in flight.
-		if (run.status === "running") return await campaign.goalCampaignRunOrphaned(ctx.cwd, runId, run, hasWorkflowRunWatcher(ctx.cwd, runId))
-			? { status: "unknown" as const, requests: null, settledCostMicros: null, orphaned: true as const } : { status: "running" as const };
+		if (run.status === "running") return await runningOutcomeOf(run);
 		// JV-C5: a blocked (host-work UNKNOWN) run is still UNKNOWN, but its cost is bounded: known orchestration + known paid
 		// frames + the worst case of its unknown frames (goal-paid-unknown evidence). Unreadable -> null (unknown cost, stops).
 		if (run.status === "blocked") {
@@ -5213,8 +5215,8 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 	const deadlineMs = await (async () => {
 		try {
 			const plan = await campaign.readGoalCampaignPlan(store.consent.planPath);
-			return plan.cost && plan.runs > 0 ? Math.max(3_600_000, Math.ceil(3 * plan.cost.worstHours * 3_600_000 / plan.runs)) : 3_600_000;
-		} catch { return 3_600_000; }
+			return plan.cost && plan.runs > 0 ? Math.max(3_600_000, Math.ceil(3 * plan.cost.worstHours * 3_600_000 / plan.runs)) : null;
+		} catch { return null; }
 	})();
 	const liveWaits = new Map<string, { since: number; cancelAttempted: boolean }>();
 	const checkLiveRun = async (record: WorkflowRunRecord) => {
@@ -5226,7 +5228,7 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 			await controlWorkflowGoal("cancel", record, ctx, api, goalProduct, runSignal).catch(() => {
 				emit(ctx, `Campaign cancellation recorded, but stop for Goal ${runId} is unconfirmed; check Goal status.`, "warning");
 			});
-		} else if (Date.now() - wait.since > deadlineMs) {
+		} else if (deadlineMs !== null && Date.now() - wait.since > deadlineMs) {
 			emit(ctx, `Campaign ${store.campaignId}: run ${runId} is still running after ${Math.round(deadlineMs / 60_000)} min; ` +
 				"Pi cancels it and the campaign stops as UNKNOWN.", "warning");
 			await controlWorkflowGoal("cancel", record, ctx, api, goalProduct, runSignal).catch(() => undefined);
@@ -5279,18 +5281,28 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 			for (;;) {
 				// JD: the Pi session that owns this runner ended: the run is left to its own record (campaign held paused).
 				if (runSignal.aborted) throw new campaign.GoalCampaignDetachedError();
-				let record: Awaited<ReturnType<typeof refreshRun>>;
-				try { record = await refreshRun(ctx.cwd, runId); readFailures = 0; }
-				catch (error) {
-					// Run reads stay retryable as in the normal tracking; a run that stays unreadable is UNKNOWN to the campaign.
-					if (++readFailures >= 30) throw error;
+				let record: WorkflowRunRecord;
+				let outcome: Awaited<ReturnType<typeof boundedOutcomeOf>>;
+				try {
+					record = await refreshRun(ctx.cwd, runId);
+					if (record.status === "running") {
+						const running = await runningOutcomeOf(record);
+						outcome = running.status === "running" ? running : await boundUnknown(runId, running);
+					} else outcome = await boundedOutcomeOf(runId);
+					readFailures = 0;
+				} catch {
+					if (++readFailures >= 30) {
+						if (!runSignal.aborted) emit(ctx, `Campaign ${store.campaignId} held: could not read Goal ${runId}; it remains a cancellation target.`, "warning");
+						throw new campaign.GoalCampaignDetachedError("campaign runner stopped after repeated Goal observation failures");
+					}
 					await pause();
 					continue;
 				}
-				const outcome = await boundedOutcomeOf(runId);
 				if (outcome?.status !== "running") return outcome ?? { status: "unknown", requests: null, settledCostMicros: null };
-				const deadline = await checkLiveRun(record);
-				if (deadline) return deadline;
+				if (record.status === "running") {
+					const deadline = await checkLiveRun(record);
+					if (deadline) return deadline;
+				}
 				await pause();
 			}
 		},
