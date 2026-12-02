@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { chmod, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -12,7 +13,12 @@ import { CODE_TOOLS_IMAGE_ID, CODE_TOOLS_OFFLINE_BINDING, CODE_TOOLS_HELPER_SHA2
 import { codeToolsInputManifestSha256 } from '../../.tmp/unit/goal-execution-code-tools-docker.js';
 import { createOfflineCodeToolsBinding, runReleasedWorkflowGoalCodeTools } from '../../.tmp/unit/goal-execution-code-tools-frames.js';
 import { offlineCodeToolsProfileHash, sealWorkflowGoalCodeToolsPlan } from '../../.tmp/unit/goal-execution-code-tools-host.js';
-import { runWorkflowGoalCodeToolsOffline } from '../../.tmp/unit/goal-execution-code-tools-offline.js';
+import { bindOfflineCodeToolsEvidenceScope, runWorkflowGoalCodeToolsOffline } from '../../.tmp/unit/goal-execution-code-tools-offline.js';
+import { offlineCodeToolsCodec } from '../../.tmp/unit/goal-execution-code-tools-codec.js';
+import { readOfflineCodeToolsPointer } from '../../.tmp/unit/goal-execution-code-tools-settlement.js';
+import { verifyGoalPaidToolEvidence } from '../../.tmp/unit/goal-paid-tool-evidence.js';
+import { collectGoalCodeToolsAnswer } from '../../.tmp/unit/goal-code-tools-scoring.js';
+import { createGoalRequestBudget } from '../../.tmp/unit/workflow-goal-workspace-tools.js';
 import { compileScienceCodeToolsShardPlanV2, compileScienceCodeToolsShardTableV2, compileScienceShardTableV1 } from '../../.tmp/unit/goal-execution-science-shard-table.js';
 import { compileScienceRequestPlanV1 } from '../../.tmp/unit/goal-execution-science-request-plan.js';
 import { parseGoalWorkflowSpec } from '../../.tmp/unit/goal-workflow-schema.js';
@@ -48,7 +54,7 @@ const tool = (id, command) => ({ type: 'toolCall', id, name: 'sandbox_exec', arg
 const use = (...content) => ({ role: 'assistant', stopReason: 'toolUse', content });
 const sealReply = ({ id, contextSha256, frame, turn }, message, u = usage) => ({ id, contextSha256, frame, turn, status: 'known', usage: u, message });
 
-function fakeDocker(mode = 'ok', beforeExec = () => {}) {
+function fakeDocker(mode = 'ok', beforeExec = () => {}, beforeRm = () => {}) {
   const calls = [], containers = new Map();
   let n = 0;
   function spawn(_file, argv) {
@@ -86,7 +92,7 @@ function fakeDocker(mode = 'ok', beforeExec = () => {}) {
           const key = args.at(-1);
           return done(0, [...containers.values()].filter(c => key === `id=${c.id}` || key === `label=io.pi.pwf.nonce=${c.nonce}`).map(c => `${c.id}\n`).join(''));
         }
-        case 'rm': if (mode !== 'sticky') containers.delete(args[2]); return done(0);
+        case 'rm': beforeRm(); if (mode !== 'sticky') containers.delete(args[2]); return done(0);
         default: return done(1);
       }
     });
@@ -155,39 +161,50 @@ async function fixture(t, { structure = 'S0', model, dockerMode, faults = {}, us
     assertSourceCurrent: () => {}, maxBytes: 10000, requestPlan: plan, codeToolsHost: { definitionHash, imageId: CODE_TOOLS_IMAGE_ID, spec: host } });
   const { snapshotHash } = goalExecutionCapturedSnapshot(capture), planHash = goalExecutionDockerInputs(capture).commitment.codeToolsPlan.hash;
   const release = { operationId, snapshotHash, planHash };
-  const journalPath = join(root, 'fixture-journal.jsonl');
-  const events = [], turns = [], reservations = new Map(), receipts = [];
-  const evidence = { async append(event) {
-    if (faults.disk === event.type) throw new Error('synthetic disk fault');
-    const fd = await open(journalPath, 'a', 0o600);
-    try { await fd.writeFile(JSON.stringify(event) + '\n'); await fd.sync(); } finally { await fd.close(); }
-    events.push(event);
-  } };
-  const ledger = { snapshot: () => ({ limit: 80, used: used + reservations.size }), async reserve(intent) {
-    assert.equal(events.at(-1).type, 'model-intent');
-    assert.equal(events.at(-1).data.id, intent.id);
-    const hold = { id: intent.id, frame: intent.frame, turn: intent.turn, contextSha256: intent.contextSha256, reservation: `hold-${reservations.size}` };
-    assert.ok(!reservations.has(hold.id)); reservations.set(hold.id, { hold, bound: intent.boundMicros }); return hold;
-  }, async settle(hold, u, micros) {
-    assert.deepEqual(reservations.get(hold.id).hold, hold);
-    const receipt = { ...hold, usage: u, micros };
-    receipts.push(receipt);
-    return faults.receipt ? { ...receipt, id: 'mismatched' } : receipt;
-  } };
-  const docker = fakeDocker(dockerMode, () => assert.equal(events.at(-1).type, 'tool-intent'));
+  const custody = { attemptPath: join(root, 'attempt'), attemptId: 'fixture-attempt', generation: 0, policySha256: sha('fixture retention'),
+    expiresAtMs: Date.now() + 600_000 };
+  const scope = bindOfflineCodeToolsEvidenceScope(plan, { runId: 'fixture', attemptId: custody.attemptId, generation: custody.generation,
+    operationId, captureSha256: snapshotHash, consentSha256: bindingSha256, profileSha256: profileHash, imageSha256: CODE_TOOLS_IMAGE_ID.slice(7),
+    toolSchemaSha256: host.toolSha256, retention: { schema: 'goal-paid-tools-v1', maxStoreBytes: host.retention.maxBytes,
+      policySha256: custody.policySha256, expiresAtMs: custody.expiresAtMs } });
+  const evidencePath = join(custody.attemptPath, 'evidence'), rootPath = join(custody.attemptPath, 'root');
+  const turns = [], rootBudget = createGoalRequestBudget(80);
+  for (let i = 0; i < used; i++) rootBudget.reservePaidLaneFrame();
+  const entries = (dir, match) => existsSync(dir) ? readdirSync(dir).filter(n => match.test(n)).sort()
+    .map(n => JSON.parse(readFileSync(join(dir, n), 'utf8'))) : [];
+  const events = () => entries(evidencePath, /^event-/).map(e => e.event);
+  const holds = () => entries(rootPath, /^hold-/);
+  const block = (name = '.pending') => writeFileSync(join(evidencePath, name), '{}', { flag: 'wx', mode: 0o600 });
+  const docker = fakeDocker(dockerMode, () => {
+    assert.equal(events().at(-1).kind, 'tool-intent');
+    if (faults.disk === 'tool-end') block();
+  }, () => {
+    if (faults.disk === 'role-cleanup') block();
+    if (faults.disk === 'seal') block('foreign');
+  });
   const binding = createOfflineCodeToolsBinding({ planSha256: plan.planSha256, profile, spec: host }, async request => {
     const context = JSON.parse(request.wire);
     assert.equal(request.contextSha256, sha(request.wire));
-    assert.ok(reservations.has(request.id));
+    const last = events().at(-1);
+    assert.equal(last.kind, 'model-intent'); assert.equal(last.requestId, request.id);
+    assert.equal(last.context.sha256, request.contextSha256);
+    assert.ok(holds().some(hold => hold.requestId === request.id));
+    if (faults.disk === 'model-end') block();
     assert.equal(context.reasoning, 'off');
     turns.push(context);
     return model ? model(request, context) : sealReply(request, answer('{"ok":true}'));
   });
   const stateRoot = join(root, 'docker'); await mkdir(stateRoot, { mode: 0o700 });
-  const input = { capture, release, owner, binding, ledger, evidence, definition: definition.goal.authority.execution, profileHash, viewedUsed: used,
-    signal: new AbortController().signal, deadline: performance.now() + 120_000, mayStart() {}, consent: { planPath, terms, bindingSha256 },
+  const input = { capture, release, owner, binding, rootBudget, custody, definition: definition.goal.authority.execution, profileHash, viewedUsed: used,
+    signal: new AbortController().signal, deadline: performance.now() + 120_000, mayStart() {
+      if (!existsSync(join(evidencePath, 'header.json'))) return;
+      const last = events().at(-1);
+      if (faults.disk === 'model-intent' && !last || faults.disk === 'tool-intent' && last?.kind === 'model-end') block();
+    }, consent: { planPath, terms, bindingSha256 }, disclose: () => true,
     docker: { dockerPath: '/fake/docker', endpoint: 'unix:///fake/docker.sock', stateRoot, spawn: docker.spawn } };
-  return { root, raw, planPath, reviewed, definition, plan, input, events, ledger, reservations, receipts, turns, docker, journalPath,
+  return { root, raw, planPath, reviewed, definition, plan, input, events, rootBudget, holds, turns, docker, scope, rootPath, evidencePath,
+    pointer: () => readOfflineCodeToolsPointer(custody.attemptPath, scope),
+    verified: () => verifyGoalPaidToolEvidence(evidencePath, scope),
     run: (override = {}) => runWorkflowGoalCodeToolsOffline({ ...input, ...override }) };
 }
 
@@ -223,11 +240,18 @@ test('v2 table/consent/capture/release dispatch; two tools, isolated handoff, se
   assert.equal(result.final.sha256, sha('{"ok":true}'));
   assert.equal(f.docker.calls.filter(([v]) => v === 'create').length, 1);
   assert.equal(f.docker.containers.size, 0);
-  assert.equal(f.receipts.length, 4);
-  const log = (await readFile(f.journalPath, 'utf8')).trim().split('\n').map(JSON.parse);
-  assert.equal(log.at(-1).type, 'trial-terminal');
-  assert.deepEqual(log.filter(e => e.type === 'model-terminal').map(e => e.data.receipt), f.receipts);
-  assert.ok(log.find(e => e.type === 'role-cleanup' && e.data.kind === 'confirmed'));
+  assert.equal(await f.rootBudget.settledRequestCount(), 7);
+  const pointer = f.pointer(), codec = offlineCodeToolsCodec(f.plan);
+  assert.equal(pointer.receipts.length, 4);
+  assert.deepEqual(f.events().filter(e => e.kind === 'model-end').map(e => e.receipt), pointer.receipts.map(r => r.receipt));
+  assert.ok(f.events().find(e => e.kind === 'role-cleanup' && e.disposition === 'confirmed'));
+  const collected = collectGoalCodeToolsAnswer(pointer, codec);
+  assert.deepEqual([collected.status, collected.text, collected.modelTurns, collected.toolSlots], ['collected', '{"ok":true}', 4, 2]);
+  const first = join(f.rootPath, 'receipt-1.json');
+  const forged = JSON.parse(readFileSync(first, 'utf8')); forged.usage.input++;
+  const { goalJson } = await import('../../.tmp/unit/goal-json.js');
+  writeFileSync(first, goalJson(forged));
+  assert.equal(collectGoalCodeToolsAnswer(f.pointer(), codec).status, 'evidence-mismatch');
   await assert.rejects(f.run(), /NO_REPLAY/);
 });
 
@@ -261,6 +285,10 @@ for (const [mode, status, resultName] of [['ok', 'known', 'exit'], ['timeout', '
     assert.equal(out.status, status); assert.equal(out.toolSlots, 1);
     assert.equal(out.unknown, 0); assert.equal(out.heldMicros, 0); assert.equal(out.knownMicros, 33 * out.settled);
     assert.equal(out.settled, mode === 'failed' ? 1 : 2);
+    const journal = f.verified(); assert.equal(journal.kind, 'sealed');
+    if (mode === 'timeout') assert.deepEqual(journal.events.map(e => e.kind), ['model-intent', 'model-end', 'tool-intent', 'tool-end', 'role-cleanup', 'model-intent', 'model-end']);
+    if (mode === 'overflow') assert.deepEqual([journal.events[3].stdout.prefix.bytes, journal.events[3].stdout.truncated, journal.events[3].stdout.complete], [20_480, true, false]);
+    if (status === 'known') assert.equal(collectGoalCodeToolsAnswer(f.pointer(), offlineCodeToolsCodec(f.plan)).status, 'collected');
     assert.equal(out.cleanupUnconfirmed, mode === 'sticky');
     if (mode !== 'sticky') assert.equal(f.docker.containers.size, 0);
     else {
@@ -271,21 +299,23 @@ for (const [mode, status, resultName] of [['ok', 'known', 'exit'], ['timeout', '
   });
 }
 
-test('UNKNOWN is held and never retried; receipt mismatch and missing usage stop before any tool', async t => {
-  for (const fault of ['throw', 'usage', 'receipt']) {
-    const f = await fixture(t, { faults: { receipt: fault === 'receipt' }, model: r => {
+test('UNKNOWN is held in Root and never retried; transport, ACK and usage failures stop before any tool', async t => {
+  for (const fault of ['throw', 'usage', 'ack']) {
+    const f = await fixture(t, { model: r => {
       if (fault === 'throw') throw new Error('synthetic lost reply');
-      return sealReply(r, use(tool('ct', 'printf 5')), fault === 'usage' ? { input: 2 } : usage);
+      return sealReply(fault === 'ack' ? { ...r, id: 'invalid' } : r, use(tool('ct', 'printf 5')), fault === 'usage' ? { input: 2 } : usage);
     } });
     const out = await f.run();
     assert.deepEqual([out.status, out.requests, out.settled, out.unknown, out.toolSlots], ['unknown', 1, 0, 1, 0]);
-    assert.equal(out.heldMicros, [...f.reservations.values()][0].bound);
-    assert.equal(f.events.at(-2).data.disposition, 'unknown');
+    assert.equal(out.heldMicros, f.holds()[0].boundMicros);
+    assert.equal(f.events().at(-1).disposition, 'unknown');
+    assert.equal(f.verified().seal.outcome.kind, 'unknown');
+    assert.equal(await f.rootBudget.settledRequestCount(), null);
     assert.equal(f.docker.calls.filter(([v]) => v === 'create').length, 0);
   }
 });
 
-test('known format/refusal outcomes, capped output, batch denial and pre-effect/after-settle disk failures', async t => {
+test('known format/refusal outcomes, capped output and batch denial', async t => {
   for (const [message, want, cause] of [[answer('😃'.repeat(520)), 'format-failure', 'role-output-limit'],
     [answer(' '), 'format-failure', 'known-no-text'], [{ ...answer('none'), stopReason: 'length' }, 'format-failure', 'length'],
     [{ role: 'assistant', stopReason: 'refusal', content: [] }, 'provider-refusal', 'provider-refusal'],
@@ -295,13 +325,46 @@ test('known format/refusal outcomes, capped output, batch denial and pre-effect/
     assert.deepEqual([out.status, out.cause, out.settled, out.knownMicros, out.unknown, out.toolSlots], [want, cause, 1, 33, 0, 0]);
     assert.equal(f.docker.calls.some(([v]) => v === 'create'), false);
   }
-  for (const disk of ['model-intent', 'model-terminal', 'tool-intent']) {
-    const f = await fixture(t, { faults: { disk }, model: r => sealReply(r, use(tool('one', 'printf 5'))) });
-    const out = await f.run();
-    assert.equal(out.status, 'local-uncertain');
-    assert.equal(out.settled, disk === 'model-intent' ? 0 : 1); assert.equal(out.unknown, 0);
-    assert.equal(f.docker.calls.some(([v]) => v === 'create'), false);
-  }
+});
+
+test('output-cap preserves exact settled usage and a bounded response prefix', async t => {
+  const f = await fixture(t, { model: r => sealReply(r, answer('a'.repeat(3000)), { ...usage, output: 129 }) });
+  const out = await f.run(), checked = f.verified(), end = checked.events[1];
+  assert.deepEqual([out.status, out.settled, out.unknown, checked.seal.outcome.cause], ['format-failure', 1, 0, 'output-cap']);
+  assert.equal(end.usage.output, 129);
+  assert.equal(JSON.parse(readFileSync(join(f.rootPath, 'receipt-1.json'), 'utf8')).usage.output, 129);
+  assert.deepEqual([end.output.response.prefix.bytes, end.output.response.truncated, end.output.response.complete], [2048, true, false]);
+});
+
+test('post-reservation stop records not-dispatched; quarantined bytes do not enter evidence', async t => {
+  const first = await fixture(t), controller = new AbortController();
+  const stopped = await first.run({ signal: controller.signal, mayStart() { if (first.holds().length) controller.abort(); } });
+  assert.deepEqual([stopped.requests, stopped.unknown, stopped.heldMicros, first.turns.length], [1, 0, 0, 0]);
+  assert.equal(await first.rootBudget.settledRequestCount(), 4);
+  assert.equal(first.verified().seal.outcome.kind, 'not-dispatched');
+  const second = await fixture(t);
+  const isolated = await second.run({ disclose: kind => kind !== 'response' });
+  assert.deepEqual([isolated.status, isolated.settled, isolated.unknown], ['local-uncertain', 1, 0]);
+  const checked = second.verified();
+  assert.equal(checked.seal.outcome.cause, 'quarantined');
+  assert.equal(checked.events[1].output.response, null);
+});
+
+for (const [disk, eventCount, pendingEffect, turns, execs] of [
+  ['model-intent', 0, null, 0, 0], ['model-end', 1, 'model-terminal', 1, 0], ['tool-intent', 2, null, 1, 0],
+  ['tool-end', 3, 'tool-terminal', 1, 1], ['role-cleanup', 6, 'role-cleanup', 2, 1], ['seal', 7, null, 2, 1],
+]) test(`durable runner: interrupted ${disk} cannot authorize another effect or score`, async t => {
+  const f = await fixture(t, { faults: { disk }, model: r => sealReply(r, r.turn ? answer('done') : use(tool('one', 'printf 5'))) });
+  const out = await f.run();
+  assert.deepEqual([out.status, out.settled, out.unknown, f.turns.length], ['local-uncertain', turns, 0, turns]);
+  assert.equal(f.docker.calls.filter(([v]) => v === 'exec').length, execs);
+  assert.equal(f.docker.containers.size, 0);
+  if (disk === 'seal') await rm(join(f.evidencePath, 'foreign'));
+  const checked = f.verified();
+  assert.deepEqual([checked.kind, checked.eventCount, checked.pendingEffect], ['pending', eventCount, pendingEffect]);
+  assert.equal(f.pointer(), null);
+  assert.equal(await f.rootBudget.settledRequestCount(), 3 + turns);
+  await assert.rejects(f.run(), /NO_REPLAY/);
 });
 
 test('drifted release/consent, unsupported binding and insufficient Root headroom cause no model/Docker effects', async t => {
@@ -315,7 +378,7 @@ test('drifted release/consent, unsupported binding and insufficient Root headroo
       await writeFile(f.planPath, JSON.stringify(f.raw));
     }
     await assert.rejects(f.run(overrides), /(?:GOAL_CODE_TOOLS_|code-tools shard fields)/);
-    assert.equal(f.docker.calls.length, 0); assert.equal(f.turns.length, 0); assert.equal(f.reservations.size, 0);
+    assert.equal(f.docker.calls.length, 0); assert.equal(f.turns.length, 0); assert.equal(f.holds().length, 0);
   }
 });
 
@@ -330,13 +393,13 @@ test('denied args consume a slot with a fixed result; pre-send cancel leaves no 
   assert.deepEqual([denied.status, denied.toolSlots, denied.settled], ['known', 1, 2]);
   assert.equal(f.docker.calls.some(([v]) => v === 'create'), false);
   const stopped = await fixture(t), controller = new AbortController();
-  const out = await stopped.run({ signal: controller.signal, evidence: { async append(e) {
-    await stopped.input.evidence.append(e);
-    if (e.type === 'model-intent') controller.abort();
-  } } });
+  const out = await stopped.run({ signal: controller.signal, mayStart() {
+    if (stopped.events().at(-1)?.kind === 'model-intent') controller.abort();
+  } });
   assert.deepEqual([out.status, out.requests, out.settled, out.unknown], ['stopped', 0, 0, 0]);
-  assert.equal(stopped.events.at(-2).data.disposition, 'not-dispatched');
-  assert.equal(stopped.reservations.size, 0); assert.equal(stopped.turns.length, 0);
+  assert.equal(stopped.events().at(-1).disposition, 'not-dispatched');
+  assert.equal(stopped.verified().seal.outcome.kind, 'not-dispatched');
+  assert.equal(stopped.holds().length, 0); assert.equal(stopped.turns.length, 0);
 });
 
 test('v1 research capture bytes, snapshot and Goal/campaign consent golden', async t => {

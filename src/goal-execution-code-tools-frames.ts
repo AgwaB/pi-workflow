@@ -1,32 +1,19 @@
 // Host-only V2 runner. No SDK, credentials or provider transport is installed here.
-import { CODE_TOOLS_OFFLINE_BINDING, CODE_TOOLS_SLOT_MS, CODE_TOOLS_TOOL, CODE_TOOLS_TURN_MS, codeToolsPrice, codeToolsSha256,
-  type GoalCodeToolsHostSpec } from './goal-execution-code-tools-contract.js';
+import { CODE_TOOLS_OFFLINE_BINDING, CODE_TOOLS_SLOT_MS, CODE_TOOLS_TURN_MS, codeToolsPrice, type GoalCodeToolsHostSpec } from './goal-execution-code-tools-contract.js';
+import { byteLength, classify, data, exact, nat, permitted, rolePrompt, serialize, timestamp, toolReply, type Classified, type Disclosure } from './goal-execution-code-tools-codec.js';
 import { codeToolsPlanBudgetCurrent } from './goal-execution-code-tools-host.js';
 import { runSealedCodeTool, type CodeToolsDockerRole, type CodeToolsExecResult, type CodeToolsCleanup } from './goal-execution-code-tools-docker.js';
 import { goalJson } from './goal-json.js';
 import type { ScienceCodeToolsPlan } from './goal-execution-science-request-plan.js';
+import { goalPaidToolRequestId, type GoalPaidToolBlobInput, type GoalPaidToolEvent, type GoalPaidToolOutcome,
+  type GoalPaidToolPosition, type GoalPaidToolScope, type GoalPaidToolUsage, type GoalPaidToolWriter } from './goal-paid-tool-evidence.js';
+import { CodeToolsReservationRefused, type CodeToolsSettlement } from './goal-execution-code-tools-settlement.js';
+import type { GoalCodeToolsEvidencePointer } from './goal-code-tools-scoring.js';
 
-export type CodeToolsUsage = Readonly<{ input: number; output: number; cacheRead: number; cacheWrite: number }>;
-type Usage = CodeToolsUsage;
+type Usage = GoalPaidToolUsage;
+type ModelEnd = Extract<Extract<GoalPaidToolEvent, { kind: 'model-end' }>, { disposition: 'known' }>;
+type Cleanup = Extract<GoalPaidToolEvent, { kind: 'role-cleanup' }>;
 interface TurnKey { readonly id: string; readonly contextSha256: string; readonly frame: number; readonly turn: number }
-interface TurnIntent extends TurnKey { readonly bytes: number; readonly boundMicros: number }
-interface Held extends TurnKey { readonly reservation: string }
-interface PaidReceipt extends Held { readonly usage: Usage; readonly micros: number }
-export interface CodeToolsLedger {
-  snapshot(): { readonly limit: number; readonly used: number };
-  /** Exactly one Root reservation or throw. A thrown reservation is ambiguous, never retried/refunded. */
-  reserve(turn: TurnIntent): Promise<Held>;
-  /** Return the original Root receipt bound to the reservation/usage or throw. */
-  settle(hold: Held, usage: Usage, micros: number): Promise<PaidReceipt>;
-}
-export interface CodeToolsEvent {
-  readonly type: 'model-intent' | 'model-terminal' | 'model-output-rejected' | 'tool-intent' | 'tool-terminal' | 'role-cleanup' | 'role-answer' | 'trial-terminal';
-  readonly frame: number; readonly turn: number; readonly data: unknown;
-}
-export interface CodeToolsEvidencePort {
-  /** Resolve only AFTER owned durable commit. Reject on cap, disk failure or custody loss. No replay. */
-  append(event: CodeToolsEvent): Promise<void>;
-}
 export interface CodeToolsFixturePlan {
   readonly planSha256: string; readonly profile: ScienceCodeToolsPlan['profile']; readonly spec: GoalCodeToolsHostSpec;
 }
@@ -36,7 +23,6 @@ const brand: unique symbol = Symbol('offline code-tool binding');
 export interface OfflineCodeToolsBinding { readonly [brand]: true }
 const bindings = new WeakMap<OfflineCodeToolsBinding, { seal: string; model: (request: WireRequest) => Promise<FixtureWireResult> }>();
 const bindingSeal = (p: CodeToolsFixturePlan) => goalJson({ planSha256: p.planSha256, profile: p.profile, spec: p.spec });
-/** Only the detached offline composition takes this port; the native factory has no registration mechanism. */
 export function createOfflineCodeToolsBinding(p: CodeToolsFixturePlan, model: (request: WireRequest) => Promise<FixtureWireResult>): OfflineCodeToolsBinding {
   if (p.spec.binding !== CODE_TOOLS_OFFLINE_BINDING || p.profile.effort !== 'off' || typeof model !== 'function')
     throw new Error('GOAL_CODE_TOOLS_FIXTURE_BINDING_REQUIRED');
@@ -47,65 +33,10 @@ export function createOfflineCodeToolsBinding(p: CodeToolsFixturePlan, model: (r
 export function assertOfflineCodeToolsBinding(binding: OfflineCodeToolsBinding, p: CodeToolsFixturePlan): void {
   if (bindings.get(binding)?.seal !== bindingSeal(p)) throw new Error('GOAL_CODE_TOOLS_FIXTURE_BINDING_DRIFT');
 }
-
-const byteLength = (s: string) => Buffer.byteLength(s, 'utf8');
-const utf8 = (s: unknown): s is string => typeof s === 'string' && Buffer.from(s, 'utf8').toString('utf8') === s;
-const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(v));
-const exact = (v: unknown, keys: string[]): v is Record<string, unknown> => record(v) && Object.keys(v).length === keys.length && keys.every(k => Object.hasOwn(v, k));
-const nat = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 && !Object.is(n, -0);
-const callId = (s: unknown): s is string => typeof s === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(s);
 const keyMatches = (a: TurnKey, b: TurnKey) => a.id === b.id && a.contextSha256 === b.contextSha256 && a.frame === b.frame && a.turn === b.turn;
 const normalizeUsage = (v: unknown): Usage | undefined => exact(v, ['input', 'output', 'cacheRead', 'cacheWrite'])
   && nat(v.input) && nat(v.output) && nat(v.cacheRead) && nat(v.cacheWrite)
   ? { input: v.input, output: v.output, cacheRead: v.cacheRead, cacheWrite: v.cacheWrite } : undefined;
-const timestamp = (frame: number, turn: number) => frame * 100 + turn * 2 + 1;
-
-function rolePrompt(plan: ScienceCodeToolsPlan, frame: ScienceCodeToolsPlan['frames'][number], answers: Map<string, string>) {
-  const { text, sha256, bytes, placeholders } = frame.prompt;
-  if (!utf8(text) || codeToolsSha256(text) !== sha256 || byteLength(text) !== bytes) throw new Error('prompt-drift');
-  let end = text.length;
-  const tails: string[] = [];
-  // Only the compiler-added suffix is substituted, not markers embedded in the public packet or an answer.
-  for (let i = frame.handoffsFrom.length - 1; i >= 0; i--) {
-    const from = frame.handoffsFrom[i]!, marker = `{{HANDOFF:${from}}}`;
-    const label = `\n\nAnswer from ${from}:\n`, tail = label + marker, answer = answers.get(from);
-    if (placeholders?.[i] !== marker || !text.slice(end - tail.length, end).endsWith(tail) || answer === undefined) throw new Error('prompt-drift');
-    if (byteLength(answer) > plan.limits.maxHandoffBytesPerEdge) throw new Error('handoff-limit');
-    tails.unshift(label + answer); end -= tail.length;
-  }
-  const prompt = text.slice(0, end) + tails.join('');
-  if (byteLength(prompt) > plan.limits.maxInitialContextBytes) throw new Error('context-limit');
-  return { role: 'user', content: prompt, timestamp: timestamp(frame.index, 0) };
-}
-
-interface ToolReply { role: 'toolResult'; toolCallId: string; toolName: 'sandbox_exec'; isError: boolean; timestamp: number; content: { type: 'text'; text: string }[] }
-function toolReply(id: string, tick: number, result: CodeToolsExecResult, limit: number): ToolReply | undefined {
-  if (result.kind !== 'ran' && (result.kind !== 'rejected' || result.reason !== 'invalid-command')) return;
-  const make = (n: number): ToolReply => {
-    const payload = result.kind === 'ran' ? { outcome: result.outcome, exitCode: result.exitCode,
-      truncated: result.stdout.truncated || result.stderr.truncated || n < result.stdout.prefix.length + result.stderr.prefix.length,
-      stdout: result.stdout.prefix.subarray(0, Math.min(n, result.stdout.prefix.length)).toString('utf8'),
-      stderr: result.stderr.prefix.subarray(0, Math.max(0, n - result.stdout.prefix.length)).toString('utf8') } : { outcome: 'tool-denied' };
-    return { role: 'toolResult', toolCallId: id, toolName: 'sandbox_exec', timestamp: tick,
-      isError: result.kind !== 'ran' || result.outcome !== 'exit' || result.exitCode !== 0, content: [{ type: 'text', text: JSON.stringify(payload) }] };
-  };
-  let min = 0, max = result.kind === 'ran' ? result.stdout.prefix.length + result.stderr.prefix.length : 0;
-  let best: ToolReply | undefined;
-  while (min <= max) {
-    const n = Math.floor((min + max) / 2), value = make(n);
-    // Includes message punctuation, escaping, and the separator in the enclosing array.
-    if (byteLength(JSON.stringify(value)) + 1 <= limit) { best = value; min = n + 1; }
-    else max = n - 1;
-  }
-  return best;
-}
-
-function serialize(plan: ScienceCodeToolsPlan, messages: readonly unknown[], enabled: boolean) {
-  // This is the exact offline physical request representation, not a claim about a provider's wire.
-  return JSON.stringify({ model: plan.profile.model, maxTokens: plan.limits.maxOutputTokens, reasoning: 'off',
-    toolChoice: enabled ? 'auto' : 'none', ...(enabled ? { tools: [CODE_TOOLS_TOOL] } : {}), messages });
-}
-
 function timedSignal(parent: AbortSignal, deadline: number, maximum: number) {
   return AbortSignal.any([parent, AbortSignal.timeout(Math.max(1, Math.min(maximum, Math.ceil(deadline - performance.now()))))]);
 }
@@ -127,180 +58,223 @@ export interface CodeToolsSummary {
 }
 export interface CodeToolsRunnerInput {
   readonly plan: ScienceCodeToolsPlan; readonly spec: GoalCodeToolsHostSpec; readonly binding: OfflineCodeToolsBinding;
-  readonly scope: string; readonly maximumRequests: number; readonly viewedUsed: number; readonly deadline: number; readonly signal: AbortSignal;
-  readonly ledger: CodeToolsLedger; readonly evidence: CodeToolsEvidencePort;
-  /** Live grant/source/cost checks; both before intent and immediately before the corresponding effect. */
+  readonly scope: GoalPaidToolScope; readonly viewedUsed: number; readonly deadline: number; readonly signal: AbortSignal;
+  readonly ledger: CodeToolsSettlement; readonly evidence: GoalPaidToolWriter; readonly disclose: Disclosure;
   mayStart(): void | Promise<void>;
   openRole(frame: ScienceCodeToolsPlan['frames'][number]): CodeToolsDockerRole;
 }
 const consumed = new WeakSet<OfflineCodeToolsBinding>();
 
-/** Shared released-v2 dispatch branch. No fallback to v1 or implicit SDK port. */
+/** No fallback to v1 or implicit SDK port. The detached composition owns the writer lifetime. */
 export async function runReleasedWorkflowGoalCodeTools(plan: ScienceCodeToolsPlan, port?: Omit<CodeToolsRunnerInput, 'plan'>) {
   if (!port) throw new Error('GOAL_CODE_TOOLS_NO_QUALIFIED_INSTALLED_BINDING');
   return runWorkflowGoalPaidCodeToolFrames({ ...port, plan });
 }
 
 export async function runWorkflowGoalPaidCodeToolFrames(input: CodeToolsRunnerInput): Promise<CodeToolsSummary> {
-  const { plan, binding, ledger, spec, evidence } = input, l = plan.limits, price = codeToolsPrice(plan, plan.structure, spec);
+  const { plan, binding, ledger, spec, evidence, scope } = input, l = plan.limits, price = codeToolsPrice(plan, plan.structure, spec);
   assertOfflineCodeToolsBinding(binding, { planSha256: plan.planSha256, profile: plan.profile, spec });
   if (consumed.has(binding)) throw new Error('GOAL_CODE_TOOLS_NO_REPLAY');
   consumed.add(binding);
   const model = bindings.get(binding)!.model, initial = ledger.snapshot();
   codeToolsPlanBudgetCurrent(plan, initial.used, initial.limit);
-  if (input.viewedUsed !== initial.used || input.maximumRequests < plan.totals.maxModelTurns)
-    throw new Error('GOAL_CODE_TOOLS_ROOT_DRIFT');
+  if (input.viewedUsed !== initial.used || scope.planSha256 !== plan.planSha256) throw new Error('GOAL_CODE_TOOLS_ROOT_OR_SCOPE_DRIFT');
   let requests = 0, settled = 0, unknown = 0, toolSlots = 0, knownMicros = 0, heldMicros = 0;
-  let frameIndex = 0, turn = 0, pending: 'model' | 'tool' | null = null;
-  let status: Status = 'known', cause: string | null = null, final: CodeToolsSummary['final'] = null;
-  let cleanupUnconfirmed = false, evidenceBytes = 0;
-  const answers = new Map<string, string>(), ids = new Set<string>();
-  const append = async (type: CodeToolsEvent['type'], data: unknown) => {
-    const event = { type, frame: frameIndex, turn, data };
-    // This bounds the event payload, not the host journal overhead, which the evidence port must cap independently.
-    evidenceBytes += byteLength(JSON.stringify(event)) + 1;
-    if (evidenceBytes > spec.retention.maxBytes) throw new Error('evidence-cap');
-    await evidence.append(event);
+  let status: Status = 'known', cause: string | null = null;
+  const terminal: { final: GoalCodeToolsEvidencePointer['final'] } = { final: null };
+  let outcome: GoalPaidToolOutcome = { kind: 'complete' }, cleanupUnconfirmed = false, poisoned = false;
+  const answers = new Map<string, string>(), ids = new Set<string>(), blobs = new Set<string>(), cleanupRecords: Cleanup[] = [];
+  const append = (event: GoalPaidToolEvent, ...payloads: (GoalPaidToolBlobInput | undefined)[]) => {
+    if (poisoned) throw new Error('GOAL_CODE_TOOLS_EVIDENCE_POISONED');
+    const fresh = new Map<string, GoalPaidToolBlobInput>();
+    for (const p of payloads) if (p && !blobs.has(p.ref.sha256)) fresh.set(p.ref.sha256, p);
+    try { evidence.append(event, [...fresh.values()]); }
+    catch (error) { poisoned = true; throw error; }
+    for (const sha of fresh.keys()) blobs.add(sha);
   };
-  const stop = (s: Status, c: string): false => { status = s; cause = c; return false; };
+  const stop = (s: Status, c: string, o: GoalPaidToolOutcome): false => { status = s; cause = c; outcome = o; return false; };
+  const local = (c: string, why: Extract<GoalPaidToolOutcome, { kind: 'uncertain' }>['cause'] = 'local-effect') =>
+    stop('local-uncertain', c, { kind: 'uncertain', cause: why });
+  const cancelled = () => input.signal.aborted || performance.now() >= input.deadline;
   const check = async () => {
-    if (input.signal.aborted || performance.now() >= input.deadline) return stop(requests ? 'known-partial' : 'stopped', 'cancelled-or-deadline');
+    if (cancelled()) return stop(requests ? 'known-partial' : 'stopped', 'cancelled-or-deadline', { kind: 'stopped', cause: 'deadline' });
     try { await input.mayStart(); }
-    catch { return stop(requests ? 'known-partial' : 'not-dispatched', 'grant-or-source-not-current'); }
-    if (input.signal.aborted || performance.now() >= input.deadline) return stop(requests ? 'known-partial' : 'stopped', 'cancelled-or-deadline');
+    catch { return stop(requests ? 'known-partial' : 'stopped', 'grant-or-source-not-current', { kind: 'stopped', cause: 'grant' }); }
+    if (cancelled()) return stop(requests ? 'known-partial' : 'stopped', 'cancelled-or-deadline', { kind: 'stopped', cause: 'deadline' });
     const snap = ledger.snapshot();
+    try { ledger.assertStable(); }
+    catch { return stop('infrastructure-failure', 'root-ledger-drift', { kind: 'uncertain', cause: 'local-effect' }); }
     return snap.limit === initial.limit && snap.used === initial.used + requests && snap.used + plan.budgetCheck.headroom <= snap.limit
-      || stop('infrastructure-failure', 'root-ledger-drift');
+      || stop('infrastructure-failure', 'root-ledger-drift', { kind: 'uncertain', cause: 'local-effect' });
   };
-  const abandon = async (kind: 'model-terminal' | 'tool-terminal') => append(kind, { disposition: 'not-dispatched', cause });
+
   async function role(frame: ScienceCodeToolsPlan['frames'][number]) {
     let first: unknown;
     try { first = rolePrompt(plan, frame, answers); }
     catch (err) {
       const c = (err as Error).message;
-      return stop(c === 'prompt-drift' ? 'infrastructure-failure' : 'format-failure', c);
+      return c === 'prompt-drift' ? local('prompt-drift', 'input-drift')
+        : stop('format-failure', c, { kind: 'format-failure', cause: c === 'handoff-limit' ? 'handoff-cap' : 'context-cap' });
     }
     const history = [first];
-    let slot = 0, roleClosed = false;
+    let closed = false, nonceRecorded = false;
     let sandbox: CodeToolsDockerRole | undefined;
+    const close = async () => {
+      if (!sandbox || closed) return !cleanupUnconfirmed;
+      closed = true;
+      let proof: CodeToolsCleanup | undefined;
+      try { proof = await sandbox.close(); } catch { /* no proof */ }
+      const matches = proof && proof.nonce === sandbox.nonce && proof.actor === frame.role && proof.trialId === plan.trialId;
+      const disposition = matches && proof?.kind === 'confirmed' ? 'confirmed' : 'uncertain';
+      if (disposition === 'uncertain') {
+        cleanupUnconfirmed = true;
+        if (status !== 'unknown') local('tool-cleanup-unconfirmed', 'cleanup');
+      }
+      if (nonceRecorded) {
+        const event = { kind: 'role-cleanup', frame: frame.index, role: frame.role, nonce: sandbox.nonce,
+          containerId: matches ? proof?.containerId ?? null : null, disposition } as const;
+        cleanupRecords.push(event); // from the broker, not the journal
+        if (!poisoned) append(event);
+      }
+      return disposition === 'confirmed';
+    };
     try {
-      for (turn = 0; turn < frame.maxModelTurns; turn++) {
+      for (let turn = 0; turn < frame.maxModelTurns; turn++) {
         if (!await check()) return false;
-        const tools = slot < frame.toolSlots && !roleClosed;
-        const wire = serialize(plan, history, tools), bytes = byteLength(wire), reserve = l.framingReserveBytes;
-        if (bytes + reserve > l.maxContextBytes || bytes + reserve > l.maxContextTokens)
-          return stop(turn === 0 && !frame.handoffsFrom.length ? 'infrastructure-failure' : 'format-failure', 'context-limit');
-        if (requests >= input.maximumRequests || requests >= plan.totals.maxModelTurns || initial.used + requests + 1 + plan.budgetCheck.headroom > initial.limit)
-          return stop('infrastructure-failure', 'root-ledger-cap');
-        const key = { id: `ct-${codeToolsSha256(JSON.stringify([input.scope, plan.planSha256, frame.index, turn]))}`, contextSha256: codeToolsSha256(wire), frame: frame.index, turn };
-        const intent = { ...key, bytes, boundMicros: price.turnWorstMicros };
-        await append('model-intent', { ...intent, wire });
-        if (!await check()) { await abandon('model-terminal'); return false; }
-        pending = 'model'; requests++; heldMicros += price.turnWorstMicros;
-        const hold = await ledger.reserve(intent);
-        if (!keyMatches(hold, key) || !callId(hold.reservation)) throw new Error('reservation-mismatch');
-        const after = ledger.snapshot();
-        if (after.limit !== initial.limit || after.used !== initial.used + requests || !await check()) throw new Error('post-reservation-stop');
-        const signal = timedSignal(input.signal, input.deadline, CODE_TOOLS_TURN_MS);
-        const reply = await abortable(signal, () => model({ ...key, wire, signal }));
-        const usage = normalizeUsage(reply?.usage);
-        if (!reply || !keyMatches(reply, key) || reply.status !== 'known' || !usage) throw new Error('wire-unknown');
-        const inTokens = usage.input + usage.cacheRead + usage.cacheWrite;
-        const micros = Math.ceil((inTokens * price.inputNanoUsd + usage.output * price.outputNanoUsd) / 1000);
-        if (!nat(inTokens) || !nat(micros) || inTokens > l.maxContextTokens || usage.output > l.maxOutputTokens) throw new Error('usage-unqualified');
-        const receipt = await ledger.settle(hold, usage, micros);
-        if (!keyMatches(receipt, key) || receipt.reservation !== hold.reservation || receipt.micros !== micros ||
-          goalJson(normalizeUsage(receipt.usage) ?? null) !== goalJson(usage)) throw new Error('receipt-mismatch');
-        pending = null; settled++; heldMicros -= price.turnWorstMicros; knownMicros += micros;
-        // Settle before interpreting untrusted message fields. Never store/echo unknown provider/private fields.
-        await append('model-terminal', { disposition: 'known', receipt });
-        const msg = reply.message;
-        if (!exact(msg, ['role', 'stopReason', 'content']) || msg.role !== 'assistant' || !Array.isArray(msg.content))
-          return stop('format-failure', 'assistant-envelope');
-        if (msg.stopReason === 'refusal' && msg.content.length === 0) return stop('provider-refusal', 'provider-refusal');
-        if (msg.stopReason === 'length') return stop('format-failure', 'length');
-        const texts: string[] = [], calls: Record<string, unknown>[] = [];
-        // Stop early on oversized or unsupported terminal blocks. This binding does not round trip thinking.
-        if (msg.content.length > 256) return stop('format-failure', 'assistant-envelope');
-        let textBytes = 0;
-        for (const b of msg.content) {
-          if (exact(b, ['type', 'text']) && b.type === 'text' && utf8(b.text)) {
-            textBytes += byteLength(b.text);
-            if (textBytes > l.maxRoleOutputBytes) return stop('format-failure', 'role-output-limit');
-            texts.push(b.text);
-          } else if (exact(b, ['type', 'id', 'name', 'arguments']) && b.type === 'toolCall') calls.push(b);
-          else return stop('format-failure', 'assistant-envelope');
+        const toolsEnabled = turn < frame.toolSlots && !closed;
+        const wire = serialize(plan, history, toolsEnabled), reserve = l.framingReserveBytes;
+        if (byteLength(wire) + reserve > l.maxContextBytes || byteLength(wire) + reserve > l.maxContextTokens)
+          return stop('format-failure', 'context-limit', { kind: 'format-failure', cause: 'context-cap' });
+        if (!permitted(input.disclose, 'context', Buffer.from(wire))) return local('context-quarantined', 'quarantined');
+        if (requests >= plan.totals.maxModelTurns || initial.used + requests + 1 + plan.budgetCheck.headroom > initial.limit)
+          return local('root-ledger-cap');
+        const context = data(wire), position: GoalPaidToolPosition = { frame: frame.index, role: frame.role, turn, requestId: goalPaidToolRequestId(scope, frame.index, turn) };
+        const key = { id: position.requestId, contextSha256: context.ref.sha256, frame: position.frame, turn };
+        append({ kind: 'model-intent', ...position, context: context.ref, toolsEnabled }, context);
+        const abandon = () => {
+          append({ kind: 'model-end', ...position, disposition: 'not-dispatched', cause: cancelled() ? 'deadline' : 'pre-send' });
+          outcome = { kind: 'not-dispatched' };
+          return false;
+        };
+        if (!await check()) return abandon();
+        const markUnknown = async (why: 'reservation' | 'transport' | 'ack' | 'usage') => {
+          unknown++; stop('unknown', 'model-reservation-or-settlement-unconfirmed', { kind: 'unknown' });
+          let receipt: GoalPaidToolBlobInput | undefined;
+          try { receipt = await ledger.unknown(); } catch { /* unresolved hold remains fenced */ }
+          append({ kind: 'model-end', ...position, disposition: 'unknown', cause: why, receipt: receipt?.ref ?? null }, receipt);
+          return false;
+        };
+        let hold;
+        try { hold = await ledger.reserve({ ...position, contextSha256: key.contextSha256, boundMicros: price.turnWorstMicros }); }
+        catch (error) {
+          if (error instanceof CodeToolsReservationRefused) {
+            stop(requests ? 'known-partial' : 'not-dispatched', 'root-reservation-refused', { kind: 'not-dispatched' });
+            return abandon();
+          }
+          if (ledger.snapshot().used === initial.used + requests + 1) { requests++; heldMicros += price.turnWorstMicros; }
+          return await markUnknown('reservation');
         }
-        if (msg.stopReason === 'stop' && calls.length === 0) {
-          const text = texts.join('');
-          if (!text.trim()) return stop('format-failure', 'known-no-text');
-          const proof = { sha256: codeToolsSha256(text), bytes: byteLength(text) };
-          await append('role-answer', { ...proof, text });
-          answers.set(frame.role, text);
-          if (frame.role === plan.finalRole) final = proof;
+        requests++; heldMicros += price.turnWorstMicros;
+        if (!await check()) {
+          await ledger.notDispatched(hold);
+          heldMicros -= price.turnWorstMicros;
+          return abandon();
+        }
+        let reply: FixtureWireResult;
+        try {
+          const signal = timedSignal(input.signal, input.deadline, CODE_TOOLS_TURN_MS);
+          reply = await abortable(signal, () => model({ ...key, wire, signal }));
+        } catch { return await markUnknown('transport'); }
+        if (!reply || !keyMatches(reply, key) || reply.status !== 'known') return await markUnknown('ack');
+        const usage = normalizeUsage(reply.usage);
+        if (!usage) return await markUnknown('usage');
+        const inTokens = BigInt(usage.input) + BigInt(usage.cacheRead) + BigInt(usage.cacheWrite);
+        const total = (inTokens * BigInt(price.inputNanoUsd) + BigInt(usage.output) * BigInt(price.outputNanoUsd) + 999n) / 1000n;
+        const micros = total <= BigInt(Number.MAX_SAFE_INTEGER - knownMicros) ? Number(total) : null;
+        let classified: Classified;
+        try { classified = classify(reply.message, timestamp(frame.index, turn) + 1, toolsEnabled, ids, l,
+          micros === null || inTokens > BigInt(l.maxContextTokens) || usage.output > l.maxOutputTokens, input.disclose); }
+        catch { classified = { kind: 'format-failure', stopReason: 'other', format: 'tool-envelope', cause: 'assistant-envelope', response: null }; }
+        const text = classified.kind === 'text' ? data(classified.text) : undefined;
+        const assistant = classified.kind === 'tool-call' ? data(classified.assistant) : undefined;
+        const args = classified.kind === 'tool-call' ? data(classified.arguments) : undefined;
+        const raw = classified.kind === 'format-failure' ? classified.response : null;
+        const prefix = raw ? data(raw.subarray(0, l.maxRoleOutputBytes)) : undefined;
+        const output: ModelEnd['output'] = classified.kind === 'text' ? { kind: 'text', text: text!.ref }
+          : classified.kind === 'tool-call' ? { kind: 'tool-call', callId: classified.id, assistant: assistant!.ref, arguments: args!.ref }
+          : classified.kind === 'provider-refusal' ? { kind: 'provider-refusal' } : { kind: 'format-failure', cause: classified.format,
+            response: prefix && raw ? { prefix: prefix.ref, observedBytesAtLeast: raw.length, truncated: raw.length > prefix.ref.bytes, complete: raw.length === prefix.ref.bytes } : null };
+        const receipt = await ledger.settle(hold, usage, micros, { response: (text ?? assistant ?? prefix)?.ref ?? null,
+          stopReason: classified.stopReason, callId: classified.kind === 'tool-call' ? classified.id : null });
+        settled++; heldMicros -= price.turnWorstMicros; knownMicros += micros ?? 0;
+        append({ kind: 'model-end', ...position, disposition: 'known', contextSha256: key.contextSha256, usage,
+          stopReason: classified.stopReason, receipt: receipt.ref, output }, receipt, text, assistant, args, prefix);
+        if (classified.kind === 'format-failure') return classified.cause === 'response-quarantined'
+          ? local('response-quarantined', 'quarantined')
+          : stop('format-failure', classified.cause, { kind: 'format-failure', cause: classified.format });
+        if (classified.kind === 'provider-refusal') return stop('provider-refusal', 'provider-refusal', { kind: 'provider-refusal' });
+        if (classified.kind === 'text') {
+          answers.set(frame.role, classified.text);
+          if (frame.role === plan.finalRole) terminal.final = { ...position, text: text!.ref };
           return true;
         }
-        if (calls.length > 1) {
-          await append('model-output-rejected', { cause: 'tool-batch', callIds: calls.map(c => callId(c.id) ? c.id : null) });
-          return stop('format-failure', 'tool-batch');
-        }
-        if (msg.stopReason !== 'toolUse' || calls.length !== 1) return stop('format-failure', 'tool-envelope');
-        if (!tools) return stop('format-failure', 'tools-disabled');
-        const call = calls[0]!, id = call.id;
-        if (call.name !== 'sandbox_exec' || !callId(id) || ids.has(id)) return stop('format-failure', 'tool-envelope');
-        // Exact command args, or a single fixed denial. Never serialize arbitrary invalid nested model data.
-        const args = call.arguments;
-        const command = exact(args, ['command']) && utf8(args.command) && !args.command.includes('\0') && byteLength(args.command) <= 65_536 ? args.command : undefined;
-        const assistant = { role: 'assistant', stopReason: 'toolUse', timestamp: timestamp(frame.index, turn) + 1,
-          content: msg.content.map(b => b === call ? { type: 'toolCall', id, name: 'sandbox_exec', arguments: command === undefined ? {} : { command } }
-            : { type: 'text', text: b.text }) };
-        if (byteLength(JSON.stringify(assistant)) + 1 > l.maxAssistantToolBytes) return stop('format-failure', 'assistant-tool-limit');
-        if (toolSlots >= plan.totals.toolSlots) return stop('format-failure', 'tool-slot-limit');
         if (!await check()) return false;
-        slot++; toolSlots++; ids.add(id);
-        await append('tool-intent', { id, slot, command: command ?? null, assistant, requestId: key.id });
-        if (!await check()) { await abandon('tool-terminal'); return false; }
-        pending = 'tool';
-        let result: CodeToolsExecResult;
-        if (command === undefined) result = { kind: 'rejected', reason: 'invalid-command' };
-        else {
-          sandbox ??= input.openRole(frame);
-          result = await runSealedCodeTool(sandbox, command, timedSignal(input.signal, input.deadline, CODE_TOOLS_SLOT_MS));
+        if (toolSlots >= plan.totals.toolSlots) return local('tool-slot-limit');
+        sandbox ??= input.openRole(frame); // allocation is only in-memory
+        const slot = { ...position, slot: turn, callId: classified.id };
+        const command = classified.command === undefined ? undefined : data(classified.command);
+        append({ kind: 'tool-intent', ...slot, arguments: args!.ref, command: command?.ref ?? null, nonce: sandbox.nonce }, command);
+        nonceRecorded = true; toolSlots++; ids.add(classified.id);
+        if (!await check()) {
+          append({ kind: 'tool-end', ...slot, disposition: 'not-dispatched', cause: cancelled() ? 'deadline' : 'grant' });
+          return false;
         }
-        if (result.kind === 'ran' && result.cleanup !== 'role-open') roleClosed = true;
-        const tool = toolReply(id, timestamp(frame.index, turn) + 2, result, l.maxToolResultBytes);
-        await append('tool-terminal', { id, slot, result, tool: tool ?? null });
-        pending = null;
-        if (result.kind === 'uncertain') return stop('local-uncertain', 'tool-cleanup-unconfirmed');
-        if (result.kind === 'failed') return result.reason === 'cancelled' && (input.signal.aborted || performance.now() >= input.deadline)
-          ? stop('known-partial', 'cancelled-or-deadline') : stop('infrastructure-failure', `tool-${result.reason}`);
-        if (!tool) return stop(result.kind === 'ran' || result.reason === 'invalid-command' ? 'format-failure' : 'infrastructure-failure', 'tool-result-limit-or-rejection');
-        history.push(assistant, tool);
+        const before = performance.now();
+        const result: CodeToolsExecResult = classified.command === undefined ? { kind: 'rejected', reason: 'invalid-command' }
+          : await runSealedCodeTool(sandbox, classified.command, timedSignal(input.signal, input.deadline, CODE_TOOLS_SLOT_MS));
+        const elapsedMs = Math.max(0, Math.ceil(performance.now() - before));
+        if (result.kind === 'failed' || result.kind === 'uncertain') {
+          append({ kind: 'tool-end', ...slot, disposition: result.kind, cause: result.reason });
+          if (result.kind === 'uncertain') return local('tool-cleanup-unconfirmed', 'cleanup');
+          return stop('infrastructure-failure', `tool-${result.reason}`, { kind: 'uncertain', cause: result.reason === 'input-drift' ? 'input-drift' : 'local-effect' });
+        }
+        if (result.kind === 'rejected' && result.reason !== 'invalid-command') {
+          append({ kind: 'tool-end', ...slot, disposition: 'failed', cause: 'broker-uncertain' });
+          return stop('infrastructure-failure', 'tool-broker-contract', { kind: 'uncertain', cause: 'local-effect' });
+        }
+        if (result.kind === 'ran' && (!permitted(input.disclose, 'tool-output', result.stdout.prefix) || !permitted(input.disclose, 'tool-output', result.stderr.prefix))) {
+          append({ kind: 'tool-end', ...slot, disposition: 'uncertain', cause: 'exec-unconfirmed' });
+          return local('tool-output-quarantined', 'quarantined');
+        }
+        const tool = toolReply(slot.callId, timestamp(frame.index, turn) + 2, result, l.maxToolResultBytes), toolBytes = tool ? data(JSON.stringify(tool)) : undefined;
+        if (result.kind === 'ran') {
+          const stdout = data(result.stdout.prefix), stderr = data(result.stderr.prefix);
+          const proof = (p: typeof stdout, s: typeof result.stdout) => ({ prefix: p.ref, observedBytesAtLeast: s.observedBytesAtLeast,
+            truncated: s.truncated, complete: s.sha256 === p.ref.sha256 });
+          append({ kind: 'tool-end', ...slot, disposition: 'ran', outcome: result.outcome, exitCode: result.exitCode, signal: null, elapsedMs,
+            stdout: proof(stdout, result.stdout), stderr: proof(stderr, result.stderr), result: toolBytes?.ref ?? null }, stdout, stderr, toolBytes);
+          if (result.outcome !== 'exit' && !await close()) return false;
+        } else {
+          append({ kind: 'tool-end', ...slot, disposition: 'rejected', cause: 'invalid-command', result: toolBytes?.ref ?? null }, toolBytes);
+        }
+        if (!tool) return local('tool-result-limit');
+        history.push(JSON.parse(classified.assistant), tool);
       }
-      return stop('format-failure', 'model-turn-limit');
-    } finally {
-      if (sandbox) {
-        let cleanup: CodeToolsCleanup | undefined;
-        try { cleanup = await sandbox.close(); } catch { /* not confirmed */ }
-        if (cleanup?.kind !== 'confirmed') { cleanupUnconfirmed = true; stop('local-uncertain', 'tool-cleanup-unconfirmed'); }
-        await append('role-cleanup', cleanup ?? { kind: 'uncertain' });
-      }
-    }
+      return local('model-turn-limit');
+    } finally { await close(); }
   }
   try {
-    for (const frame of plan.frames) {
-      frameIndex = frame.index; turn = 0;
-      if (!await role(frame) || status !== 'known') break;
-    }
+    for (const frame of plan.frames) if (!await role(frame) || status !== 'known') break;
   } catch {
-    if ((pending as string | null) === 'model') {
-      unknown++; stop('unknown', 'model-reservation-or-settlement-unconfirmed');
-      try { await append('model-terminal', { disposition: 'unknown', cause, heldMicros }); } catch { /* intent remains; never retry */ }
-    } else if (status !== ('local-uncertain' as Status)) stop('local-uncertain', 'local-effect-or-evidence-unconfirmed');
+    if (status !== ('unknown' as Status)) local('local-effect-or-evidence-unconfirmed', poisoned ? 'evidence-io' : 'local-effect');
   }
-  const summary = (): CodeToolsSummary => Object.freeze({ schema: 'goal-paid-code-tools-summary-v1', planSha256: plan.planSha256,
-    status, cause, requests, settled, unknown, toolSlots, knownMicros, heldMicros, cleanupUnconfirmed, final: status === 'known' ? final : null });
-  try { await append('trial-terminal', summary()); }
-  catch { if (status !== ('unknown' as Status)) stop('local-uncertain', 'terminal-evidence-unconfirmed'); }
-  return summary();
+  let sealSha256: string | null = null;
+  if (!poisoned) {
+    try { sealSha256 = evidence.seal(outcome).sha256; }
+    catch { if (status !== ('unknown' as Status)) local('terminal-evidence-unconfirmed', 'evidence-io'); }
+  }
+  try { await ledger.finish(sealSha256, outcome.kind === 'complete' && sealSha256 ? terminal.final : null, cleanupRecords); }
+  catch { if (status !== ('unknown' as Status)) local('root-publication-unconfirmed'); }
+  return Object.freeze({ schema: 'goal-paid-code-tools-summary-v1', planSha256: plan.planSha256, status, cause, requests, settled, unknown,
+    toolSlots, knownMicros, heldMicros, cleanupUnconfirmed, final: status === ('known' as Status) ? terminal.final?.text ?? null : null });
 }

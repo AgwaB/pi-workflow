@@ -45,7 +45,9 @@ verifyGoalPaidToolEvidence(path: string, scope: GoalPaidToolScope, expectedSeal?
 
 SHA 체인은 내용 무결성이지 서명이 아니다. 마지막 이벤트/미봉인 디렉터리의 삭제와 미기록 crash는 suffix 증거 없이 구별할 수 없다. 점수에는 독립 seal pointer, 원장과 일치하는 usage/receipt/response, 정확한 context 및 cleanup proof가 모두 필요하다.
 
-## 4. 오프라인 07h 연결 (별도 custody, 아직 실행기 미연결)
+## 4. 오프라인 07h 연결 (별도 custody, 가짜 모델 전용 runner 연결)
+
+오프라인 host는 새 `attemptPath` 아래 `evidence/`와 `root/`를 분리한다. `root/`는 기존 Goal Root 카운터를 사용하는 오프라인 예약, 원본 고정 영수증, 브로커 정리 관측 및 독립 seal/final 포인터를 보관한다. `readOfflineCodeToolsPointer`는 독립 검증한 scope와 이 Root 기록에서만 포인터를 구성한다. `offlineCodeToolsCodec`은 고정 합성 wire를 재생성하여 비교한다(모델이나 명령 재실행 없음). `collectGoalCodeToolsAnswer`까지 연결되어 있으며 실제 채점 실행기는 열지 않는다.
 
 ```ts
 // src/goal-code-tools-scoring.ts
