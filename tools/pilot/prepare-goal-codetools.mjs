@@ -22,8 +22,10 @@ const checkout = realpathSync(fileURLToPath(new URL('../../', import.meta.url)))
 // (~/goal-code-pilot-02) is likewise consumed: its run 1 stopped before the Goal started (execution route refused R; $0), and so is
 // table 03 (~/goal-code-pilot-03: the campaign confirm refused the preview's reference manifest; $0). Table 04 (~/goal-code-pilot-04)
 // started: its run 1 ended UNKNOWN at turn 0 (the runner required exactly one payload body; the sign-in extension rebuilds it
-// per fallback account), Opus Goal work ~$0.34 plus one Sonnet call held at the conservative bound.
-export const PILOT_WORKSPACE = join(homedir(), 'goal-code-pilot-05');
+// per fallback account), Opus Goal work ~$0.34 plus one Sonnet call held at the conservative bound. Table 05 (~/goal-code-pilot-05)
+// ran one full trial (31 turns, 30 tools, ~$0.58 Sonnet) that ended format-failure (no final-answer notice) and the Goal stayed
+// unknown (verifier reference copy timed out).
+export const PILOT_WORKSPACE = join(homedir(), 'goal-code-pilot-06');
 const R = '/Users/toby/pi/pi-workflow-analyze/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1';
 const PINNED = Object.freeze({
   [`${R}/runtime/inputs/packet-B30.json`]: '6f3d2e535032962d98c7e8f2ba640b4150ceffb697d78e462105a339c8133b2d',
@@ -36,8 +38,8 @@ const canonical = v => Array.isArray(v) ? `[${v.map(canonical).join(',')}]` : v 
 const fail = message => { throw new Error(message); };
 
 // ---- Sealed table parameters (owner-approved pilot: 07h, sonnet-5-5 high, S0, 2 reps, B30)
-export const TABLE_ID = 'code-pilot-07h-05';
-export const APPROVAL_ID = 'code-pilot-07h-05:parent-approved-20261202';
+export const TABLE_ID = 'code-pilot-07h-06';
+export const APPROVAL_ID = 'code-pilot-07h-06:parent-approved-20261202';
 export const PROFILE = Object.freeze({ id: 'sonnet55-high', provider: 'anthropic', model: 'claude-sonnet-5-5', effort: 'high' });
 // Evidence-form bytes (hidden thinking replays are digests): 16 KiB prompt + 16 KiB framing + 30 x (10 KiB call + 6 KiB result) = 512 KiB.
 export const LIMITS = Object.freeze({ maxContextBytes: 524288, maxInitialContextBytes: 16384, maxContextTokens: 524288,
