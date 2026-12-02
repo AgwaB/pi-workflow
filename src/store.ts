@@ -121,6 +121,7 @@ type RunLeaseTestHooks = {
 	onBeforeAtomicRename?: (context: { file: string }) => void | Promise<void>;
 	onAfterStopIntentWrite?: (context: { file: string }) => void | Promise<void>;
 	onBeforeExclusiveLink?: (context: { file: string }) => void | Promise<void>;
+	onExclusiveLinkReady?: (context: { file: string }) => void | Promise<void>;
 	onAfterExclusiveLink?: (context: { file: string }) => void | Promise<void>;
 	onAfterAtomicRename?: (context: {
 		file: string;
@@ -1079,7 +1080,7 @@ export async function writeJsonAtomic(
 	file: string,
 	value: unknown,
 	abortSignal?: AbortSignal,
-	commitFence?: () => void | Promise<void>,
+	commitFence?: (finalCheck: boolean) => void | Promise<void>,
 ): Promise<void> {
 	const lease = runLeaseContext.getStore();
 	const activeAbortSignal = abortSignal ?? lease?.abortSignal;
@@ -1105,10 +1106,10 @@ export async function writeJsonAtomic(
 		}
 		assertLeaseNotAborted(activeAbortSignal);
 		await assertLeaseContextOwnership(lease);
-		await commitFence?.();
+		await commitFence?.(false);
 		await runLeaseTestHooks.onBeforeAtomicRename?.({ file });
 		await assertLeaseContextOwnership(lease);
-		await commitFence?.();
+		await commitFence?.(true);
 		assertLeaseNotAborted(activeAbortSignal);
 		await rename(temp, file);
 		temporaryCreated = false;
@@ -1182,6 +1183,7 @@ export async function writeJsonExclusive(
 		try {
 			// link(2) is the commit: it atomically creates this epoch's immutable
 			// receipt and can never replace a receipt committed by another owner.
+			if (runLeaseTestHooks.onExclusiveLinkReady) await runLeaseTestHooks.onExclusiveLinkReady({ file });
 			await link(temp, file);
 			await runLeaseTestHooks.onAfterExclusiveLink?.({ file });
 			return true;
@@ -2286,7 +2288,7 @@ export async function writeRunRecord(
 	run: WorkflowRunRecord,
 	abortSignal?: AbortSignal,
 	authorityFence?: () => void,
-	beforeFirstPublication?: () => Promise<void>,
+	beforeFirstPublication?: (finalCheck: boolean) => Promise<void>,
 ): Promise<void> {
 	await assertActiveRunLease(cwd, run.runId, abortSignal);
 	assertLeaseNotAborted(abortSignal);
@@ -2436,13 +2438,13 @@ export async function writeRunRecord(
 			}
 			await topology.assertOwner();
 			await assertActiveRunLease(cwd, run.runId, abortSignal);
-			await writeJsonAtomic(runFile, run, abortSignal, async () => {
+			await writeJsonAtomic(runFile, run, abortSignal, async (finalCheck) => {
 				await assertPublishedRunCurrent();
 				await topology.assertOwner();
 				authorityFence?.();
 				if (beforeFirstPublication) {
 					if (observedPublication) throw new Error("Workflow run already published");
-					await beforeFirstPublication();
+					await beforeFirstPublication(finalCheck);
 				}
 			});
 		} finally {

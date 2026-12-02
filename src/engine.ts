@@ -1508,7 +1508,7 @@ export interface WorkflowRunOptions {
 	/** Cold recovery of an interrupted root Goal run, shown at this run's consent. */
 	goalRecovery?: WorkflowGoalRecoveryPlan;
 	/** Recheck source ownership and KI veto before publishing an ordinary recovery. */
-	beforeGoalRecoveryPublication?: () => Promise<void>;
+	beforeGoalRecoveryPublication?: (successorRunId?: string) => Promise<void>;
 }
 
 export interface WorkflowScheduleOptions {
@@ -1997,8 +1997,10 @@ async function runLoadedWorkflowSpecInNativeHostScope(
 			}
 			options.launchSignal?.throwIfAborted();
 			const fence = options.beforeGoalRecoveryPublication;
-			await writeRunRecord(cwd, run, leaseSignal, undefined, fence && (async () => {
-				await fence();
+			await writeRunRecord(cwd, run, leaseSignal, undefined, fence && (async (finalCheck) => {
+				// The last check, after all staging, commits the recovery route CAS.
+				options.launchSignal?.throwIfAborted();
+				await fence(finalCheck ? run.runId : undefined);
 				options.launchSignal?.throwIfAborted();
 			}));
 			const persisted = await readRunRecord(cwd, run.runId);

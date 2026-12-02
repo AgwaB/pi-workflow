@@ -383,6 +383,127 @@ for (const cancelFirst of [true, false]) test(`REV-01: ${cancelFirst ? 'cancel d
   assert.deepEqual(f.started, start);
 });
 
+for (const cancelFirst of [true, false]) test(`R2-01: KI child ${cancelFirst ? 'cancel wins' : 'approval wins before Goal ID'}`, { timeout: 10000 }, async t => {
+  const f = await staleResult(t, { n: 1, runs: 3 });
+  const terms = f.nextTerms(await f.check());
+  const child = await f.release(terms);
+  const live = () => c.goalCampaignBindingNow(f.plan.planPath, terms);
+  const { workflowGoalCampaignCommand } = await import(U + 'extension.js');
+  const notices = [], ctx = { cwd: f.cwd, hasUI: true, ui: { notify: text => notices.push(text) } };
+  const cancel = () => workflowGoalCampaignCommand(`cancel ${child.campaignId}`, ctx, {}, { runtime: {} });
+  const pending = Promise.withResolvers(), proceed = Promise.withResolvers();
+  const workflows = join(f.cwd, '.pi', 'workflows');
+  const fakeRun = join(workflows, 'workflow_fake_shard_2');
+  const p = { ...f.p, currentBindingSha256: live,
+    async start(shard) {
+      assert.equal(shard.index, 2, 'another shard does not inherit the backoff');
+      const d = parseGoalWorkflowSpec(definitionFor(shard.index));
+      const confirm = c.goalCampaignRunConfirm(child, shard, f.plan.tableId, async () => {
+        if (cancelFirst) { pending.resolve(); await proceed.promise; }
+        return live();
+      });
+      if (!await confirm(envelope(d, c.goalCampaignInvocationRequest(d, f.plan.tableId, shard)))) throw new Error('no consent');
+      if (!cancelFirst) { pending.resolve(); await proceed.promise; }
+      mkdirSync(fakeRun); writeFileSync(join(fakeRun, 'run.json'), '{}');
+      f.started.push('fake dispatch');
+      return 'workflow_fake_shard_2';
+    }, async wait() { return OK; },
+  };
+  const running = c.stepGoalCampaign(child, p, f.now);
+  try {
+    await Promise.race([pending.promise, running.then(() => assert.fail('did not reach the approval boundary'))]);
+    assert.equal((await child.readLedger()).runs[1].status, 'starting');
+    assert.equal(existsSync(join(fakeRun, 'run.json')), false);
+    await cancel();
+    assert.match(notices[0], /Cancellation recorded.*no further run approvals/);
+    if (cancelFirst) assert.doesNotMatch(notices[0], /Already approved/);
+    else assert.match(notices[0], /Already approved shard\(s\) 2 had no Goal run ID.*may still start or dispatch/);
+  } finally { proceed.resolve(); }
+  assert.deepEqual(await running, { kind: 'stopped', reason: 'cancelled' });
+  assert.equal(existsSync(join(child.dir, 'runs', '2.consent.json')), !cancelFirst);
+  assert.equal(existsSync(join(fakeRun, 'run.json')), !cancelFirst);
+  assert.equal(f.started.length, cancelFirst ? 1 : 2);
+});
+
+test('R2-03: actual CLI cancels a release with no intent and does not prompt for Run', async t => {
+  const f = await staleResult(t, { n: 1, runs: 3 });
+  const source = f.w.store, terms = f.nextTerms(await f.check());
+  setRunLeaseTestHooksForTests({ onBeforeExclusiveLink({ file }) {
+    if (file.endsWith(`/continuations/${source.campaignId}.json`)) throw new Error('cut before intent');
+  } });
+  try { await assert.rejects(f.release(terms), /cut before intent/); }
+  finally { setRunLeaseTestHooksForTests(); }
+  const { workflowGoalCampaignCommand } = await import(U + 'extension.js');
+  const notices = [], unexpected = () => assert.fail('cancelling must not ask for Run');
+  const ctx = { cwd: f.cwd, hasUI: true, mode: 'tui', ui: { notify: text => notices.push(text), select: unexpected, custom: unexpected } };
+  await workflowGoalCampaignCommand(`cancel ${source.campaignId}`, ctx, {}, { runtime: {} });
+  assert.match(notices[0], /Cancellation recorded.*restart release stays on hold; no successor can start/);
+  // Recovering publication directly or retrying the Run route cannot bypass the durable cancel.
+  await f.reopen();
+  assert.equal((await f.w.store.readControl()).cancel, true);
+  assert.equal(await c.recoverGoalCampaignContinuation(f.w.store), null);
+  await assert.rejects(f.release(terms), /campaign was cancelled/);
+  assert.deepEqual((await f.view()).pendingPublications, [1]);
+  assert.equal(await c.goalCampaignSuccessor(f.w.store), null);
+  assert.equal(f.started.length, 1);
+});
+
+for (const kiStale of [true, false]) test(`R2-04: ${kiStale ? 'KI' : 'ordinary'} loses after its final winner-link check`, { timeout: 15000 }, async t => {
+  const f = await staleResult(t, { n: 1 });
+  const { claimWorkflowGoalRecovery } = await import(U + 'goal-workflow-recovery.js');
+  const { runWorkflowSpec, setDynamicControllerHooksForTests } = await import(U + 'engine.js');
+  const terms = f.nextTerms(await f.check());
+  const spec = join(f.cwd, 'offline.json');
+  writeFileSync(spec, JSON.stringify({ schemaVersion: 1, name: 'offline', artifactGraph: { stages: [{ id: 'main', type: 'single', prompt: 'Never call a model' }] } }));
+  const ordinary = async () => {
+    const claim = await claimWorkflowGoalRecovery(f.cwd, f.id);
+    try {
+      return await runWorkflowSpec(spec, f.cwd, { task: 'offline', launchSignal: claim.signal,
+        beforeGoalRecoveryPublication: claim.assertCanPublish });
+    } finally { await claim.release(); }
+  };
+  const paused = Promise.withResolvers(), proceed = Promise.withResolvers();
+  const winnerFile = join(f.dir, 'goal-recovery-winner.json');
+  const workflows = join(f.cwd, '.pi', 'workflows');
+  let dispatches = 0, first = true;
+  setDynamicControllerHooksForTests({ onSchedulerObservation({ phase }) {
+    if (phase === 'pre-schedule') { dispatches++; throw new Error('offline fake dispatch'); }
+  } });
+  setRunLeaseTestHooksForTests({ async onExclusiveLinkReady({ file }) {
+    if (first && file === winnerFile) { first = false; paused.resolve(); await proceed.promise; }
+  } });
+  const stale = kiStale ? f.release(terms) : ordinary();
+  let held, pending;
+  try {
+    await Promise.race([paused.promise, stale.then(() => assert.fail('never reached final winner-link check'))]);
+    assert.equal(existsSync(winnerFile), false);
+    // Deterministically replace the stale lease after its last check, without inspecting other processes.
+    rmSync(join(f.dir, 'goal-recovery.lock'));
+    if (kiStale) await assert.rejects(ordinary(), /offline fake dispatch/);
+    else {
+      pending = readdirSync(workflows).find(name => name !== f.id && name.startsWith('workflow_'));
+      assert.ok(pending);
+      // The real KI proof correctly refuses unresolved directories. Model the
+      // ordinary launch being invisible until its staged publication resumes.
+      held = join(f.cwd, 'staged-run');
+      renameSync(join(workflows, pending), held);
+      await f.release(terms);
+    }
+    const winner = JSON.parse(readFileSync(winnerFile));
+    assert.equal(winner.kind, kiStale ? 'ordinary' : 'campaign');
+  } finally {
+    if (held) renameSync(held, join(workflows, pending));
+    proceed.resolve();
+    try { await assert.rejects(stale, /already reserved ordinary recovery|pending campaign restart/); }
+    finally { setRunLeaseTestHooksForTests(); setDynamicControllerHooksForTests(); }
+  }
+  assert.equal(f.journal().filter(e => e.type === 'table-stop-release').length, kiStale ? 0 : 1);
+  assert.equal(f.journal().filter(e => e.type === 'retire').length, kiStale ? 0 : 1);
+  assert.equal(readdirSync(workflows).filter(id => id !== f.id && existsSync(join(workflows, id, 'run.json'))).length, kiStale ? 1 : 0);
+  assert.equal(dispatches, kiStale ? 1 : 0);
+  assert.equal(f.started.length, 1);
+});
+
 test('REV-03: lost KI recovery lease at the release link vetoes the release', async t => {
   const f = await staleResult(t, { n: 1 });
   const terms = f.nextTerms(await f.check());
@@ -477,6 +598,7 @@ test('interrupted release: two peers (paused and table-stopped) adopt one publis
   assert.match(header, /interrupted before the paid lane/);
   assert.match(header, /Goal-work worst charge: \$0\.25.*\(K\) used/);
   assert.match(header, /shard restart 1\/3; table restart 1\/10/);
+  assert.match(header, /another shard may start immediately, without this backoff/);
   const terms = f.nextTerms(check), ownerId = f.w.store.campaignId;
   f.w.store = await f.release(terms); f.w.terms = terms;
   assert.notEqual(ownerId, f.w.store.campaignId);
@@ -509,11 +631,6 @@ for (const stage of ['before release', 'before intent', 'publishing']) test(`int
   setRunLeaseTestHooksForTests({ onBeforeExclusiveLink(args) { if (args.file === file) throw Object.assign(new Error('fixture ENOSPC'), { code: 'ENOSPC' }); } });
   try { await assert.rejects(f.release(terms), { code: 'ENOSPC' }); } finally { setRunLeaseTestHooksForTests(); }
   assert.deepEqual((await f.view()).pendingPublications, stage === 'before release' ? [] : [1]);
-  if (stage === 'before intent') {
-    const source = await c.openGoalCampaign(f.cwd, f.w.store.campaignId);
-    await assert.rejects(source.requestControl('cancel'), /cancel was not applied:.*already recorded a restart release/);
-    assert.equal((await source.readControl()).cancel, false);
-  }
   if (stage === 'publishing') {
     f.w.store = await c.recoverGoalCampaignContinuation(await c.openGoalCampaign(f.cwd, f.w.store.campaignId)); f.w.terms = terms;
     await assert.rejects(c.stepGoalCampaign(f.w.store, f.p, () => f.now() + 300_000), /needs Run consent/);

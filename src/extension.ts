@@ -3252,7 +3252,7 @@ async function startWorkflowRunFromRequest(
 	launchSignal?: AbortSignal,
 	goalPolicyHost?: WorkflowGoalPolicyHost,
 	goalRecovery?: WorkflowGoalRecoveryPlan,
-	beforeGoalRecoveryPublication?: () => Promise<void>,
+	beforeGoalRecoveryPublication?: (successorRunId?: string) => Promise<void>,
 ): Promise<{ run: Awaited<ReturnType<typeof runWorkflowSpec>>; text: string }> {
 	const workflow = request.workflow.trim();
 	const task = request.task.trim();
@@ -5017,20 +5017,21 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 	if (sub === "pause" || sub === "cancel") {
 		if (rest.length !== 1) throw new Error(`Usage: /workflow goal campaign ${sub} <campaign-id>`);
 		const store = await campaign.openGoalCampaign(ctx.cwd, rest[0]!);
-		await store.requestControl(sub);
-		// JL: pause starts no next run and lets every run in flight finish; cancel stops every run in flight at once.
-		// KI (a6 2026-11-22 ROOT-CAUSE): this now holds for one run at a time too. Before KI a campaign pause paused the current
-		// Goal run (controlWorkflowGoal "pause" -> pauseWorkflowGoalGracefully + stopRun), which revokes the run's native host
-		// lifetime (engine.ts cleanupWorkflowOwnedRun -> queue.stop(); goal-host-work.ts stop/holdStarts.deny) and leaves its
-		// stop fence flag set, so the in-place resume reset goal.main to pending and no scheduling pass ever ran it again.
-		// A run in flight is bounded by its own request ceiling (and the runner's JD deadline), so letting it finish is safe.
-		const going = (await store.readLedger()).runs.filter((run) => run.status === "running" && run.goalRunId);
-		for (const current of sub === "cancel" ? going : []) {
-			const { run } = await commands.resolveOrdinaryWorkflowGoal(ctx.cwd, current.goalRunId!, true);
-			if (run.status === "running") await controlWorkflowGoal(sub, run, ctx, api, goalProduct);
+		const { going, approvedStarting, releaseHeld } = await store.requestControl(sub);
+		// Pause lets admitted runs finish. Cancelling known runs can race with settlement;
+		// an already approved launch without an ID is handled by the runner once it has one.
+		const unconfirmed: string[] = [];
+		for (const id of sub === "cancel" ? going : []) {
+			try {
+				const { run } = await commands.resolveOrdinaryWorkflowGoal(ctx.cwd, id, true);
+				if (run.status === "running") await controlWorkflowGoal(sub, run, ctx, api, goalProduct);
+			} catch { unconfirmed.push(id); }
 		}
-		emit(ctx, sub === "pause" ? `Campaign ${store.campaignId} pauses: no next run starts${going.length ? `; ${going.length} run${going.length === 1 ? "" : "s"} going finish${going.length === 1 ? "es" : ""} first (each limited by its own request ceiling)` : ""}.`
-			: `Cancellation recorded for campaign ${store.campaignId}; it will not start another run.`, "info");
+		const starting = approvedStarting.length ? ` Already approved shard(s) ${approvedStarting.join(", ")} had no Goal run ID at the time of the request; they may still start or dispatch${sub === "cancel" ? " before the runner can stop them" : ""}.` : "";
+		const pending = unconfirmed.length ? ` Could not confirm stop for ${unconfirmed.join(", ")}; check Goal status.` : "";
+		emit(ctx, sub === "pause" ? `Campaign ${store.campaignId} pauses: no further run approvals${going.length ? `; ${going.length} run(s) in flight can finish` : ""}.${starting}`
+			: `Cancellation recorded for campaign ${store.campaignId}; no further run approvals.${releaseHeld ? " The recorded restart release stays on hold; no successor can start from it." : ""}${starting}${pending}`,
+			unconfirmed.length || approvedStarting.length ? "warning" : "info");
 		return;
 	}
 	// JD (F1): one campaign runner per project in this Pi session; pause / cancel / status work while it runs.
@@ -5238,6 +5239,7 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 			// completion tracking does (watchWorkflowFeedback: refreshRun until the run is no longer running). It never schedules:
 			// a scheduling pass without the Goal host (waitForRun) blocks every pending Goal task as goal_host_resume_required.
 			let readFailures = 0;
+			let cancelAttempted = false;
 			const startedAt = Date.now();
 			const pause = async () => {
 				try { await waitForWorkflowFeedbackRetry(workflowFeedbackPollMs, runSignal); }
@@ -5257,6 +5259,11 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 				if (record.status !== "running") {
 					const outcome = await boundedOutcomeOf(runId);
 					if (outcome?.status !== "running") return outcome ?? { status: "unknown", requests: null, settledCostMicros: null };
+				} else if (!cancelAttempted && (await store.readControl()).cancel) {
+					cancelAttempted = true;
+					await controlWorkflowGoal("cancel", record, ctx, api, goalProduct, runSignal).catch(() => {
+						emit(ctx, `Campaign cancellation recorded, but stop for Goal ${runId} is unconfirmed; check Goal status.`, "warning");
+					});
 				} else if (deadlineMs !== null && Date.now() - startedAt > deadlineMs) {
 					emit(ctx, `Campaign ${store.campaignId}: run ${runId} is still running after ${Math.round(deadlineMs / 60_000)} min ` +
 						"(3x the plan's worst time per run); Pi cancels it and the campaign stops as UNKNOWN.", "warning");

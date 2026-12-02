@@ -21,6 +21,8 @@ import {
 import { acquireRunFileLease, assertWorkflowRunNotVoided, isWorkflowRunLeaseLive, listRunRecords, readCompiledWorkflow, readRunRecord, workflowRunDir,
 	writeJsonAtomicDurable } from "./store.js";
 import type { CompiledTask, GoalWorkflowSpec, WorkflowRunRecord } from "./types.js";
+import { commitGoalRecoveryWinner, readGoalRecoveryWinner } from "./goal-recovery-winner.js";
+import { goalRunHasNonKILineage } from "./goal-campaign-interrupted-proof.js";
 
 /**
  * Cold recovery of an ordinary Goal run whose Pi session ended. A recovery is
@@ -122,18 +124,27 @@ export async function readWorkflowGoalRecoveredBy(cwd: string, runId: string,
  */
 export interface WorkflowGoalRecoveryClaim {
 	readonly signal: AbortSignal;
-	assertCanPublish(): Promise<void>;
+	assertCanPublish(successorRunId?: string): Promise<void>;
 	release(): Promise<void>;
 }
 
 export async function claimWorkflowGoalRecovery(cwd: string, runId: string): Promise<WorkflowGoalRecoveryClaim> {
 	const lease = await acquireRunFileLease(cwd, runId, "goal-recovery", 0);
 	if (!lease) throw new Error(`Goal run ${runId} is being recovered by another command; try again after it finishes`);
-	const assertCanPublish = async () => {
+	const assertCanPublish = async (successorRunId?: string) => {
 		await lease.assertOwner();
 		await assertWorkflowRunNotVoided(cwd, runId);
 		await (await import("./goal-campaign.js")).assertGoalCampaignInterruptionNotReleased(cwd, runId);
-		await lease.assertOwner();
+		if (await goalRunHasNonKILineage(cwd, runId)) {
+			await lease.assertOwner();
+			return;
+		}
+		const winner = await readGoalRecoveryWinner(cwd, runId);
+		if (winner?.kind === "ordinary")
+			throw new Error(`Goal run ${runId} already reserved ordinary recovery as ${winner.successorRunId}; check its publication status`);
+		if (successorRunId !== undefined)
+			await commitGoalRecoveryWinner(cwd, runId, { kind: "ordinary", successorRunId }, lease.assertOwner);
+		else await lease.assertOwner();
 	};
 	try { await assertCanPublish(); }
 	catch (error) { await lease.release(); throw error; }

@@ -211,6 +211,53 @@ for (const [cut, damage] of [['retire link', null], ['retire link', 'competing c
   assert.deepEqual([resumed, f.started.length, (await f.view()).settledCostMicros], [1, 1, OK.settledCostMicros]);
 });
 
+for (const damage of [null, 'competing claim', 'authoritative run still running'])
+  test(`R2-02: serial pause settlement cut (${damage ?? 'recoverable'})`, async () => {
+    const f = await fixture({ runs: 3, kp: false });
+    const { store: source, step } = await f.resume(f.head.campaignId, () => ({ status: 'interrupted', requests: null, settledCostMicros: null }));
+    const id = source.campaignId, ledgerPath = join(source.dir, 'ledger.json');
+    setRunLeaseTestHooksForTests({ onBeforeExclusiveLink({ file }) {
+      if (file.startsWith(join(f.journalDir, 'entries') + '/') && JSON.parse(readFileSync(ledgerPath)).runs[0].status === 'paused')
+        throw new Error('cut after paused ledger rename');
+    } });
+    try { await assert.rejects(step(), /cut after paused ledger rename/); }
+    finally { setRunLeaseTestHooksForTests(); }
+    assert.equal((await f.journal()).at(-1).status, 'running');
+    const reopened = await f.open(id), p = f.port(reopened);
+    if (damage === 'competing claim') {
+      const claimFile = join(f.journalDir, 'shards', readdirSync(join(f.journalDir, 'shards'))[0]);
+      json(claimFile, { ...JSON.parse(readFileSync(claimFile)), campaignId: 'another-campaign' });
+    }
+    if (damage === 'authoritative run still running') f.outcomes.set('fake-1-0', { status: 'running' });
+    assert.equal((await c.verifyGoalCampaignLedger(reopened, p, f.time)).kind, 'verified');
+    const terms = { ...reopened.consent.binding, launchFactsSha256: 'd'.repeat(64) };
+    const create = source => c.createGoalCampaign(f.cwd, f.plan, terms, f.time(), source);
+    if (damage) {
+      await assert.rejects(create(reopened), /retirement evidence differs/);
+      assert.equal(await c.goalCampaignSuccessor(reopened), null, 'invalid intent did not retire the source');
+      assert.equal((await f.journal()).at(-1).status, 'running');
+      return;
+    }
+    const intent = join(f.journalDir, 'continuations', `${id}.json`);
+    setRunLeaseTestHooksForTests({ onBeforeExclusiveLink({ file }) { if (file === intent) throw new Error('cut before intent'); } });
+    try { await assert.rejects(create(reopened), /cut before intent/); }
+    finally { setRunLeaseTestHooksForTests(); }
+    assert.equal(await c.goalCampaignSuccessor(reopened), null);
+    const child = await create(reopened), cp = f.port(child);
+    let resumed = 0;
+    cp.start = () => assert.fail('must not dispatch a new shard');
+    cp.resumeInPlace = async runId => {
+      assert.equal(runId, 'fake-1-0');
+      f.outcomes.set(runId, OK); resumed++; return true;
+    };
+    assert.equal((await c.stepGoalCampaign(child, cp, f.time)).status, 'achieved');
+    const entries = await f.journal();
+    assert.equal(entries.filter(e => e.status === 'paused' && e.goalRunId === 'fake-1-0').length, 1);
+    assert.equal(entries.filter(e => e.type === 'retire' && e.campaignId === id).length, 1);
+    assert.equal(entries.filter(e => e.status === 'achieved' && e.goalRunId === 'fake-1-0').length, 1);
+    assert.deepEqual([resumed, f.started.length, (await f.view()).settledCostMicros], [1, 1, OK.settledCostMicros]);
+  });
+
 test('LF: KP head forks into three workers; inherited outcomes and cost count once after cross-worker completion', async () => {
   const f = await fixture();
   const text = await c.formatGoalCampaignPartitionFork(f.head, 3, f.port(f.head), 1000);
