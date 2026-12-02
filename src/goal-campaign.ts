@@ -2013,15 +2013,17 @@ export function goalCampaignRunConfirm(store: GoalCampaignStore, shard: GoalCamp
 				if (sha(manifestBytes) !== tools.manifestSha256) return false;
 				const listed: unknown = JSON.parse(manifestBytes.toString("utf8"));
 				const files = isRecord(listed) && Array.isArray(listed.files) ? listed.files : [];
-				const pinned = new Map<string, { sha256: unknown; bytes: unknown }>();
+				const pinned = new Map<string, { sha256: unknown; bytes: unknown; mode: unknown }>();
 				for (const file of files) if (isRecord(file) && typeof file.path === "string")
-					pinned.set(`${tools.host.candidateRoot}/${file.path}`, { sha256: file.sha256, bytes: file.bytes });
+					pinned.set(`${tools.host.candidateRoot}/${file.path}`, { sha256: file.sha256, bytes: file.bytes, mode: file.mode });
 				const shown = references.files.map((file) => file.path).sort();
 				const declared = [...(sealed.goal.authority.referencePaths ?? [])].sort();
 				if (shown.length !== pinned.size || shown.length !== declared.length || shown.some((path, i) => path !== declared[i])) return false;
 				for (const file of references.files) {
 					const want = pinned.get(file.path);
-					if (!want || want.sha256 !== file.sha256 || want.bytes !== file.bytes) return false;
+					// Same mode rule as the capture check (codeToolsVerifyCaptureManifest): the executable bit maps to 0555/0444.
+					if (!want || want.sha256 !== file.sha256 || want.bytes !== file.bytes
+						|| ((file.mode & 0o111) ? 0o555 : 0o444) !== want.mode) return false;
 				}
 				const { referenceManifest: _references, ...rest } = preview as Record<string, unknown>;
 				envelopeView = rest;

@@ -336,7 +336,8 @@ test('campaign admission: the real 07h pilot table is admitted only for the qual
     await starting();
     const tampered = { ...referenceManifest, files: referenceManifest.files.map((f, i) => i === 0 ? { ...f, sha256: '0'.repeat(64) } : f) };
     const short = { ...referenceManifest, files: referenceManifest.files.slice(1) };
-    for (const [name, refs] of Object.entries({ tampered, short, absent: undefined })) assert.equal(await goalCampaignRunConfirm(store, shard, plan.tableId, live, Date.now, none)(preview(refs)), false, name);
+    const executable = { ...referenceManifest, files: referenceManifest.files.map((f, i) => i === 0 ? { ...f, mode: f.mode | 0o111 } : f) };
+    for (const [name, refs] of Object.entries({ tampered, short, executable, absent: undefined })) assert.equal(await goalCampaignRunConfirm(store, shard, plan.tableId, live, Date.now, none)(preview(refs)), false, name);
     assert.equal(await goalCampaignRunConfirm(store, shard, plan.tableId, live, Date.now, none)(preview(referenceManifest)), true);
   }
   // Any other binding or qualification stays refused, both at admission and when a definition is parsed.
