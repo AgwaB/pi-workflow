@@ -1,0 +1,135 @@
+#!/usr/bin/env node
+// No login or provider startup. Child imports only the public converter under OS egress and write denial.
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFileSync, realpathSync, lstatSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { ANTHROPIC_CODE_TOOLS_PROBE as P, rehearseAnthropicCodeToolsProbe, refineAnthropicProbePayload } from '../../.tmp/unit/goal-execution-code-tools-anthropic.js';
+
+const self = fileURLToPath(import.meta.url);
+const root = realpathSync(fileURLToPath(new URL('../../', import.meta.url)));
+const digest = v => createHash('sha256').update(v).digest('hex');
+const sources = Object.freeze({
+  'package.json': 'dd84b60ccf92ac8d9e2f0ea0270de9a28c1f2bdfe8d8d1dc399afacf9a579163',
+  'dist/convert.js': '50b8636fe67dfc2420bd393df5069711d9b1abc6f9da0fd1648623e5ea5c38b6',
+  'dist/transcript.js': '48372434110e4d0a1f0d72873b4735a79b9c41b7f1af7a5461c269f72c424e91',
+  'dist/index.js': 'aebb3c85417f19d7043ef937b71ac184bdb746220faf0b823819a479c781ceb9',
+  'dist/stream.js': 'a7f8ed315df2f0dbc8e0d565399878062d757d042f303ac767132407e0da43e3',
+});
+const pinnedDir = () => join(homedir(), '.pi/agent/npm/node_modules/@cortexkit/pi-anthropic-auth');
+const fail = code => { throw new Error(code); };
+const sandbox = String.raw`(version 1)(allow default)(deny network*)(deny file-write*)
+(deny file-read-data (regex #"/(auth[.]json|anthropic-auth-[^/]*[.]json|[.]env[^/]*|[Mm][Cc][Pp][^/]*[.]json|[^/]+[.](pem|key|p12))$"))`;
+
+function pin(dir) {
+  for (const [rel, sha] of Object.entries(sources)) {
+    const p = join(dir, rel), s = lstatSync(p);
+    if (!s.isFile() || s.size > 512 * 1024 || realpathSync(p) !== p || digest(readFileSync(p)) !== sha) fail('pin-drift');
+  }
+}
+
+async function convert(dir) {
+  pin(dir);
+  const { buildAnthropicRequest } = await import(pathToFileURL(join(dir, 'dist/convert.js')).href);
+  let input = '', size = 0;
+  for await (const chunk of process.stdin) {
+    size += chunk.length; if (size > P.maxBodyBytes) fail('context-cap');
+    input += chunk.toString('utf8');
+  }
+  const { context, toolsEnabled } = JSON.parse(input);
+  const out = await buildAnthropicRequest(P.model, context, { maxTokens: P.maxTokens, reasoning: P.effort },
+    { enabled: false }, false, undefined, { deferSigning: true, onPayload: b => refineAnthropicProbePayload(b, toolsEnabled) });
+  process.stdout.write(out.bodyText);
+}
+
+export function serializePinnedProbe(context, toolsEnabled) {
+  if (process.platform !== 'darwin') fail('os-egress-denial-required');
+  return execFileSync('/usr/bin/sandbox-exec', ['-p', sandbox, process.execPath, self, '--converter-child', pinnedDir()], {
+    env: { HOME: root, PATH: '/usr/bin:/bin', LANG: 'C' }, input: JSON.stringify({ context, toolsEnabled }), encoding: 'utf8',
+    timeout: 10000, maxBuffer: P.maxBodyBytes, stdio: ['pipe', 'pipe', 'pipe'],
+  });
+}
+
+export function probeGolden(turn) {
+  const v = readFileSync(new URL(`./fixtures/code-tools-anthropic/turn-${turn}.json`, import.meta.url), 'utf8');
+  if (!v.endsWith('\n')) fail('golden-format');
+  return Buffer.from(v.slice(0, -1));
+}
+export async function probeFakeSend(bytes, turn) {
+  if (!probeGolden(turn).equals(Buffer.from(bytes))) fail('serialization-drift');
+  // Synthetic receipt originates outside the runner and hashes the bytes delivered to this fake transport.
+  const content = turn === 2 ? [{ type: 'text', text: 'probe-ok' }] : [{ type: 'toolCall', name: 'sandbox_exec',
+    id: `toolu_probe_${turn + 1}`, arguments: { command: turn === 0 ? 'echo probe-one' : "python -c 'print(1)'" } }];
+  const usage = { input: 100 + turn, output: 9, cacheRead: turn, cacheWrite: 0 };
+  const terminal = JSON.stringify({ stopReason: turn === 2 ? 'stop' : 'toolUse', content, usage });
+  return { terminal, receipt: { requestSha256: digest(bytes), responseSha256: digest(terminal), attempts: 1, usage } };
+}
+
+async function withBroker(dockerPath, endpoint, f) {
+  const { codeToolsInputManifestSha256, createCodeToolsDockerBroker, materializeCodeToolsInput, runSealedCodeTool } =
+    await import('../../.tmp/unit/goal-execution-code-tools-docker.js');
+  const tmp = join(root, '.tmp');
+  await mkdir(tmp, { recursive: true });
+  if (realpathSync(tmp) !== tmp) fail('scratch-drift');
+  const stateRoot = await mkdtemp(join(tmp, 'anthropic-probe-'));
+  let role;
+  try {
+    const broker = await createCodeToolsDockerBroker({ dockerPath, endpoint, stateRoot, commandSeconds: 2, controlTimeoutMs: 6000 });
+    const support = await broker.supportCheckCodeTools();
+    if (!support.ok) fail('docker-image');
+    const body = Buffer.from('Synthetic probe. No candidate or credentials.\n');
+    const file = { path: 'README.txt', bytes: body.length, sha256: digest(body), mode: 0o444 };
+    const manifest = { schema: 'code-tools-input-v1', fileCount: 1, files: [file] }, manifestSha256 = codeToolsInputManifestSha256(manifest);
+    const input = await materializeCodeToolsInput(stateRoot, manifest, manifestSha256, [{ path: file.path, bytes: body }]);
+    role = broker.openRole({ trialId: 'code-tools-anthropic-probe#r1', actor: 'solver', toolSlots: P.maxTools, input, manifestSha256 });
+    return await f(async command => {
+      const out = await runSealedCodeTool(role, command);
+      if (out.kind !== 'ran' || out.outcome !== 'exit' || out.exitCode !== 0 || out.stdout.truncated || out.stderr.observedBytesAtLeast !== 0)
+        fail('broker-outcome');
+      return out.stdout.text;
+    }, support.platform);
+  } finally {
+    if (role && (await role.close()).kind !== 'confirmed') fail('owned-cleanup-unconfirmed');
+    const unlock = async d => {
+      await chmod(d, 0o700);
+      for (const e of await readdir(d, { withFileTypes: true })) if (e.isDirectory()) await unlock(join(d, e.name));
+    };
+    await unlock(stateRoot);
+    await rm(stateRoot, { recursive: true, force: true });
+  }
+}
+
+async function main(args) {
+  if (args.length === 2 && args[0] === '--converter-child') return convert(args[1]);
+  if (args.includes('--paid-confirm')) {
+    process.exitCode = 1;
+    console.log(JSON.stringify({ status: 'paid-disabled', paidRequests: 0, maxEstimatedUsd: P.maxEstimatedUsd,
+      blockers: ['no pre-send physical dispatch gate for pinned stream', 'no signed/compressed request and provider receipt parity',
+        'live replay with tool declarations omitted is unverified', 'no live disclosure approval'] }));
+    return;
+  }
+  const docker = args.length === 3 && args[0] === '--docker-rehearsal';
+  if (!docker && args.length) fail('arguments');
+  const requests = [];
+  const simulate = runFixedCommand => rehearseAnthropicCodeToolsProbe({
+    serialize: async (ctx, enabled) => serializePinnedProbe(ctx, enabled),
+    async fakeSend(bytes, turn) {
+      requests.push({ bytes: bytes.byteLength, sha256: digest(bytes), body: Buffer.from(bytes).toString('utf8') });
+      return probeFakeSend(bytes, turn);
+    }, runFixedCommand,
+  });
+  let receipts, platform;
+  if (docker) ({ receipts, platform } = await withBroker(args[1], args[2], async (run, platform) => ({ receipts: await simulate(run), platform })));
+  else receipts = await simulate(async command => command === 'echo probe-one' ? 'probe-one\n' : '1\n');
+  console.log(JSON.stringify({ schema: 'code-tools-binding-probe-v1', status: docker ? 'offline-docker-rehearsal' : 'dry-run',
+    qualified: false, paidRequests: 0, maxEstimatedUsd: P.maxEstimatedUsd, limits: P,
+    requestBytes: 'unsigned synthetic converter body, not final OAuth wire', requests,
+    ...(docker ? { platform, fakeTransportReceipts: receipts } : {}) }, null, 2));
+}
+if (process.argv[1] && resolve(process.argv[1]) === self) {
+  try { await main(process.argv.slice(2)); }
+  catch { console.error('Code-tools probe refused (no provider calls; check build, local pin, sandbox, argument and Docker conditions).'); process.exitCode = 1; }
+}
