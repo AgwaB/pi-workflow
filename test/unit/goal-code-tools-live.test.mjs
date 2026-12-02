@@ -140,14 +140,16 @@ function anthropicBody(context) {
 const usage = { input: 100, output: 20, cacheRead: 5, cacheWrite: 7, tokens: 127 };
 const assistant = (stopReason, content) => ({ role: 'assistant', api: 'cortexkit-anthropic-messages', provider: 'anthropic', model: 'claude-sonnet-5-5',
   content, usage: { ...usage, totalTokens: 132, cost: { total: 0 } }, stopReason, timestamp: 123 });
-function fakeLane(script, { driftBody } = {}) {
+function fakeLane(script, { driftBody, bodiesPerCall = 1 } = {}) {
   const calls = [];
   const lane = async ({ id, context, signal, onPayload }) => {
     signal.throwIfAborted();
     const turn = calls.length, body = anthropicBody(context);
     if (driftBody) driftBody(body, turn);
     calls.push({ id, context: structuredClone(context) });
-    try { calls.at(-1).refined = onPayload(body); } catch { return { status: 'UNKNOWN', record: { status: 'UNKNOWN', reason: 'STREAM_CALL_THREW' } }; }
+    // The real sign-in extension rebuilds the body once per OAuth account it tries within one stream call.
+    try { for (let i = 0; i < bodiesPerCall; i++) calls.at(-1).refined = onPayload(structuredClone(body)); }
+    catch { return { status: 'UNKNOWN', record: { status: 'UNKNOWN', reason: 'STREAM_CALL_THREW' } }; }
     const message = script(turn, context);
     if (message === 'unknown') return { status: 'UNKNOWN', record: { status: 'UNKNOWN', reason: 'PROVIDER_ERROR_EVENT' } };
     return { status: 'completed', message, record: { status: 'completed', usage, stopReason: message.stopReason } };
@@ -251,6 +253,15 @@ test('live runner: signed thinking is replayed exactly but stored only as digest
   await assert.rejects(f.run(lane), /ROOT_DRIFT/);
   await assert.rejects(f.run(lane, { viewedUsed: 6 }), /EEXIST/); // a used custody root is never reopened
   assert.equal(calls.length, 3);
+});
+
+test('live runner: account-fallback body rebuilds inside one stream call stay one known turn (pilot turn-0 regression)', async t => {
+  const f = await liveFixture(t), answer = '{"findings":[]}';
+  const { lane, calls } = fakeLane(turn => turn === 0 ? assistant('toolUse', [think(1), tool('toolu_1', 'cat add.py')]) : assistant('stop', [{ type: 'text', text: answer }]),
+    { bodiesPerCall: 3 });
+  const summary = await f.run(lane);
+  assert.deepEqual([summary.status, summary.requests, summary.settled, summary.unknown, summary.toolSlots], ['known', 2, 2, 0, 1]);
+  assert.equal(calls.length, 2);
 });
 
 test('live runner: lane UNKNOWN or payload drift holds the Root reservation, stops before any tool and never retries', async t => {

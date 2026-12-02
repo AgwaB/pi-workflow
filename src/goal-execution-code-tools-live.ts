@@ -67,7 +67,11 @@ export type CodeToolsLaneCall = (input: { readonly id: string; readonly context:
   readonly onPayload: (body: unknown) => unknown }) => Promise<{ readonly status: 'completed' | 'UNKNOWN'; readonly message?: unknown;
     readonly record: { readonly usage?: { readonly input: number; readonly output: number; readonly cacheRead: number; readonly cacheWrite: number } } }>;
 
-/** One model turn through the opened lane. Anything but one completed stream call with exactly one observed body is UNKNOWN. */
+/** One model turn through the opened lane. Anything but one completed stream call with at least one observed body is UNKNOWN.
+ * The pinned sign-in extension rebuilds the body once per account it tries inside ONE stream call (quota/429 fallback to its
+ * other OAuth accounts), so several observed bodies are normal (qualification: 3 per turn; pilot turn 0: 2). Every body is still
+ * checked by the payload hook, and, as in the approved v1 lane, counting is per SDK stream call (provider-internal retries
+ * are not visible; the consent says so). */
 export function codeToolsLiveModel(plan: Pick<ScienceCodeToolsPlan, 'profile' | 'limits'>, lane: CodeToolsLaneCall) {
   return async (request: WireRequest, hidden: Parameters<typeof liveExpand>[1]): Promise<FixtureWireResult> => {
     const key = { id: request.id, contextSha256: request.contextSha256, frame: request.frame, turn: request.turn };
@@ -78,7 +82,7 @@ export function codeToolsLiveModel(plan: Pick<ScienceCodeToolsPlan, 'profile' | 
     const out = await lane({ id: request.id, context, signal: request.signal,
       onPayload: body => { bodies++; return codeToolsLivePayload(body, plan, enabled); } });
     const u = out.record?.usage;
-    if (out.status !== 'completed' || bodies !== 1 || !u) return { ...key, status: 'unknown' };
+    if (out.status !== 'completed' || bodies < 1 || !u) return { ...key, status: 'unknown' };
     return { ...key, status: 'known', usage: { input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite }, message: out.message };
   };
 }
