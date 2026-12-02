@@ -4861,7 +4861,11 @@ function executionRouteQualifies(input: PolicyPreparation, scope: PolicyScopeSna
     // consent; the private factory re-checks the live pinned provenance before any effect.
     if (execution.requestPlan && "kind" in execution.requestPlan && !isCodeToolsLiveSpec(execution.requestPlan.host)) return false;
     if (derivedGoalInputs.get(input) || scope.ancestryRootRunId !== scope.parentRunId) return false;
-    if (scope.recovery !== undefined || authority.referencePaths?.length) return false;
+    // P2: read-only references stay refused for every execution route EXCEPT the qualified live code-tools (v2) spec, whose
+    // candidate tree must be R: the writable scope is observed byte-for-byte and bounded by the Goal JSON limit. The host
+    // capture already takes exact W/R inputs (captureExecutionInputs), and the v2 runner re-verifies every candidate digest.
+    const codeToolsLive = !!execution.requestPlan && "kind" in execution.requestPlan;
+    if (scope.recovery !== undefined || (authority.referencePaths?.length && !codeToolsLive)) return false;
     if (!broker.workflowGoalInitialSdkPortAvailable(host)) return false;
     const supplier = broker.describeWorkflowGoalInitialSdkSupplier(host);
     if (supplier.status !== "dormant" || supplier.supplier !== nativeSupplier ||
