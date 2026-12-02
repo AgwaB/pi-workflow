@@ -1,5 +1,5 @@
 #!/bin/bash
-# Owner launcher for the code-tools v2 07h pilot (~/goal-code-pilot-01). Never reads credential files.
+# Owner launcher for the code-tools v2 07h pilot (~/goal-code-pilot-02; table 01 in ~/goal-code-pilot-01 is a consumed record). Never reads credential files.
 #   goal-pi-codetools.sh --check          offline checks only (no model, no network; Docker rehearsal with --network none)
 #   goal-pi-codetools.sh [pi args...]     the same checks, then the CT Pi host with an exclusive extension set
 #                                         (--no-extensions -e <pinned sign-in entry> -e <this checkout src/extension.ts>)
@@ -8,7 +8,7 @@ set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
 NODE=/Users/toby/.nvm/versions/node/v24.22.2/bin/node
 DOCKER=/opt/homebrew/bin/docker
-WS="$HOME/goal-code-pilot-01"
+WS="$HOME/goal-code-pilot-02"
 CHECK=0
 if [[ "${1:-}" == --check ]]; then
   CHECK=1; shift
