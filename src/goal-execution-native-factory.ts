@@ -30,8 +30,9 @@ import { goalPaidLaneApprovalView, goalPaidLaneBindingKind, goalPaidLaneFrameExe
   goalPaidExtensionLaneProfile, goalPaidExtensionLaneProfileHash, isGoalPaidExtensionLaneProfile,
   type GoalPaidLaneBinding, type GoalPaidLanePublication } from "./goal-execution-extension-paid-lane.js";
 import { codeToolsPlanBudgetCurrent, codeToolsPlanFromRelease, qualifyCodeToolsDefinition } from "./goal-execution-code-tools-host.js";
-import { CODE_TOOLS_LIVE_DOCKER, runWorkflowGoalCodeToolsLive } from "./goal-execution-code-tools-live.js";
-import { assertCodeToolsLiveSpec, codeToolsPrice, codeToolsProvenanceQualified, isCodeToolsLiveSpec } from "./goal-execution-code-tools-contract.js";
+import { CODE_TOOLS_LIVE_DOCKER, assertCodeToolsLaneProfileQualified, assertCodeToolsObservationQualified,
+  runWorkflowGoalCodeToolsLive } from "./goal-execution-code-tools-live.js";
+import { assertCodeToolsLiveSpec, codeToolsPrice, isCodeToolsLiveSpec } from "./goal-execution-code-tools-contract.js";
 import { assertGoalExecutionCaptureCurrent } from "./goal-execution-capture.js";
 import type { GoalExecutionCodeToolsRequestPlanDeclaration } from "./goal-execution-policy.js";
 import { realpathSync } from "node:fs";
@@ -256,10 +257,7 @@ function paidViewQualification(context: ReturnType<typeof workflowGoalHostExecut
     if (goalJson(spec) !== goalJson(committed.spec) || plan.totals.maxModelTurns > maximumRequests) fail("PAID_CODE_TOOLS_VIEW_DRIFT");
     // Only the ONE qualified pinned-extension binding (exact qualification identity) under a lane profile.
     if (!isCodeToolsLiveSpec(spec) || !isGoalPaidExtensionLaneProfile(profile)) return fail("PAID_CODE_TOOLS_NO_QUALIFIED_INSTALLED_BINDING");
-    const [b] = profile.bindings, model = b?.model as { provider?: unknown; id?: unknown } | undefined;
-    const options = b?.options as { reasoning?: unknown; maxTokens?: unknown } | undefined;
-    if (profile.bindings.length !== 1 || model?.provider !== plan.profile.provider || model?.id !== plan.profile.model
-        || options?.reasoning !== plan.profile.effort || options?.maxTokens !== plan.limits.maxOutputTokens) fail("PAID_CODE_TOOLS_BINDING_MISMATCH");
+    assertCodeToolsLaneProfileQualified(profile, plan);
     const price = codeToolsPrice(plan, plan.structure, spec);
     return Object.freeze({ imageId, bundleHash, profiles: [], caps: { trials: 1, requests: plan.totals.maxModelTurns, tokens: 0,
       tools: plan.totals.toolSlots, concurrency: 1, remainingGoalRequests, outputBytes: context.execution.limits.outputBytes },
@@ -620,11 +618,7 @@ function paidExtensionPhaseA(lifetime: PreparedWorkflowGoalHostLifetime, inputs:
 function paidCodeToolsLaneQualified(lifetime: PreparedWorkflowGoalHostLifetime, inputs: readonly GoalSdkHostModelInput[],
   decl: GoalExecutionCodeToolsRequestPlanDeclaration): void {
   if (!isCodeToolsLiveSpec(decl.host) || inputs.length !== 1) fail("PAID_CODE_TOOLS_NO_QUALIFIED_INSTALLED_BINDING");
-  const r = paidExtensionLaneBinding(lifetime, inputs[0]!);
-  const dto = r?.observation.dto as { model?: { id?: unknown; provider?: unknown }; options?: { reasoning?: unknown; maxTokens?: unknown } } | undefined;
-  if (!r || !codeToolsProvenanceQualified(r.observation.provenance, dto?.model?.id) || dto?.model?.provider !== decl.profile.provider
-      || dto?.model?.id !== decl.profile.model || dto?.options?.reasoning !== decl.profile.effort || dto?.options?.maxTokens !== decl.limits.maxOutputTokens)
-    fail("PAID_CODE_TOOLS_QUALIFICATION_MISMATCH");
+  assertCodeToolsObservationQualified(paidExtensionLaneBinding(lifetime, inputs[0]!)?.observation, decl);
 }
 /** HA/HB phase B: stock profile V3 -> undefined (stock unchanged; a pinned-extension binding under a stock
  * profile was never consented -> refuse). Lane profile -> recompute the lane view from the CURRENT host

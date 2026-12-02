@@ -1,0 +1,304 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import { goalHash } from '../../.tmp/unit/goal-json.js';
+import { captureGoalExecutionInputs } from '../../.tmp/unit/goal-execution-capture.js';
+import { CODE_TOOLS_ANTHROPIC_BINDING, CODE_TOOLS_HELPER_SHA256, CODE_TOOLS_IMAGE_ID, CODE_TOOLS_OFFLINE_BINDING, CODE_TOOLS_QUALIFIED_ANTHROPIC,
+  CODE_TOOLS_TOOL_SHA256, codeToolsProvenanceQualified, isCodeToolsLiveSpec, parseGoalCodeToolsHostSpec,
+  verifyCodeToolsQualificationDocument } from '../../.tmp/unit/goal-execution-code-tools-contract.js';
+import { codeToolsInputManifestSha256 } from '../../.tmp/unit/goal-execution-code-tools-docker.js';
+import { liveCodeToolsCodec } from '../../.tmp/unit/goal-execution-code-tools-codec.js';
+import { CODE_TOOLS_LIVE_ENVELOPE, assertCodeToolsLaneProfileQualified, assertCodeToolsObservationQualified, bindLiveCodeToolsEvidenceScope,
+  codeToolsLiveDisclosure, codeToolsLivePayload, readCodeToolsLiveCustody, runWorkflowGoalCodeToolsLive } from '../../.tmp/unit/goal-execution-code-tools-live.js';
+import { readOfflineCodeToolsPointer } from '../../.tmp/unit/goal-execution-code-tools-settlement.js';
+import { collectGoalCodeToolsAnswer } from '../../.tmp/unit/goal-code-tools-scoring.js';
+import { createGoalRequestBudget } from '../../.tmp/unit/workflow-goal-workspace-tools.js';
+import { compileScienceCodeToolsShardPlanV2, compileScienceCodeToolsShardTableV2 } from '../../.tmp/unit/goal-execution-science-shard-table.js';
+import { parseGoalWorkflowSpec } from '../../.tmp/unit/goal-workflow-schema.js';
+import { createGoalCampaign, formatGoalCampaignConsent, goalCampaignCodeToolsQualified, readGoalCampaignPlan } from '../../.tmp/unit/goal-campaign.js';
+import { formatGoalExecutionConsent } from '../../.tmp/unit/goal-consent-summary.js';
+
+const sha = b => createHash('sha256').update(b).digest('hex');
+const source = (path, text) => ({ path, bytes: Buffer.from(text), sha256: sha(text) });
+const QDOC = fileURLToPath(new URL('../../docs/qualification/QUALIFICATION-20261202.json', import.meta.url));
+const REF = '/Users/toby/pi/pi-workflow-analyze/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1/runtime/inputs/packet-B30.json';
+const profile = { id: 'sonnet55-high', provider: 'anthropic', model: 'claude-sonnet-5-5', effort: 'high' };
+const limits = { maxContextBytes: 131_072, maxContextTokens: 131_072, maxInitialContextBytes: 8192, maxHandoffBytesPerEdge: 512,
+  maxAssistantToolBytes: 2048, maxToolResultBytes: 1024, framingReserveBytes: 2048, maxOutputTokens: 4096, maxRoleOutputBytes: 4096 };
+const liveHost = { binding: CODE_TOOLS_ANTHROPIC_BINDING, qualification: { ...CODE_TOOLS_QUALIFIED_ANTHROPIC }, helperSha256: CODE_TOOLS_HELPER_SHA256,
+  toolSha256: CODE_TOOLS_TOOL_SHA256, manifestPath: 'public/manifest.json', candidateRoot: 'public/candidate',
+  retention: { scope: 'run-private', retainDays: 7, maxBytes: 8_000_000 }, price: { inputNanoUsd: 4000, outputNanoUsd: 10000, goalWorkWorstMicros: 10_000 } };
+const provenance = { name: '@cortexkit/pi-anthropic-auth', version: '2.6.0', identityHash: CODE_TOOLS_QUALIFIED_ANTHROPIC.identityHash,
+  providerId: 'anthropic', api: 'cortexkit-anthropic-messages' };
+
+test('qualification document, host spec and provenance gates admit only the one qualified binding', () => {
+  assert.deepEqual(verifyCodeToolsQualificationDocument(readFileSync(QDOC)), CODE_TOOLS_QUALIFIED_ANTHROPIC);
+  const doc = JSON.parse(readFileSync(QDOC, 'utf8'));
+  doc.turns[0].wire.provenance.identityHash = '0'.repeat(64);
+  assert.throws(() => verifyCodeToolsQualificationDocument(Buffer.from(JSON.stringify(doc))), /QUALIFICATION_DOCUMENT/);
+  assert.equal(parseGoalCodeToolsHostSpec(liveHost).binding, CODE_TOOLS_ANTHROPIC_BINDING);
+  assert.equal(isCodeToolsLiveSpec(parseGoalCodeToolsHostSpec(liveHost)), true);
+  for (const [key, value] of [['identityHash', '1'.repeat(64)], ['version', '2.6.1'], ['model', 'claude-opus-5-5'], ['sha256', '2'.repeat(64)],
+    ['name', '@other/auth'], ['api', 'anthropic-messages'], ['providerId', 'openai']])
+    assert.throws(() => parseGoalCodeToolsHostSpec({ ...liveHost, qualification: { ...liveHost.qualification, [key]: value } }), /HOST_SPEC/, key);
+  assert.throws(() => parseGoalCodeToolsHostSpec({ ...liveHost, qualification: undefined }), /HOST_SPEC/);
+  const { qualification: _q, ...offline } = { ...liveHost, binding: CODE_TOOLS_OFFLINE_BINDING };
+  assert.equal(isCodeToolsLiveSpec(parseGoalCodeToolsHostSpec(offline)), false);
+  assert.throws(() => parseGoalCodeToolsHostSpec({ ...offline, qualification: liveHost.qualification }), /HOST_SPEC/);
+  assert.equal(codeToolsProvenanceQualified(provenance, 'claude-sonnet-5-5'), true);
+  assert.equal(codeToolsProvenanceQualified({ ...provenance, identityHash: 'f'.repeat(64) }, 'claude-sonnet-5-5'), false);
+  assert.equal(codeToolsProvenanceQualified(provenance, 'claude-haiku-5-5'), false);
+  const decl = { host: liveHost, profile, limits };
+  const observation = { provenance, dto: { model: { id: 'claude-sonnet-5-5', provider: 'anthropic' }, options: { reasoning: 'high', maxTokens: 4096 } } };
+  assertCodeToolsObservationQualified(observation, decl);
+  for (const change of [o => { o.provenance.version = '2.7.0'; }, o => { o.provenance.identityHash = 'e'.repeat(64); },
+    o => { o.dto.model.id = 'claude-opus-5-5'; }, o => { o.dto.options.reasoning = 'low'; }, o => { o.dto.options.maxTokens = 256; }]) {
+    const copy = structuredClone(observation); change(copy);
+    assert.throws(() => assertCodeToolsObservationQualified(copy, decl), /QUALIFICATION_MISMATCH/);
+  }
+  assert.throws(() => assertCodeToolsObservationQualified(observation, { ...decl, host: offline }), /QUALIFICATION_MISMATCH/);
+  const lane = { schema: 'goal-paid-extension-lane-profile-v1', bindings: [{ model: { provider: 'anthropic', id: 'claude-sonnet-5-5' }, options: { reasoning: 'high', maxTokens: 4096 } }] };
+  assertCodeToolsLaneProfileQualified(lane, { profile, limits });
+  assert.throws(() => assertCodeToolsLaneProfileQualified({ ...lane, bindings: [...lane.bindings, lane.bindings[0]] }, { profile, limits }), /BINDING_MISMATCH/);
+  assert.throws(() => assertCodeToolsLaneProfileQualified({ ...lane, schema: 'goal-native-sdk-profile-v3' }, { profile, limits }), /BINDING_MISMATCH/);
+});
+
+test('payload hook: exact model/effort/max_tokens, paired tool ids and the single sandbox_exec surface', () => {
+  const plan = { profile, limits };
+  const body = (extra = {}) => ({ model: 'claude-sonnet-5-5', max_tokens: 4096, stream: true, system: [], thinking: { type: 'adaptive', display: 'summarized' },
+    output_config: { effort: 'high' }, messages: [{ role: 'user', content: 'x' }],
+    tools: [{ name: 'sandbox_exec', description: 'Run a shell command inside your isolated role sandbox.', input_schema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] }, cache_control: { type: 'ephemeral' } }], ...extra });
+  const refined = codeToolsLivePayload(body(), plan, true);
+  assert.deepEqual(refined.tool_choice, { type: 'auto', disable_parallel_tool_use: true });
+  assert.equal(refined.tools[0].input_schema.additionalProperties, false);
+  const { tools: _t, ...noTools } = body();
+  assert.equal(codeToolsLivePayload(noTools, plan, false), noTools);
+  for (const bad of [body({ max_tokens: 4097 }), body({ output_config: { effort: 'low' } }), body({ model: 'claude-opus-5-5' }), body({ tool_choice: { type: 'any' } }),
+    body({ messages: [{ role: 'assistant', content: [{ type: 'tool_use', id: 'a', name: 'sandbox_exec', input: {} }] }] })])
+    assert.throws(() => codeToolsLivePayload(bad, plan, true), /CODE_TOOLS/);
+  assert.throws(() => codeToolsLivePayload(body(), plan, false), /TOOL_SURFACE/);
+  assert.equal(codeToolsLiveDisclosure('context', Buffer.from('ordinary tornado source')), true);
+  assert.equal(codeToolsLiveDisclosure('tool-output', Buffer.from('-----BEGIN RSA PRIVATE KEY-----')), false);
+  assert.equal(codeToolsLiveDisclosure('response', Buffer.from('sk-ant-api03-abcdefghijkl')), false);
+});
+
+function fakeDocker() {
+  const calls = [], containers = new Map();
+  let n = 0;
+  function spawn(_file, argv) {
+    const args = argv.slice(4), [verb] = args;
+    calls.push(args);
+    const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
+    let closed = false;
+    const done = (code, out = '', err = '') => { if (closed) return; closed = true; child.stdout.write(out); child.stderr.write(err); child.emit('close', code); };
+    child.kill = () => { done(null); return true; };
+    queueMicrotask(() => {
+      switch (verb) {
+        case 'image': return done(0, JSON.stringify({ id: CODE_TOOLS_IMAGE_ID, os: 'linux', arch: 'arm64', volumes: null }));
+        case 'create': {
+          const id = String(++n).padStart(64, '0');
+          const label = name => args.find(a => a.startsWith(`io.pi.pwf.${name}=`)).split('=')[1];
+          containers.set(id, { id, name: `/${args[2]}`, trial: label('trial'), actor: label('actor'), nonce: label('nonce'), image: CODE_TOOLS_IMAGE_ID, running: false });
+          return done(0, `${id}\n`);
+        }
+        case 'container': return done(0, JSON.stringify(containers.get(args.at(-1))));
+        case 'start': containers.get(args[1]).running = true; return done(0);
+        case 'exec': { const [, start, end] = args.slice(-3); return done(0, '5\n', `${start}\n${end}:0\n`); }
+        case 'ps': { const key = args.at(-1);
+          return done(0, [...containers.values()].filter(c => key === `id=${c.id}` || key === `label=io.pi.pwf.nonce=${c.nonce}`).map(c => `${c.id}\n`).join('')); }
+        case 'rm': containers.delete(args[2]); return done(0);
+        default: return done(1);
+      }
+    });
+    return child;
+  }
+  return { calls, containers, spawn };
+}
+
+// Simplified pinned-converter body for the payload hook (the qualified converter's surface: tools without
+// additionalProperties, no tool_choice; thinking adaptive/summarized; effort in output_config).
+function anthropicBody(context) {
+  const messages = context.messages.map(m => m.role === 'user' ? { role: 'user', content: m.content }
+    : m.role === 'assistant' ? { role: 'assistant', content: m.content.map(b => b.type === 'toolCall' ? { type: 'tool_use', id: b.id, name: b.name, input: b.arguments }
+      : b.type === 'thinking' ? { type: 'thinking', thinking: b.thinking, signature: b.thinkingSignature } : { type: 'text', text: b.text }) }
+    : { role: 'user', content: [{ type: 'tool_result', tool_use_id: m.toolCallId, content: m.content[0].text, is_error: m.isError }] });
+  return { model: 'claude-sonnet-5-5', messages, system: [{ type: 'text', text: context.systemPrompt }],
+    ...(context.tools ? { tools: context.tools.map(t => ({ name: t.name, description: t.description,
+      input_schema: { type: 'object', properties: t.parameters.properties, required: t.parameters.required }, cache_control: { type: 'ephemeral' } })) } : {}),
+    max_tokens: limits.maxOutputTokens, thinking: { type: 'adaptive', display: 'summarized' }, output_config: { effort: 'high' }, stream: true };
+}
+const usage = { input: 100, output: 20, cacheRead: 5, cacheWrite: 7, tokens: 127 };
+const assistant = (stopReason, content) => ({ role: 'assistant', api: 'cortexkit-anthropic-messages', provider: 'anthropic', model: 'claude-sonnet-5-5',
+  content, usage: { ...usage, totalTokens: 132, cost: { total: 0 } }, stopReason, timestamp: 123 });
+function fakeLane(script, { driftBody } = {}) {
+  const calls = [];
+  const lane = async ({ id, context, signal, onPayload }) => {
+    signal.throwIfAborted();
+    const turn = calls.length, body = anthropicBody(context);
+    if (driftBody) driftBody(body, turn);
+    calls.push({ id, context: structuredClone(context) });
+    try { calls.at(-1).refined = onPayload(body); } catch { return { status: 'UNKNOWN', record: { status: 'UNKNOWN', reason: 'STREAM_CALL_THREW' } }; }
+    const message = script(turn, context);
+    if (message === 'unknown') return { status: 'UNKNOWN', record: { status: 'UNKNOWN', reason: 'PROVIDER_ERROR_EVENT' } };
+    return { status: 'completed', message, record: { status: 'completed', usage, stopReason: message.stopReason } };
+  };
+  return { lane, calls };
+}
+
+const localTmp = fileURLToPath(new URL('../../.tmp/', import.meta.url));
+async function liveFixture(t, { host = liveHost, used = 3 } = {}) {
+  await mkdir(localTmp, { recursive: true });
+  const root = await realpath(await mkdtemp(join(localTmp, 'code-tools-live-')));
+  t.after(async () => {
+    const unlock = async dir => { await chmod(dir, 0o700); for (const e of await readdir(dir, { withFileTypes: true })) if (e.isDirectory()) await unlock(join(dir, e.name)); };
+    await unlock(root); await rm(root, { recursive: true, force: true });
+  });
+  const packet = source('public/packet.json', '{"task":"Find the defect in add.py"}\n'), schema = source('public/answer.json', '{"type":"object"}');
+  const candidate = source('add.py', 'print(2 + 3)\n');
+  const manifest = { schema: 'code-tools-input-v1', fileCount: 1, files: [{ path: candidate.path, bytes: candidate.bytes.length, sha256: candidate.sha256, mode: 0o444 }] };
+  const task = { id: 'addition', kind: 'code-packet', packetPath: packet.path, packetSha256: packet.sha256, answerSchemaPath: schema.path,
+    answerSchemaSha256: schema.sha256, candidateManifestSha256: codeToolsInputManifestSha256(manifest) };
+  const protocol = { kind: 'code-tools-v1', limits, resultRule: 'code-tools-trial-terminal-v1', retentionRule: 'goal-paid-tools-v1' };
+  const table = compileScienceCodeToolsShardTableV2({ ...protocol, tableId: 'live-review', approvalId: 'live-fixture', profiles: [profile], tasks: [task],
+    structures: ['S0'], repetitions: 1, seed: 9, perRunRequestCeiling: 80, orchestrationReserve: 16 });
+  assert.ok(table.ok);
+  const rest = { goalHeadroomRequests: 16, generationLimit: 1, plannedGenerations: 1 };
+  const plan = compileScienceCodeToolsShardPlanV2(table, 1, [packet, schema], { ...rest, requestLimit: 80, requestsUsed: 0, generationsUsed: 0 });
+  assert.ok(plan.ok);
+  const execution = { profile: 'campaign-python-v1', imageId: CODE_TOOLS_IMAGE_ID, planPath: 'public/PLAN.json', runnerPath: 'public/run.py',
+    offlineTestPath: 'public/test.py', paidApproval: 'required', limits: { jobs: 1, jobTimeoutMs: 600_000, memoryMiB: 512, pids: 128, scratchMiB: 64,
+      inputBytes: 10_000, outputBytes: 10_000, campaignRequests: 80, outputTokensPerRequest: limits.maxOutputTokens, campaignConcurrency: 1, trials: 1 } };
+  const paths = [execution.planPath, execution.runnerPath, execution.offlineTestPath, packet.path, schema.path, host.manifestPath, `${host.candidateRoot}/${candidate.path}`];
+  const requestPlan = { ...protocol, ...rest, profile, task, structure: 'S0', approvalId: plan.approvalId, shard: plan.shard, host };
+  const doc = { schemaVersion: 1, name: 'live', goal: { objective: 'Live fixture', criteria: [{ id: 'done', verifier: { kind: 'deterministic',
+    producerId: 'json-exact-value-v1', target: 'artifact', subject: { resultSlot: 'result', artifact: 'control', path: '$.result' },
+    config: { comparison: 'canonical-json-equality', expected: { ok: true } } } }], authority: { allowedPaths: paths, protectedPaths: [],
+    allowedEffects: ['read', 'candidate-write', 'verify', 'execute-offline', 'request-benchmark'], execution: { ...execution, requestPlan } },
+    limits: { requests: 80, generations: 1 }, nesting: { maxDepth: 3 } } };
+  const definition = parseGoalWorkflowSpec(doc), definitionHash = goalHash(definition);
+  const native = { schema: 'goal-campaign-native-plan-v1', campaign: { schema: 'goal-campaign-plan-v1', inputPaths: paths, profiles: [profile],
+    cells: [{ id: 'trial', task: task.id, taskKind: 'code', structure: 'S0', repeats: 1, requestsPerTrial: plan.totals.maxModelTurns,
+      tokensPerTrial: plan.totals.maxModelTurns * (limits.maxContextTokens + limits.maxOutputTokens), toolsPerTrial: 30, secondsPerTrial: 3500,
+      agents: plan.frames.map(f => ({ id: f.role, role: f.role, after: f.handoffsFrom, profileId: profile.id, requests: f.maxModelTurns, tools: f.toolSlots,
+        tokens: f.maxModelTurns * (limits.maxContextTokens + limits.maxOutputTokens), seconds: 3500 })) }],
+    protocol: { seed: 'fixture', trialOrder: ['trial-r1'], trialsPerJob: 1, concurrency: 1, scorerPath: execution.offlineTestPath, primaryScore: 'none',
+      secondaryScore: 'none', formatFailure: 'format-failure', infrastructureFailure: 'infra', dataDisclosure: 'synthetic', tokenAccounting: 'input-output-cache',
+      unknown: 'stop-without-retry', replay: 'forbidden' } }, sdkOptions: [{ profileId: profile.id, maxTokens: limits.maxOutputTokens, temperature: { kind: 'omitted' } }] };
+  const files = [packet, schema, source(execution.planPath, JSON.stringify(native)), source(host.manifestPath, JSON.stringify(manifest)),
+    source(execution.offlineTestPath, '# oracle\n'), source(execution.runnerPath, '# not executed\n'), { ...candidate, path: `${host.candidateRoot}/${candidate.path}` }];
+  const capture = await captureGoalExecutionInputs({ root: join(root, 'capture'), owner: {}, ownerId: 'live-run', epoch: 0, operationId: 'live-op',
+    expectedCandidateHash: 'b'.repeat(64), profileHash: 'c'.repeat(64), writePaths: paths, readPaths: [], files: files.map(({ path, bytes }) => ({ path, bytes, mode: 0o644 })),
+    assertSourceCurrent: () => {}, maxBytes: 10_000, requestPlan: plan, codeToolsHost: { definitionHash, imageId: CODE_TOOLS_IMAGE_ID, spec: parseGoalCodeToolsHostSpec(host) } });
+  const runDir = join(root, 'run'); await mkdir(runDir, { mode: 0o700 });
+  const rootBudget = createGoalRequestBudget(80);
+  for (let i = 0; i < used; i++) rootBudget.reservePaidLaneFrame();
+  const docker = fakeDocker(), custodyRoot = join(runDir, 'goal-code-tools-live-op');
+  const input = (lane, override = {}) => ({ plan, spec: parseGoalCodeToolsHostSpec(host), capture, definition: definition.goal.authority.execution, definitionHash,
+    operationId: 'live-op', runId: 'live-run', generation: 0, custodyRoot, rootBudget, viewedUsed: used, deadline: performance.now() + 120_000,
+    signal: new AbortController().signal, mayStart() {}, lane, docker: { dockerPath: '/fake/docker', endpoint: `unix://${root}/docker.sock`, spawn: docker.spawn }, ...override });
+  return { plan, docker, rootBudget, custodyRoot, input, run: (lane, override) => runWorkflowGoalCodeToolsLive(input(lane, override)) };
+}
+const tool = (id, command) => ({ type: 'toolCall', id, name: 'sandbox_exec', arguments: { command } });
+const think = n => ({ type: 'thinking', thinking: `PRIVATE-REASONING-${n}`, thinkingSignature: `SIG-SECRET-${n}-${'x'.repeat(5000)}` });
+
+test('live runner: signed thinking is replayed exactly but stored only as digests; evidence collects through the live codec', async t => {
+  const f = await liveFixture(t), answer = '{"findings":[]}';
+  const { lane, calls } = fakeLane((turn, context) => {
+    if (turn === 0) {
+      assert.equal(context.systemPrompt, 'Complete the supplied task and return the requested JSON.');
+      assert.match(context.messages[0].content, /^PWF-ACTOR: solver\n\nTask packet \(JSON\):\n\{"task":"Find the defect in add.py"\}$/);
+      assert.equal(context.tools[0].name, 'sandbox_exec');
+      return assistant('toolUse', [think(1), tool('toolu_1', 'cat add.py')]);
+    }
+    if (turn === 1) {
+      // The exact provider thinking block (with signature) precedes the tool call it was emitted with.
+      assert.deepEqual(context.messages[1].content[0], think(1));
+      assert.equal(context.messages[1].api, 'cortexkit-anthropic-messages');
+      assert.equal(context.messages[2].toolCallId, 'toolu_1');
+      assert.equal(JSON.parse(context.messages[2].content[0].text).stdout, '5\n');
+      return assistant('toolUse', [think(2), { type: 'text', text: 'checking' }, tool('toolu_2', 'python -B add.py')]);
+    }
+    assert.deepEqual(context.messages[3].content[0], think(2));
+    return assistant('stop', [think(3), { type: 'text', text: answer }]);
+  });
+  const summary = await f.run(lane);
+  assert.deepEqual([summary.status, summary.requests, summary.settled, summary.toolSlots, summary.unknown], ['known', 3, 3, 2, 0]);
+  assert.equal(summary.final.sha256, sha(answer));
+  assert.deepEqual(calls.map(c => c.refined.tool_choice ?? null), [{ type: 'auto', disable_parallel_tool_use: true }, { type: 'auto', disable_parallel_tool_use: true }, { type: 'auto', disable_parallel_tool_use: true }]);
+  assert.equal(await f.rootBudget.settledRequestCount(), 6);
+  assert.equal(f.docker.containers.size, 0);
+  // No hidden reasoning or signature bytes in any custody file.
+  const walk = dir => readdirSync(dir, { withFileTypes: true }).flatMap(e => e.isDirectory() ? walk(join(dir, e.name)) : [join(dir, e.name)]);
+  for (const file of walk(f.custodyRoot).filter(p => !p.includes('/docker/')))
+    assert.doesNotMatch(readFileSync(file, 'latin1'), /PRIVATE-REASONING|SIG-SECRET/, file);
+  const record = readCodeToolsLiveCustody(f.custodyRoot);
+  assert.equal(record.qualificationSha256, CODE_TOOLS_QUALIFIED_ANTHROPIC.sha256);
+  const scope = bindLiveCodeToolsEvidenceScope(f.plan, record.custody);
+  const pointer = readOfflineCodeToolsPointer(join(f.custodyRoot, 'attempt'), scope);
+  assert.ok(pointer);
+  const collected = collectGoalCodeToolsAnswer(pointer, liveCodeToolsCodec(f.plan, CODE_TOOLS_LIVE_ENVELOPE));
+  assert.deepEqual([collected.status, collected.text, collected.modelTurns, collected.toolSlots], ['collected', answer, 3, 2]);
+  await assert.rejects(f.run(lane), /ROOT_DRIFT/);
+  await assert.rejects(f.run(lane, { viewedUsed: 6 }), /EEXIST/); // a used custody root is never reopened
+  assert.equal(calls.length, 3);
+});
+
+test('live runner: lane UNKNOWN or payload drift holds the Root reservation, stops before any tool and never retries', async t => {
+  for (const mode of ['unknown', 'drift']) {
+    const f = await liveFixture(t);
+    const { lane, calls } = fakeLane(() => mode === 'unknown' ? 'unknown' : assistant('toolUse', [tool('toolu_1', 'id')]),
+      mode === 'drift' ? { driftBody: body => { body.output_config.effort = 'xhigh'; } } : {});
+    const summary = await f.run(lane);
+    assert.deepEqual([summary.status, summary.requests, summary.settled, summary.unknown, summary.toolSlots], ['unknown', 1, 0, 1, 0]);
+    assert.equal(calls.length, 1);
+    assert.equal(f.docker.calls.filter(([v]) => v === 'create').length, 0);
+    assert.equal(await f.rootBudget.settledRequestCount(), null);
+  }
+});
+
+test('live runner refuses a non-qualified spec or Root drift before any model, Docker or custody effect', async t => {
+  const f = await liveFixture(t);
+  const { lane, calls } = fakeLane(() => assert.fail('no model turn'));
+  await assert.rejects(f.run(lane, { spec: { ...f.input(lane).spec, qualification: { ...CODE_TOOLS_QUALIFIED_ANTHROPIC, version: '9.9.9' } } }), /LIVE_BINDING_NOT_QUALIFIED/);
+  await assert.rejects(f.run(lane, { viewedUsed: 2 }), /ROOT_DRIFT/);
+  assert.equal(calls.length, 0); assert.equal(f.docker.calls.length, 0); assert.equal(existsSync(f.custodyRoot), false);
+});
+
+test('campaign admission: the real 07h pilot table is admitted only for the qualified binding', { skip: !existsSync(REF) }, async t => {
+  const { buildPilot } = await import('../../tools/pilot/prepare-goal-codetools.mjs');
+  await mkdir(localTmp, { recursive: true });
+  const root = await realpath(await mkdtemp(join(localTmp, 'code-pilot-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { files, cost } = buildPilot();
+  for (const [rel, bytes] of files) { await mkdir(dirname(join(root, rel)), { recursive: true }); await writeFile(join(root, rel), bytes, { mode: 0o644 }); }
+  const plan = await readGoalCampaignPlan(join(root, 'SHARD-PLAN.json'));
+  assert.deepEqual([plan.runs, plan.codeTools.maxModelTurns, plan.codeTools.toolSlots, plan.perRunCeiling], [2, 62, 60, 80]);
+  assert.equal(goalCampaignCodeToolsQualified(plan.shards), true);
+  assert.deepEqual(plan.shards.map(s => [s.profileId, s.model, s.effort, s.taskId, s.structure, s.codeTools.host.binding]),
+    [1, 2].map(() => ['sonnet55-high', 'claude-sonnet-5-5', 'high', 'code-python-07h', 'S0', CODE_TOOLS_ANTHROPIC_BINDING]));
+  const terms = { stopLineMicros: 30_000_000, perRunCeiling: 80, pin: 'anthropic/claude-sonnet-5-5', launchFactsSha256: 'a'.repeat(64) };
+  const consent = formatGoalCampaignConsent(plan, terms, 120);
+  assert.match(consent, /Run this code-tools campaign \(paid, qualified binding\)/);
+  assert.match(consent, /qualified by 7f7fefc4f189/);
+  assert.doesNotMatch(consent, /paid execution is disabled/);
+  assert.equal(plan.codeTools.maxRunWorstMicros, Math.round(cost.worst.perRunUsd * 1e6));
+  const definition = JSON.parse(readFileSync(join(root, plan.shards[0].definitionPath), 'utf8'));
+  assert.match(formatGoalExecutionConsent({ definition }), /Code tools \(paid, qualified binding\)/);
+  const store = await createGoalCampaign(root, plan, terms, Date.now());
+  assert.equal(store.shards.length, 2);
+  // Any other binding or qualification stays refused, both at admission and when a definition is parsed.
+  const offlineShards = plan.shards.map(s => ({ ...s, codeTools: { ...s.codeTools, host: { ...s.codeTools.host, binding: CODE_TOOLS_OFFLINE_BINDING } } }));
+  assert.equal(goalCampaignCodeToolsQualified(offlineShards), false);
+  await assert.rejects(createGoalCampaign(root, { ...plan, shards: offlineShards }, terms, Date.now()), /disabled/);
+  const foreign = plan.shards.map(s => ({ ...s, codeTools: { ...s.codeTools, host: { ...s.codeTools.host, qualification: { ...CODE_TOOLS_QUALIFIED_ANTHROPIC, identityHash: '0'.repeat(64) } } } }));
+  await assert.rejects(createGoalCampaign(root, { ...plan, shards: foreign }, terms, Date.now()), /disabled/);
+  definition.goal.authority.execution.requestPlan.host.qualification.identityHash = '0'.repeat(64);
+  assert.throws(() => parseGoalWorkflowSpec(definition), /HOST_SPEC|code tools/i);
+  void readFile;
+});

@@ -5,7 +5,8 @@ import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, readFileSync, rea
 import { dirname, join } from 'node:path';
 import { goalExecutionCapturedSnapshot, goalExecutionDockerInputs, readGoalExecutionCapturedFile,
   type CapturedExecutionInputs } from './goal-execution-capture.js';
-import { CODE_TOOLS_COMMAND_SECONDS, CODE_TOOLS_CONTROL_MS, CODE_TOOLS_QUALIFIED_ANTHROPIC, assertCodeToolsLiveSpec, codeToolsSha256,
+import { CODE_TOOLS_COMMAND_SECONDS, CODE_TOOLS_CONTROL_MS, CODE_TOOLS_QUALIFIED_ANTHROPIC, assertCodeToolsLiveSpec, codeToolsProvenanceQualified,
+  codeToolsSha256, isCodeToolsLiveSpec,
   type GoalCodeToolsHostSpec } from './goal-execution-code-tools-contract.js';
 import { createCodeToolsDockerBroker, materializeCodeToolsInput, type CodeToolsDockerOptions } from './goal-execution-code-tools-docker.js';
 import { CODE_TOOLS_LIVE_CONTEXT_FORMAT_SHA256, exact, liveExpand, permitted, type Disclosure, type LiveEnvelope } from './goal-execution-code-tools-codec.js';
@@ -80,6 +81,26 @@ export function codeToolsLiveModel(plan: Pick<ScienceCodeToolsPlan, 'profile' | 
     if (out.status !== 'completed' || bodies !== 1 || !u) return { ...key, status: 'unknown' };
     return { ...key, status: 'known', usage: { input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite }, message: out.message };
   };
+}
+
+/** Gate (pure): the describe-only observation of the ONE native model input is the qualified pin/identity/model with the
+ * sealed effort and maxTokens, and the sealed host spec is the qualified live binding. Throws otherwise. */
+export function assertCodeToolsObservationQualified(observation: unknown, decl: { readonly host?: unknown;
+  readonly profile: { readonly provider: string; readonly model: string; readonly effort: string };
+  readonly limits: { readonly maxOutputTokens: number } }): void {
+  const o = observation as { provenance?: unknown; dto?: { model?: { id?: unknown; provider?: unknown }; options?: { reasoning?: unknown; maxTokens?: unknown } } } | undefined;
+  if (!isCodeToolsLiveSpec(decl.host) || !o || !codeToolsProvenanceQualified(o.provenance, o.dto?.model?.id)
+    || o.dto?.model?.provider !== decl.profile.provider || o.dto?.model?.id !== decl.profile.model
+    || o.dto?.options?.reasoning !== decl.profile.effort || o.dto?.options?.maxTokens !== decl.limits.maxOutputTokens)
+    throw new Error('GOAL_NATIVE_FACTORY_PAID_CODE_TOOLS_QUALIFICATION_MISMATCH');
+}
+/** Gate (pure): the sealed lane profile has exactly one binding with the plan's provider/model/effort/maxTokens. */
+export function assertCodeToolsLaneProfileQualified(profile: unknown, plan: Pick<ScienceCodeToolsPlan, 'profile' | 'limits'>): void {
+  const p = profile as { schema?: unknown; bindings?: readonly { model?: { provider?: unknown; id?: unknown }; options?: { reasoning?: unknown; maxTokens?: unknown } }[] };
+  const b = p?.bindings?.[0];
+  if (p?.schema !== 'goal-paid-extension-lane-profile-v1' || p.bindings?.length !== 1 || b?.model?.provider !== plan.profile.provider
+    || b?.model?.id !== plan.profile.model || b?.options?.reasoning !== plan.profile.effort || b?.options?.maxTokens !== plan.limits.maxOutputTokens)
+    throw new Error('GOAL_NATIVE_FACTORY_PAID_CODE_TOOLS_BINDING_MISMATCH');
 }
 
 export function bindLiveCodeToolsEvidenceScope(plan: ScienceCodeToolsPlan, custody: Omit<GoalPaidToolCustody, 'contextFormatSha256'>): GoalPaidToolScope {
