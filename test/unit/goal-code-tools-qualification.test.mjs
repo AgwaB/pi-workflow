@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { qualifyRegisteredCodeToolsProbe } from '../../.tmp/unit/goal-execution-code-tools-qualification.js';
 import { probeGolden } from '../../tools/release/qualify-code-tools-binding.mjs';
 import { loadProbeRegistry, probePackageDir } from '../../tools/release/code-tools-qualification-pi.mjs';
+import { InMemoryCredentialStore } from '@earendil-works/pi-ai';
 
 // Load an attributed fake through the real Pi loader, registry and v1 wire. No real extension/import of auth state, no network.
 async function setup(t, outcome) {
@@ -61,10 +62,13 @@ export default function fake(pi) {
       yield { type: 'start', partial: message }; yield { type: 'done', message };
     }, async result() { return message; } };
   };
-  pi.registerProvider({ id: 'anthropic', name: 'Fake', auth: {}, getModels: () => [model], stream: streamSimple, streamSimple });
+  pi.registerProvider({ id: 'anthropic', name: 'Fake', auth: { apiKey: { check: () => ({ source: 'fake', type: 'api_key' }) } }, getModels: () => [model], stream: streamSimple, streamSimple });
 }`;
   writeFileSync(join(pkg, 'dist', 'index.js'), program);
-  const binding = await loadProbeRegistry(scratch, agentDir), commands = [];
+  // In-memory only (no credential file): a dummy api-key entry makes the provider configured, as a signed-in real session is.
+  const credentials = new InMemoryCredentialStore();
+  await credentials.modify('anthropic', () => ({ type: 'api_key', key: 'fixture-not-a-key' }));
+  const binding = await loadProbeRegistry(scratch, agentDir, { credentials }), commands = [];
   t.after(() => binding.close());
   const runFixedCommand = async cmd => { commands.push(cmd); return commands.length === 1 ? 'probe-one\n' : '1\n'; };
   return { binding, commands, runFixedCommand, run: () => qualifyRegisteredCodeToolsProbe({ ...binding, runFixedCommand }) };

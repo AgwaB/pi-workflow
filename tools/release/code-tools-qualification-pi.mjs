@@ -5,7 +5,7 @@ import { computeGoalProviderExtensionPin, assertGoalProviderExtensionPin, instal
   from '../../.tmp/unit/goal-provider-extension.js';
 import { ANTHROPIC_CODE_TOOLS_PROBE as P } from '../../.tmp/unit/goal-execution-code-tools-anthropic.js';
 
-export async function loadProbeRegistry(scratch, agentDir) {
+export async function loadProbeRegistry(scratch, agentDir, { credentials } = {}) {
   const pin = computeGoalProviderExtensionPin(P.api, agentDir);
   const anchor = fileURLToPath(new URL('./code-tools-qualification-anchor.mjs', import.meta.url));
   const { DefaultResourceLoader, ExtensionRunner, ModelRegistry, ModelRuntime, SessionManager, SettingsManager } =
@@ -18,7 +18,8 @@ export async function loadProbeRegistry(scratch, agentDir) {
     additionalExtensionPaths: [anchor, pin.entry] });
   // As a real Pi session (the v1 paid lane): the runtime uses Pi's own default credential storage under the agent dir so the
   // pinned provider's model is available; this process never reads or prints the credential files itself.
-  const runtime = await ModelRuntime.create({ modelsPath: null, allowModelNetwork: false });
+  // Tests pass an in-memory store so they never touch credential files.
+  const runtime = await ModelRuntime.create({ ...(credentials ? { credentials } : {}), modelsPath: null, allowModelNetwork: false });
   const registry = new ModelRegistry(runtime);
   assertGoalProviderExtensionPin(pin, agentDir);
   await loader.reload();
