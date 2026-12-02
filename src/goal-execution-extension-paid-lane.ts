@@ -113,7 +113,9 @@ export function openGoalPaidLane(input: Readonly<{ bindings: readonly GoalPaidLa
   const seen = new Set<string>();
   let used = 0, published = false;
   return Object.freeze({
-    async frame(frame: Readonly<{ id: string; bindingId: string; context: unknown; signal?: AbortSignal }>) {
+    async frame(frame: Readonly<{ id: string; bindingId: string; context: unknown; signal?: AbortSignal;
+      /** Code-tools v2 only: the qualified body check/refinement hook, passed to the ONE stream call. */
+      onPayload?: (body: unknown) => unknown }>) {
       if (published) refuse("PUBLISHED_NO_REPLAY");
       const binding = byId.get(frame.bindingId);
       if (!binding) refuse("BINDING_UNKNOWN");
@@ -133,7 +135,7 @@ export function openGoalPaidLane(input: Readonly<{ bindings: readonly GoalPaidLa
       assertObservedIdentity(binding); // HM-H2: same provider object/streamSimple as phase A, before EVERY frame.
       used++; // reserved BEFORE the stream call (wire also reserves); refusals before call are not counted by the wire.
       let result;
-      try { result = await wire.frame(frame.context, frame.signal); } catch (e) {
+      try { result = await wire.frame(frame.context, frame.signal, frame.onPayload); } catch (e) {
         if (!/IDENTITY_DRIFT|WIRE_POISONED|WIRE_BUSY|CEILING/.test(String((e as Error)?.message))) throw e;
         used--; throw e; // refused before any stream call: not consumed
       }

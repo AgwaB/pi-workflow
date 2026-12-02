@@ -1,0 +1,202 @@
+// Live host composition for the ONE qualified paid binding (pinned @cortexkit/pi-anthropic-auth 2.6.0 /
+// claude-sonnet-5-5). The paid stream call is the caller's opened pinned-extension lane (v1 wire, ledger,
+// receipts); this module adds no SDK, credential, network or retry path of its own.
+import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, writeSync, fsyncSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { goalExecutionCapturedSnapshot, goalExecutionDockerInputs, readGoalExecutionCapturedFile,
+  type CapturedExecutionInputs } from './goal-execution-capture.js';
+import { CODE_TOOLS_COMMAND_SECONDS, CODE_TOOLS_CONTROL_MS, CODE_TOOLS_QUALIFIED_ANTHROPIC, assertCodeToolsLiveSpec, codeToolsSha256,
+  type GoalCodeToolsHostSpec } from './goal-execution-code-tools-contract.js';
+import { createCodeToolsDockerBroker, materializeCodeToolsInput, type CodeToolsDockerOptions } from './goal-execution-code-tools-docker.js';
+import { CODE_TOOLS_LIVE_CONTEXT_FORMAT_SHA256, exact, liveExpand, permitted, type Disclosure, type LiveEnvelope } from './goal-execution-code-tools-codec.js';
+import { refineProbeToolSurface } from './goal-execution-code-tools-anthropic.js';
+import { createLiveCodeToolsBinding, runReleasedWorkflowGoalCodeTools, type CodeToolsSummary, type FixtureWireResult,
+  type WireRequest } from './goal-execution-code-tools-frames.js';
+import { createOfflineCodeToolsSettlement, type CodeToolsRoot } from './goal-execution-code-tools-settlement.js';
+import { createGoalPaidToolEvidence, goalPaidToolScope, GOAL_PAID_TOOL_RETENTION, type GoalPaidToolCustody,
+  type GoalPaidToolScope } from './goal-paid-tool-evidence.js';
+import type { ScienceCodeToolsPlan } from './goal-execution-science-request-plan.js';
+import { codeToolsPlanBudgetCurrent, codeToolsVerifyCaptureManifest, parseCodeToolsManifest, qualifyCodeToolsNativePlan } from './goal-execution-code-tools-host.js';
+import { parseGoalCampaignNativePlan } from './goal-execution-native-options.js';
+import type { GoalExecutionAuthority } from './goal-execution-policy.js';
+import { goalJson, goalWorkflowInput } from './goal-json.js';
+
+export const CODE_TOOLS_LIVE_ENVELOPE: LiveEnvelope = Object.freeze({ api: CODE_TOOLS_QUALIFIED_ANTHROPIC.api,
+  provider: CODE_TOOLS_QUALIFIED_ANTHROPIC.providerId, model: CODE_TOOLS_QUALIFIED_ANTHROPIC.model });
+export const CODE_TOOLS_LIVE_DOCKER = '/opt/homebrew/bin/docker' as const;
+/** Host policy text bound into the evidence scope (reader ACL / retention / disposal). */
+export const CODE_TOOLS_LIVE_RETENTION_POLICY = 'goal-paid-tools-v1 live pilot: run-private files (0700/0600) under the Goal run directory '
+  + 'of the owner workspace; readers: the owner and the offline scoring bridge on this host; no backup, upload or automatic deletion; '
+  + 'the owner deletes the run directory after review or at expiry.';
+export const CODE_TOOLS_LIVE_RETENTION_POLICY_SHA256 = codeToolsSha256(CODE_TOOLS_LIVE_RETENTION_POLICY);
+export const CODE_TOOLS_LIVE_CUSTODY_SCHEMA = 'goal-code-tools-live-custody-v1' as const;
+
+/** Conservative secret screen for source, context, responses and tool output (not provider-grade DLP). A hit stops
+ * the trial as quarantined; nothing is printed. */
+const SECRET = [/sk-ant-[A-Za-z0-9_-]{8,}/, /-----BEGIN [A-Z ]*PRIVATE KEY-----/, /\bAKIA[0-9A-Z]{16}\b/, /\bgh[pousr]_[A-Za-z0-9]{30,}/,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}/, /\bsk-(?:proj-)?[A-Za-z0-9]{32,}/];
+export const codeToolsLiveDisclosure: Disclosure = (_kind, bytes) => {
+  const text = Buffer.from(bytes).toString('latin1');
+  return !SECRET.some(rx => rx.test(text));
+};
+
+const plain = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const fail = (code: string): never => { throw new Error(`GOAL_CODE_TOOLS_LIVE_${code}`); };
+
+/** The pinned converter's body for ONE turn: exact model/effort/max_tokens and adaptive thinking, paired
+ * tool_use/tool_result ids, then the qualified tool surface (single sandbox_exec, no parallel use) or none. */
+export function codeToolsLivePayload(body: unknown, plan: Pick<ScienceCodeToolsPlan, 'profile' | 'limits'>, toolsEnabled: boolean) {
+  if (!plain(body) || body.model !== plan.profile.model || body.max_tokens !== plan.limits.maxOutputTokens || body.stream !== true
+    || !exact(body.output_config, ['effort']) || body.output_config.effort !== plan.profile.effort
+    || !plain(body.thinking) || body.thinking.type !== 'adaptive' || !Array.isArray(body.messages)) return fail('PAYLOAD');
+  const uses: string[] = [], results: string[] = [];
+  for (const m of body.messages) {
+    if (!plain(m) || !Array.isArray(m.content)) continue;
+    for (const block of m.content) {
+      if (!plain(block)) continue;
+      if (block.type === 'tool_use') { if (m.role !== 'assistant' || block.name !== 'sandbox_exec') return fail('PAYLOAD_USE'); uses.push(String(block.id)); }
+      if (block.type === 'tool_result') { if (m.role !== 'user') return fail('PAYLOAD_RESULT'); results.push(String(block.tool_use_id)); }
+    }
+  }
+  if (goalJson(uses) !== goalJson(results) || new Set(uses).size !== uses.length) return fail('PAYLOAD_PAIRS');
+  return refineProbeToolSurface(body, toolsEnabled);
+}
+
+export type CodeToolsLaneCall = (input: { readonly id: string; readonly context: unknown; readonly signal: AbortSignal;
+  readonly onPayload: (body: unknown) => unknown }) => Promise<{ readonly status: 'completed' | 'UNKNOWN'; readonly message?: unknown;
+    readonly record: { readonly usage?: { readonly input: number; readonly output: number; readonly cacheRead: number; readonly cacheWrite: number } } }>;
+
+/** One model turn through the opened lane. Anything but one completed stream call with exactly one observed body is UNKNOWN. */
+export function codeToolsLiveModel(plan: Pick<ScienceCodeToolsPlan, 'profile' | 'limits'>, lane: CodeToolsLaneCall) {
+  return async (request: WireRequest, hidden: Parameters<typeof liveExpand>[1]): Promise<FixtureWireResult> => {
+    const key = { id: request.id, contextSha256: request.contextSha256, frame: request.frame, turn: request.turn };
+    if (codeToolsSha256(request.wire) !== request.contextSha256) return fail('CONTEXT_DIGEST');
+    const enabled = (JSON.parse(request.wire) as { toolChoice?: unknown }).toolChoice === 'auto';
+    const context = liveExpand(request.wire, hidden);
+    let bodies = 0;
+    const out = await lane({ id: request.id, context, signal: request.signal,
+      onPayload: body => { bodies++; return codeToolsLivePayload(body, plan, enabled); } });
+    const u = out.record?.usage;
+    if (out.status !== 'completed' || bodies !== 1 || !u) return { ...key, status: 'unknown' };
+    return { ...key, status: 'known', usage: { input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite }, message: out.message };
+  };
+}
+
+export function bindLiveCodeToolsEvidenceScope(plan: ScienceCodeToolsPlan, custody: Omit<GoalPaidToolCustody, 'contextFormatSha256'>): GoalPaidToolScope {
+  return goalPaidToolScope(plan, { ...custody, contextFormatSha256: CODE_TOOLS_LIVE_CONTEXT_FORMAT_SHA256 });
+}
+
+function privateDir(path: string) {
+  const s = lstatSync(path);
+  if (realpathSync(path) !== path || !s.isDirectory() || s.uid !== process.getuid?.() || (s.mode & 0o7777) !== 0o700)
+    fail('CUSTODY');
+}
+function writeExclusive(path: string, bytes: Buffer) {
+  const fd = openSync(path, 'wx', 0o600);
+  try { writeSync(fd, bytes); fsyncSync(fd); } finally { closeSync(fd); }
+  chmodSync(path, 0o600);
+}
+
+export interface CodeToolsLiveCustodyRecord {
+  readonly schema: typeof CODE_TOOLS_LIVE_CUSTODY_SCHEMA; readonly custody: Omit<GoalPaidToolCustody, 'contextFormatSha256'>;
+  readonly planSha256: string; readonly shard: ScienceCodeToolsPlan['shard']; readonly contextFormatSha256: string;
+  readonly qualificationSha256: string;
+}
+/** Scoring-side reader: the custody record is host DATA; the bridge recompiles the plan from the sealed shard files
+ * and requires the Root-side scope fingerprint written before the first effect to match. */
+export function readCodeToolsLiveCustody(root: string): CodeToolsLiveCustodyRecord {
+  privateDir(root);
+  const path = join(root, 'custody.json'), s = lstatSync(path);
+  if (!s.isFile() || s.nlink !== 1 || (s.mode & 0o7777) !== 0o600 || s.size > 32_768) fail('CUSTODY_RECORD');
+  const record = JSON.parse(readFileSync(path, 'utf8')) as CodeToolsLiveCustodyRecord;
+  if (record.schema !== CODE_TOOLS_LIVE_CUSTODY_SCHEMA || record.contextFormatSha256 !== CODE_TOOLS_LIVE_CONTEXT_FORMAT_SHA256
+    || record.qualificationSha256 !== CODE_TOOLS_QUALIFIED_ANTHROPIC.sha256) fail('CUSTODY_RECORD');
+  return record;
+}
+
+export interface CodeToolsLiveInput {
+  readonly plan: ScienceCodeToolsPlan; readonly spec: GoalCodeToolsHostSpec; readonly capture: CapturedExecutionInputs;
+  readonly definition: GoalExecutionAuthority; readonly definitionHash: string; readonly operationId: string; readonly runId: string;
+  readonly generation: number;
+  /** Fresh absolute path under the Goal run directory (created here, 0700). */
+  readonly custodyRoot: string;
+  readonly rootBudget: CodeToolsRoot; readonly viewedUsed: number; readonly deadline: number; readonly signal: AbortSignal;
+  mayStart(): void | Promise<void>;
+  readonly lane: CodeToolsLaneCall;
+  readonly docker: Omit<CodeToolsDockerOptions, 'commandSeconds' | 'controlTimeoutMs' | 'stateRoot'>;
+  readonly disclose?: Disclosure;
+  /** Owner retention window in days (≤ the sealed retainDays). */
+  readonly retainDays?: number;
+}
+const failedEndpoints = new Set<string>();
+
+/** Paid v2 trial for the qualified binding. The caller has already verified the release, the grant, the lane view
+ * (pinned provenance == qualification) and the current Root budget; everything is re-checked here before effects. */
+export async function runWorkflowGoalCodeToolsLive(input: CodeToolsLiveInput): Promise<CodeToolsSummary> {
+  const { plan, capture, definition, spec } = input;
+  assertCodeToolsLiveSpec(spec);
+  if (failedEndpoints.has(input.docker.endpoint)) fail('DOCKER_FENCED');
+  const committed = goalExecutionDockerInputs(capture).commitment, snapshot = goalExecutionCapturedSnapshot(capture);
+  if (!committed.codeToolsPlan || committed.codeToolsPlan.planSha256 !== plan.planSha256 || goalJson(committed.codeToolsPlan.spec) !== goalJson(spec)
+    || committed.codeToolsPlan.definitionHash !== input.definitionHash || plan.profile.provider !== CODE_TOOLS_LIVE_ENVELOPE.provider
+    || plan.profile.model !== CODE_TOOLS_LIVE_ENVELOPE.model || !plan.shard) fail('PLAN_BINDING');
+  const disclose = input.disclose ?? codeToolsLiveDisclosure;
+  const live = async () => {
+    input.signal.throwIfAborted();
+    if (performance.now() >= input.deadline) fail('DEADLINE');
+    await input.mayStart();
+    input.signal.throwIfAborted();
+  };
+  await live();
+  const initial = input.rootBudget.ceilingSnapshot();
+  if (initial.limit === undefined || initial.used !== input.viewedUsed) fail('ROOT_DRIFT');
+  codeToolsPlanBudgetCurrent(plan, initial.used, initial.limit!);
+  const manifestBytes = await readGoalExecutionCapturedFile(capture, spec.manifestPath, 2 * 1024 * 1024);
+  const nativeBytes = await readGoalExecutionCapturedFile(capture, definition.planPath, 256 * 1024);
+  const manifest = parseCodeToolsManifest(manifestBytes, plan.task.candidateManifestSha256);
+  qualifyCodeToolsNativePlan(parseGoalCampaignNativePlan(goalWorkflowInput(new TextDecoder('utf-8', { fatal: true }).decode(nativeBytes))),
+    definition, plan, manifest);
+  const paths = codeToolsVerifyCaptureManifest(capture, plan, manifest), files = [];
+  for (let i = 0; i < paths.length; i++) files.push({ path: manifest.files[i]!.path,
+    bytes: await readGoalExecutionCapturedFile(capture, paths[i]!, Math.max(1, manifest.files[i]!.bytes)) });
+  if (files.some(file => !permitted(disclose, 'source', file.bytes))) fail('SOURCE_QUARANTINED');
+  await live();
+  // Custody: <run>/goal-code-tools-<op>/{custody.json, docker/, attempt/{evidence,root}}; exclusive, private.
+  privateParent(dirname(input.custodyRoot));
+  mkdirSync(input.custodyRoot, { mode: 0o700 });
+  chmodSync(input.custodyRoot, 0o700);
+  privateDir(input.custodyRoot);
+  const stateRoot = join(input.custodyRoot, 'docker'), attemptPath = join(input.custodyRoot, 'attempt');
+  mkdirSync(stateRoot, { mode: 0o700 }); chmodSync(stateRoot, 0o700);
+  const days = Math.min(input.retainDays ?? spec.retention.retainDays, spec.retention.retainDays);
+  const custody = { runId: input.runId, attemptId: input.operationId, generation: input.generation, operationId: input.operationId,
+    captureSha256: snapshot.snapshotHash, consentSha256: input.definitionHash, profileSha256: snapshot.profileHash,
+    imageSha256: definition.imageId.slice('sha256:'.length), toolSchemaSha256: spec.toolSha256,
+    retention: { schema: GOAL_PAID_TOOL_RETENTION, expiresAtMs: Date.now() + days * 86_400_000,
+      policySha256: CODE_TOOLS_LIVE_RETENTION_POLICY_SHA256, maxStoreBytes: spec.retention.maxBytes } } as const;
+  const scope = bindLiveCodeToolsEvidenceScope(plan, custody);
+  const record: CodeToolsLiveCustodyRecord = { schema: CODE_TOOLS_LIVE_CUSTODY_SCHEMA, custody, planSha256: plan.planSha256, shard: plan.shard,
+    contextFormatSha256: CODE_TOOLS_LIVE_CONTEXT_FORMAT_SHA256, qualificationSha256: spec.qualification!.sha256 };
+  writeExclusive(join(input.custodyRoot, 'custody.json'), Buffer.from(JSON.stringify(record, null, 1) + '\n'));
+  const staged = await materializeCodeToolsInput(stateRoot, manifest, plan.task.candidateManifestSha256, files);
+  const broker = await createCodeToolsDockerBroker({ ...input.docker, stateRoot, commandSeconds: CODE_TOOLS_COMMAND_SECONDS, controlTimeoutMs: CODE_TOOLS_CONTROL_MS });
+  await live();
+  if (!(await broker.supportCheckCodeTools()).ok) fail('DOCKER_SUPPORT');
+  const ledger = await createOfflineCodeToolsSettlement(attemptPath, scope, input.rootBudget);
+  const evidence = createGoalPaidToolEvidence(join(attemptPath, 'evidence'), scope);
+  const binding = createLiveCodeToolsBinding({ planSha256: plan.planSha256, profile: plan.profile, spec }, CODE_TOOLS_LIVE_ENVELOPE,
+    codeToolsLiveModel(plan, input.lane));
+  let summary: CodeToolsSummary;
+  try {
+    summary = await runReleasedWorkflowGoalCodeTools(plan, { spec, binding, scope, viewedUsed: input.viewedUsed, deadline: input.deadline,
+      signal: input.signal, ledger, evidence, disclose, mayStart: live,
+      openRole: frame => broker.openRole({ trialId: plan.trialId, actor: frame.role, toolSlots: frame.toolSlots,
+        input: staged, manifestSha256: plan.task.candidateManifestSha256 }) });
+  } finally { evidence.close(); }
+  if (summary.cleanupUnconfirmed) failedEndpoints.add(input.docker.endpoint);
+  return summary;
+}
+function privateParent(path: string) {
+  const s = lstatSync(path);
+  if (realpathSync(path) !== path || !s.isDirectory() || s.uid !== process.getuid?.() || (s.mode & 0o022) !== 0) fail('CUSTODY_PARENT');
+}

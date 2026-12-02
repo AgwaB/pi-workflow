@@ -1,6 +1,8 @@
 // Host-only V2 runner. No SDK, credentials or provider transport is installed here.
-import { CODE_TOOLS_OFFLINE_BINDING, CODE_TOOLS_SLOT_MS, CODE_TOOLS_TURN_MS, codeToolsPrice, type GoalCodeToolsHostSpec } from './goal-execution-code-tools-contract.js';
-import { byteLength, classify, data, exact, nat, permitted, rolePrompt, serialize, timestamp, toolReply, type Classified, type Disclosure } from './goal-execution-code-tools-codec.js';
+import { CODE_TOOLS_OFFLINE_BINDING, CODE_TOOLS_SLOT_MS, assertCodeToolsLiveSpec, codeToolsPrice, codeToolsTurnMs,
+  type GoalCodeToolsHostSpec } from './goal-execution-code-tools-contract.js';
+import { byteLength, classify, data, exact, liveNormalize, liveSerialize, nat, permitted, rolePrompt, serialize, timestamp, toolReply,
+  type Classified, type Disclosure, type HiddenThinking, type LiveEnvelope } from './goal-execution-code-tools-codec.js';
 import { codeToolsPlanBudgetCurrent } from './goal-execution-code-tools-host.js';
 import { runSealedCodeTool, type CodeToolsDockerRole, type CodeToolsExecResult, type CodeToolsCleanup } from './goal-execution-code-tools-docker.js';
 import { goalJson } from './goal-json.js';
@@ -17,17 +19,35 @@ interface TurnKey { readonly id: string; readonly contextSha256: string; readonl
 export interface CodeToolsFixturePlan {
   readonly planSha256: string; readonly profile: ScienceCodeToolsPlan['profile']; readonly spec: GoalCodeToolsHostSpec;
 }
-interface WireRequest extends TurnKey { readonly wire: string; readonly signal: AbortSignal }
-interface FixtureWireResult extends TurnKey { readonly status: 'known' | 'unknown'; readonly usage?: unknown; readonly message?: unknown }
+export interface WireRequest extends TurnKey { readonly wire: string; readonly signal: AbortSignal }
+export interface FixtureWireResult extends TurnKey { readonly status: 'known' | 'unknown'; readonly usage?: unknown; readonly message?: unknown }
 const brand: unique symbol = Symbol('offline code-tool binding');
 export interface OfflineCodeToolsBinding { readonly [brand]: true }
-const bindings = new WeakMap<OfflineCodeToolsBinding, { seal: string; model: (request: WireRequest) => Promise<FixtureWireResult> }>();
+interface BindingRecord {
+  seal: string; model: (request: WireRequest) => Promise<FixtureWireResult>;
+  /** Live pinned binding only: provider envelope and the in-memory hidden thinking store. */
+  live?: { envelope: LiveEnvelope; hidden: HiddenThinking };
+}
+const bindings = new WeakMap<OfflineCodeToolsBinding, BindingRecord>();
 const bindingSeal = (p: CodeToolsFixturePlan) => goalJson({ planSha256: p.planSha256, profile: p.profile, spec: p.spec });
 export function createOfflineCodeToolsBinding(p: CodeToolsFixturePlan, model: (request: WireRequest) => Promise<FixtureWireResult>): OfflineCodeToolsBinding {
   if (p.spec.binding !== CODE_TOOLS_OFFLINE_BINDING || p.profile.effort !== 'off' || typeof model !== 'function')
     throw new Error('GOAL_CODE_TOOLS_FIXTURE_BINDING_REQUIRED');
   const handle: OfflineCodeToolsBinding = Object.freeze({ [brand]: true as const });
   bindings.set(handle, { seal: bindingSeal(p), model });
+  return handle;
+}
+/** The qualified live binding: `model` receives the evidence-form wire and must expand it with `hidden`
+ * (liveExpand) before the ONE stream call. Only the allowlisted qualified spec is admitted. */
+export function createLiveCodeToolsBinding(p: CodeToolsFixturePlan, envelope: LiveEnvelope,
+  model: (request: WireRequest, hidden: HiddenThinking) => Promise<FixtureWireResult>): OfflineCodeToolsBinding {
+  assertCodeToolsLiveSpec(p.spec);
+  if (typeof model !== 'function' || p.profile.provider !== p.spec.qualification!.providerId || p.profile.model !== p.spec.qualification!.model
+    || envelope.provider !== p.spec.qualification!.providerId || envelope.api !== p.spec.qualification!.api || envelope.model !== p.spec.qualification!.model)
+    throw new Error('GOAL_CODE_TOOLS_LIVE_BINDING_REQUIRED');
+  const handle: OfflineCodeToolsBinding = Object.freeze({ [brand]: true as const });
+  const hidden: HiddenThinking = new Map();
+  bindings.set(handle, { seal: bindingSeal(p), model: request => model(request, hidden), live: { envelope: Object.freeze({ ...envelope }), hidden } });
   return handle;
 }
 export function assertOfflineCodeToolsBinding(binding: OfflineCodeToolsBinding, p: CodeToolsFixturePlan): void {
@@ -76,7 +96,12 @@ export async function runWorkflowGoalPaidCodeToolFrames(input: CodeToolsRunnerIn
   assertOfflineCodeToolsBinding(binding, { planSha256: plan.planSha256, profile: plan.profile, spec });
   if (consumed.has(binding)) throw new Error('GOAL_CODE_TOOLS_NO_REPLAY');
   consumed.add(binding);
-  const model = bindings.get(binding)!.model, initial = ledger.snapshot();
+  const record = bindings.get(binding)!, model = record.model, initial = ledger.snapshot(), live = record.live;
+  const wireOf = (messages: readonly unknown[], enabled: boolean) => live ? liveSerialize(plan, messages, enabled) : serialize(plan, messages, enabled);
+  const classifyReply = (message: unknown, tick: number, enabled: boolean, cap: boolean): Classified => live
+    ? classify(liveNormalize(message, live.envelope, live.hidden), tick, enabled, ids, l, cap, input.disclose, live.envelope)
+    : classify(message, tick, enabled, ids, l, cap, input.disclose);
+  const turnMs = codeToolsTurnMs(spec);
   codeToolsPlanBudgetCurrent(plan, initial.used, initial.limit);
   if (input.viewedUsed !== initial.used || scope.planSha256 !== plan.planSha256) throw new Error('GOAL_CODE_TOOLS_ROOT_OR_SCOPE_DRIFT');
   let requests = 0, settled = 0, unknown = 0, toolSlots = 0, knownMicros = 0, heldMicros = 0;
@@ -142,7 +167,7 @@ export async function runWorkflowGoalPaidCodeToolFrames(input: CodeToolsRunnerIn
       for (let turn = 0; turn < frame.maxModelTurns; turn++) {
         if (!await check()) return false;
         const toolsEnabled = turn < frame.toolSlots && !closed;
-        const wire = serialize(plan, history, toolsEnabled), reserve = l.framingReserveBytes;
+        const wire = wireOf(history, toolsEnabled), reserve = l.framingReserveBytes;
         if (byteLength(wire) + reserve > l.maxContextBytes || byteLength(wire) + reserve > l.maxContextTokens)
           return stop('format-failure', 'context-limit', { kind: 'format-failure', cause: 'context-cap' });
         if (!permitted(input.disclose, 'context', Buffer.from(wire))) return local('context-quarantined', 'quarantined');
@@ -182,7 +207,7 @@ export async function runWorkflowGoalPaidCodeToolFrames(input: CodeToolsRunnerIn
         }
         let reply: FixtureWireResult;
         try {
-          const signal = timedSignal(input.signal, input.deadline, CODE_TOOLS_TURN_MS);
+          const signal = timedSignal(input.signal, input.deadline, turnMs);
           reply = await abortable(signal, () => model({ ...key, wire, signal }));
         } catch { return await markUnknown('transport'); }
         if (!reply || !keyMatches(reply, key) || reply.status !== 'known') return await markUnknown('ack');
@@ -192,8 +217,8 @@ export async function runWorkflowGoalPaidCodeToolFrames(input: CodeToolsRunnerIn
         const total = (inTokens * BigInt(price.inputNanoUsd) + BigInt(usage.output) * BigInt(price.outputNanoUsd) + 999n) / 1000n;
         const micros = total <= BigInt(Number.MAX_SAFE_INTEGER - knownMicros) ? Number(total) : null;
         let classified: Classified;
-        try { classified = classify(reply.message, timestamp(frame.index, turn) + 1, toolsEnabled, ids, l,
-          micros === null || inTokens > BigInt(l.maxContextTokens) || usage.output > l.maxOutputTokens, input.disclose); }
+        try { classified = classifyReply(reply.message, timestamp(frame.index, turn) + 1, toolsEnabled,
+          micros === null || inTokens > BigInt(l.maxContextTokens) || usage.output > l.maxOutputTokens); }
         catch { classified = { kind: 'format-failure', stopReason: 'other', format: 'tool-envelope', cause: 'assistant-envelope', response: null }; }
         const text = classified.kind === 'text' ? data(classified.text) : undefined;
         const assistant = classified.kind === 'tool-call' ? data(classified.assistant) : undefined;

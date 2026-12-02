@@ -53,6 +53,7 @@ import { parseGoalNativeOutputPublication, prepareGoalNativePublicationOutputs }
 import { arr, digest, goalHash, id, obj, parse, str } from "./goal-json.js";
 import { captureGoalExecutionInputs, type CapturedExecutionInputs } from "./goal-execution-capture.js";
 import { offlineCodeToolsProfileHash, parseCodeToolsManifest, qualifyCodeToolsDefinition, sealWorkflowGoalCodeToolsPlan } from "./goal-execution-code-tools-host.js";
+import { isCodeToolsLiveSpec } from "./goal-execution-code-tools-contract.js";
 import { compileScienceRequestPlanV1, type ScienceCodeToolsPlan, type ScienceRequestPlan, type ScienceRefusal, type ScienceStructure } from "./goal-execution-science-request-plan.js";
 import type { GoalExecutionRequestPlanDeclaration } from "./goal-execution-policy.js";
 import { createTaskRunRecord, deriveRunStatus, fromProjectPath, queueRunLeaseAfterRelease, readCompiledWorkflow, readJson, readRunRecord, readWorkflowStopIntent, taskDir, toProjectPath, workflowRunDir, type RunLeaseAfterReleaseWait } from "./store.js";
@@ -4855,8 +4856,10 @@ function executionRouteQualifies(input: PolicyPreparation, scope: PolicyScopeSna
   try {
     const authority = definition.goal.authority, execution = authority.execution;
     if (!execution || !scope || !policyScopeUnchanged(input, scope)) return false;
-    // An offline fixture qualification is NOT production (including Goal-work) authority.
-    if (execution.requestPlan && "kind" in execution.requestPlan) return false;
+    // An offline fixture qualification is NOT production (including Goal-work) authority. Only the ONE
+    // parent-qualified live binding (exact qualification identity in the sealed host spec) reaches the paid
+    // consent; the private factory re-checks the live pinned provenance before any effect.
+    if (execution.requestPlan && "kind" in execution.requestPlan && !isCodeToolsLiveSpec(execution.requestPlan.host)) return false;
     if (derivedGoalInputs.get(input) || scope.ancestryRootRunId !== scope.parentRunId) return false;
     if (scope.recovery !== undefined || authority.referencePaths?.length) return false;
     if (!broker.workflowGoalInitialSdkPortAvailable(host)) return false;
@@ -8644,7 +8647,8 @@ export async function captureWorkflowGoalExecutionInputs(handle: PreparedWorkflo
       if (!requestPlan.ok) throw new Error(`GOAL_CODE_TOOLS_PLAN_REFUSED:${requestPlan.code}`);
       if (requestPlan.schema !== "science-request-plan-v2") throw new Error("GOAL_CODE_TOOLS_CAPTURE_SCHEMA");
       const spec = qualifyCodeToolsDefinition(context.execution, requestPlan, context.requestCap);
-      if (captured.profileHash !== offlineCodeToolsProfileHash(requestPlan, spec)) throw new Error("GOAL_CODE_TOOLS_PROFILE_DRIFT");
+      // Fixture: the synthetic profile identity. Live: the lane profile hash, bound by the paid factory (phase A/B).
+      if (!isCodeToolsLiveSpec(spec) && captured.profileHash !== offlineCodeToolsProfileHash(requestPlan, spec)) throw new Error("GOAL_CODE_TOOLS_PROFILE_DRIFT");
       const manifestBytes = observed.files.find(file => file.path === spec.manifestPath)?.bytes;
       if (!manifestBytes) throw new Error("GOAL_CODE_TOOLS_MANIFEST_MISSING");
       parseCodeToolsManifest(manifestBytes, requestPlan.task.candidateManifestSha256);

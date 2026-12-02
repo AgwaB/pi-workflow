@@ -5080,7 +5080,9 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 			throw new Error("Usage: /workflow goal campaign <plan> [--stop-line <usd>] [--worker <k>/<n>]");
 		const partition = workerText ? campaign.goalCampaignPartition(Number(workerText.split("/")[0]), Number(workerText.split("/")[1])) : undefined;
 		const plan = await campaign.readGoalCampaignPlan(resolvePath(ctx.cwd, sub));
-		if (plan.codeTools) throw new Error("Code-tools plans are for offline review only; this command cannot start a run.");
+		// Code-tools v2: only a table whose every shard seals the ONE parent-qualified live binding can start.
+		if (plan.codeTools && !campaign.goalCampaignCodeToolsQualified(plan.shards))
+			throw new Error("Code-tools plans are for offline review only; this command cannot start a run.");
 		stopText ??= (await ctx.ui.input("Stop line in USD (no next run starts once settled cost reaches it)"))?.trim();
 		const stopUsd = Number(String(stopText ?? "").replace(/^\$/u, "").replace(/,/gu, ""));
 		if (!stopText || !Number.isFinite(stopUsd) || stopUsd <= 0) { emit(ctx, "Campaign not started: a stop line is needed.", "info"); return; }
@@ -5159,8 +5161,10 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 		// consent bound uses); a paid cost that is not known counts at one run's worst case (the consent's in-flight bound).
 		const index = campaign.goalCampaignLedgerIndexOfRun((await store.readLedger()).runs, runId); // A9 review RUN-01: also restarted attempts
 		const shard = store.shards.find((entry) => entry.index === index);
-		const paid = shard?.paidFrames !== undefined
-			? await campaign.goalCampaignRunPaidCost(ctx.cwd, runId, goalHostModelCost(shard.provider, shard.model), shard.paidFrames, outcome.orchestrationOnly === true || outcome.unsentOnly === true)
+		// Code-tools v2: the run's paid turns are priced from its lane ledger records (usage per stream call) like v1 frames.
+		const paidFrames = shard?.paidFrames ?? shard?.codeTools?.maxModelTurns;
+		const paid = shard && paidFrames !== undefined
+			? await campaign.goalCampaignRunPaidCost(ctx.cwd, runId, goalHostModelCost(shard.provider, shard.model), paidFrames, outcome.orchestrationOnly === true || outcome.unsentOnly === true)
 			: { known: false, micros: 0, frames: 0 };
 		if (paid.known) return campaign.goalCampaignOutcomeWithPaidCost(outcome, paid, 0); // the worst case is not used
 		// a9r (engine review R5/F9): one run's worst case only from the cost estimate the consent bound, read only when needed; never 0.

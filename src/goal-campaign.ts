@@ -36,7 +36,13 @@ import { goalInvocationRequest } from "./goal-workflow-generated-template.js";
 import { collectWorkflowProfileStageSlots, workflowDefinitionFingerprint } from "./execution-profile.js";
 import { describeGoalProviderProvenance, resolveGoalProviderExtension } from "./goal-provider-extension.js";
 import { parseGoalWorkflowSpec } from "./goal-workflow-schema.js";
-import { codeToolsPrice, codeToolsConsentLines, type GoalCodeToolsHostSpec } from "./goal-execution-code-tools-contract.js";
+import { codeToolsPrice, codeToolsConsentLines, isCodeToolsLiveSpec, type GoalCodeToolsHostSpec } from "./goal-execution-code-tools-contract.js";
+
+/** Code-tools v2 admission: every shard must seal the ONE parent-qualified live binding (exact qualification
+ * identity). The offline fixture binding, any other pin/model or a mismatched qualification stays refused. */
+export function goalCampaignCodeToolsQualified(shards: readonly GoalCampaignShard[]): boolean {
+	return shards.length > 0 && shards.every((s) => !!s.codeTools && isCodeToolsLiveSpec(s.codeTools.host));
+}
 import { parseCodeToolsManifest, qualifyCodeToolsDefinition, qualifyCodeToolsNativePlan } from "./goal-execution-code-tools-host.js";
 import { goalHash, goalWorkflowInput } from "./goal-json.js";
 import { parseGoalCampaignNativePlan } from "./goal-execution-native-options.js";
@@ -450,8 +456,8 @@ async function readGoalCampaignCodeToolsPlan(path: string, root: string, raw: Re
 }
 
 function formatGoalCampaignCodeToolsConsent(plan: GoalCampaignPlan, bindingSha256: string, stop: number, width: number): string {
-	const v2 = plan.codeTools!, seen = new Set<string>();
-	const lines = ["Review this code-tools campaign (offline only)",
+	const v2 = plan.codeTools!, seen = new Set<string>(), live = goalCampaignCodeToolsQualified(plan.shards);
+	const lines = [live ? "Run this code-tools campaign (paid, qualified binding)" : "Review this code-tools campaign (offline only)",
 		`Table ${plan.tableId}; ${plan.runs} serial trials; ${plan.perRunCeiling} Root requests per trial including Goal work.`,
 		`${v2.roleFrames} role frames, at most ${v2.maxModelTurns} model turns and ${v2.toolSlots} tool slots across the table.`,
 		`Estimated worst case ${formatCostCap(v2.tableWorstMicros)} across the table; up to ${formatCostCap(v2.maxRunWorstMicros)} per run including Goal work. Stop line ${formatCostCap(stop)} (estimate, not a payment cap).`];
@@ -462,7 +468,8 @@ function formatGoalCampaignCodeToolsConsent(plan: GoalCampaignPlan, bindingSha25
 		lines.push("", `${s.taskId} / ${s.structure} / ${s.provider}/${s.model} (${s.effort}), deadline ${c.jobTimeoutMs} ms.`,
 			...codeToolsConsentLines({ ...v2, structure: s.structure as ScienceStructure }, c.host));
 	}
-	lines.push("", `Binding ${bindingSha256.slice(0, 12)}; paid execution is disabled. This review does not start any run.`);
+	lines.push("", live ? `Binding ${bindingSha256.slice(0, 12)}; serial, no retry, no restart; an UNKNOWN or unconfirmed cleanup stops the campaign.`
+		: `Binding ${bindingSha256.slice(0, 12)}; paid execution is disabled. This review does not start any run.`);
 	return lines.flatMap(line => wrapGoalConsentText(line, width)).join("\n");
 }
 
@@ -1198,9 +1205,11 @@ export async function goalCampaignTableJournal(store: GoalCampaignStore): Promis
 }
 /** a9r (engine review R5): one run's worst case for an unknown paid cost: the consented in-flight bound, else the plan's worst run
  * ONLY from the very cost estimate the consent bound (same digest); null when neither is available (never 0). */
-export function goalCampaignConsentedRunWorstMicros(binding: Pick<GoalCampaignBinding, "inFlightBoundMicros" | "costSha256">,
+export function goalCampaignConsentedRunWorstMicros(binding: Pick<GoalCampaignBinding, "inFlightBoundMicros" | "costSha256"> & { readonly codeTools?: { readonly maxRunWorstMicros: number } },
 	plan: Pick<GoalCampaignPlan, "cost"> | null | undefined): number | null {
 	if (count(binding.inFlightBoundMicros, 1)) return binding.inFlightBoundMicros;
+	// Code-tools v2: the consent binding itself seals the worst run (turn bound x max turns + Goal work).
+	if (binding.codeTools && count(binding.codeTools.maxRunWorstMicros, 1)) return binding.codeTools.maxRunWorstMicros;
 	const cost = plan?.cost;
 	return cost && binding.costSha256 !== null && cost.sha256 === binding.costSha256 && count(cost.maxRunWorstMicros, 1) ? cost.maxRunWorstMicros : null;
 }
@@ -1421,7 +1430,8 @@ async function sharedStartCheck(store: GoalCampaignStore, ledger: GoalCampaignLe
 
 /** One durable campaign step. The ledger is written BEFORE a run starts (a crash then reads as UNKNOWN, never a retry). */
 export async function stepGoalCampaign(store: GoalCampaignStore, port: GoalCampaignRunPort, now: () => number = Date.now): Promise<GoalCampaignStepResult> {
-	if (store.consent.binding.codeTools || store.shards.some(s => s.codeTools)) return refuse("code-tools paid campaigns are disabled");
+	if ((store.consent.binding.codeTools || store.shards.some(s => s.codeTools)) && !goalCampaignCodeToolsQualified(store.shards))
+		return refuse("code-tools paid campaigns are disabled");
 	return await withStepLock(store, async () => {
 		// IZ (review N8): a tamper found while writing (CAS, journal) stops the campaign instead of escaping as a command error.
 		let result: GoalCampaignStepResult;
@@ -1696,7 +1706,8 @@ async function createLocked(cwd: string, plan: GoalCampaignPlan, terms: GoalCamp
 	carryOrphans?: ReadonlySet<string>,
 	/** LD: unknown-trial cells re-bounded under the corrected bound rule (journaled rules-amendment): carried at the new cost. */
 	rebounds?: readonly GoalCampaignRebound[]): Promise<GoalCampaignStore> {
-	if (plan.codeTools || plan.shards.some(s => s.codeTools)) return refuse("code-tools paid campaigns are disabled");
+	if ((plan.codeTools || plan.shards.some(s => s.codeTools)) && !goalCampaignCodeToolsQualified(plan.shards))
+		return refuse("code-tools paid campaigns are disabled");
 	const { binding, bindingSha256 } = goalCampaignBinding(plan, terms);
 	let carried: GoalCampaignLedger | undefined;
 	if (previous) {

@@ -69,7 +69,14 @@ export function permitted(check: Disclosure, kind: Parameters<Disclosure>[0], by
   try { return check(kind, Buffer.from(bytes)) === true; } catch { return false; }
 }
 
-export function classify(msg: unknown, tick: number, enabled: boolean, seen: Set<string>, l: ScienceCodeToolsPlan['limits'], cap: boolean, disclose: Disclosure): Classified {
+/** Live (pinned Anthropic) assistant envelope: the replayed assistant message keeps api/provider/model so the
+ * converter keeps the provider's signed thinking blocks; those blocks are stored only as digest placeholders. */
+export interface LiveEnvelope { readonly api: string; readonly provider: string; readonly model: string }
+const placeholder = (b: unknown): b is { type: 'thinking'; omitted: true; sha256: string; bytes: number } =>
+  exact(b, ['type', 'omitted', 'sha256', 'bytes']) && b.type === 'thinking' && b.omitted === true
+  && typeof b.sha256 === 'string' && /^[a-f0-9]{64}$/.test(b.sha256) && nat(b.bytes);
+export function classify(msg: unknown, tick: number, enabled: boolean, seen: Set<string>, l: ScienceCodeToolsPlan['limits'], cap: boolean, disclose: Disclosure,
+  envelope?: LiveEnvelope): Classified {
   let stopReason: ModelEnd['stopReason'] = 'other', response: Buffer | null = null;
   const fail = (format: GoalPaidToolFormat, cause: string): Classified => ({ kind: 'format-failure', format, cause, response, stopReason });
   if (!exact(msg, ['role', 'stopReason', 'content']) || msg.role !== 'assistant' || !Array.isArray(msg.content) || msg.content.length > 256)
@@ -94,6 +101,8 @@ export function classify(msg: unknown, tick: number, enabled: boolean, seen: Set
       const command = commandFrom(b.arguments);
       commandBytes += command === undefined ? 0 : byteLength(command);
       if (!callId(b.id) || b.name !== 'sandbox_exec' || command === undefined || commandBytes > 512 * 1024) retained = false;
+    } else if (envelope && placeholder(b)) {
+      // Hidden thinking digest: never text, never a handoff; replayed by the live port only.
     } else return fail(stopReason === 'length' ? 'length' : 'tool-envelope', 'assistant-envelope');
   }
   if (retained) {
@@ -116,8 +125,10 @@ export function classify(msg: unknown, tick: number, enabled: boolean, seen: Set
   const call = calls[0]!, id = call.id;
   if (call.name !== 'sandbox_exec' || !callId(id) || seen.has(id)) return fail('tool-envelope', 'tool-envelope');
   const command = commandFrom(call.arguments), args = command === undefined ? {} : { command };
-  const assistant = JSON.stringify({ role: 'assistant', stopReason: 'toolUse', timestamp: tick,
-    content: msg.content.map(b => b === call ? { type: 'toolCall', id, name: 'sandbox_exec', arguments: args } : { type: 'text', text: b.text }) });
+  const content = msg.content.map(b => b === call ? { type: 'toolCall', id, name: 'sandbox_exec', arguments: args }
+    : envelope && placeholder(b) ? { type: 'thinking', omitted: true, sha256: b.sha256, bytes: b.bytes } : { type: 'text', text: b.text });
+  const assistant = JSON.stringify(envelope ? { role: 'assistant', api: envelope.api, provider: envelope.provider, model: envelope.model,
+    stopReason: 'toolUse', timestamp: tick, content } : { role: 'assistant', stopReason: 'toolUse', timestamp: tick, content });
   if (byteLength(assistant) + 1 > l.maxAssistantToolBytes) return fail('output-cap', 'assistant-tool-limit');
   if (!permitted(disclose, 'response', Buffer.from(assistant)) || (command !== undefined && !permitted(disclose, 'response', Buffer.from(command)))) {
     response = null;
@@ -150,6 +161,88 @@ export function offlineCodeToolsCodec(plan: ScienceCodeToolsPlan): GoalCodeTools
     if (terminal.disposition === 'rejected' && command !== null || terminal.disposition === 'ran' && (!stdout || !stderr || command === null)) return false;
     const outcome = terminal.disposition === 'ran' ? terminal.outcome : null;
     if (outcome === 'oom') return false; // broker cannot currently prove OOM
+    const stream = (prefix: Uint8Array, proof: Pick<CodeToolsStream, 'truncated' | 'observedBytesAtLeast'>) =>
+      ({ prefix: Buffer.from(prefix), text: '', prefixSha256: codeToolsSha256(prefix), truncated: proof.truncated, observedBytesAtLeast: proof.observedBytesAtLeast });
+    const reply = toolReply(intent.callId, timestamp(intent.frame, intent.turn) + 2, terminal.disposition === 'ran' && outcome !== null
+      ? { kind: 'ran', outcome, exitCode: terminal.exitCode, cleanup: 'role-open', stdout: stream(stdout!, terminal.stdout), stderr: stream(stderr!, terminal.stderr) }
+      : { kind: 'rejected', reason: 'invalid-command' }, plan.limits.maxToolResultBytes);
+    return !!reply && equal(result, JSON.stringify(reply));
+  } });
+}
+
+// ---- Live pinned-Anthropic wire (evidence form). Hidden thinking is replayed exactly but stored only by digest.
+export const CODE_TOOLS_LIVE_SYSTEM = 'Complete the supplied task and return the requested JSON.';
+export const CODE_TOOLS_LIVE_CONTEXT_FORMAT_SHA256 = codeToolsSha256(JSON.stringify(['goal-code-tools-anthropic-context-v1',
+  CODE_TOOLS_TOOL_SHA256, CODE_TOOLS_LIVE_SYSTEM, 'thinking-digest-placeholder-v1', 'pi-ai-context-v1']));
+export type HiddenThinking = Map<string, Readonly<Record<string, unknown>>>;
+const MAX_THINKING = 1024 * 1024;
+export function liveSerialize(plan: ScienceCodeToolsPlan, messages: readonly unknown[], enabled: boolean) {
+  return JSON.stringify({ model: plan.profile.model, maxTokens: plan.limits.maxOutputTokens, reasoning: plan.profile.effort,
+    toolChoice: enabled ? 'auto' : 'none', systemPrompt: CODE_TOOLS_LIVE_SYSTEM, ...(enabled ? { tools: [CODE_TOOLS_TOOL] } : {}), messages });
+}
+const own = (v: unknown, k: string): unknown => {
+  if (!v || typeof v !== 'object') return undefined;
+  const d = Object.getOwnPropertyDescriptor(v, k);
+  return d && 'value' in d ? d.value : undefined;
+};
+/** Normalizes one provider AssistantMessage into the classifier's closed shape. Signed thinking blocks become
+ * placeholders and their exact bytes go into `hidden` (memory only). Placeholders (re-check) pass through. */
+export function liveNormalize(message: unknown, envelope: LiveEnvelope, hidden?: HiddenThinking): unknown {
+  const role = own(message, 'role'), stopReason = own(message, 'stopReason'), content = own(message, 'content');
+  if (role !== 'assistant' || own(message, 'api') !== envelope.api || own(message, 'provider') !== envelope.provider
+    || own(message, 'model') !== envelope.model || !Array.isArray(content) || content.length > 256) return { role: 'invalid' };
+  const out: unknown[] = [];
+  for (const b of content) {
+    const type = own(b, 'type');
+    if (type === 'thinking' && !own(b, 'omitted')) {
+      const thinking = own(b, 'thinking'), signature = own(b, 'thinkingSignature'), redacted = own(b, 'redacted');
+      if (!utf8(thinking) || byteLength(thinking) > MAX_THINKING || (signature !== undefined && (!utf8(signature) || byteLength(signature) > MAX_THINKING))
+        || (redacted !== undefined && typeof redacted !== 'boolean')) return { role: 'invalid' };
+      const block = Object.freeze({ type: 'thinking', thinking, ...(signature !== undefined ? { thinkingSignature: signature } : {}),
+        ...(redacted !== undefined ? { redacted } : {}) });
+      const bytes = Buffer.from(JSON.stringify(block)), sha256 = codeToolsSha256(bytes);
+      hidden?.set(sha256, block);
+      out.push({ type: 'thinking', omitted: true, sha256, bytes: bytes.length });
+    } else if (type === 'thinking') out.push(b);
+    else if (type === 'text') out.push({ type: 'text', text: own(b, 'text') });
+    else if (type === 'toolCall') out.push({ type: 'toolCall', id: own(b, 'id'), name: own(b, 'name'), arguments: own(b, 'arguments') });
+    else return { role: 'invalid' };
+  }
+  return { role, stopReason, content: out };
+}
+/** Real SDK context for the pinned converter: placeholders are replaced by the exact provider blocks. */
+export function liveExpand(wire: string, hidden: HiddenThinking) {
+  const parsed = JSON.parse(wire) as { systemPrompt: string; tools?: unknown[]; messages: Record<string, unknown>[] };
+  const messages = parsed.messages.map(m => m.role !== 'assistant' ? m : { ...m, content: (m.content as unknown[]).map(b => {
+    if (!placeholder(b)) return b;
+    const block = hidden.get(b.sha256);
+    if (!block) throw new Error('GOAL_CODE_TOOLS_HIDDEN_THINKING_MISSING');
+    return block;
+  }) });
+  return { systemPrompt: parsed.systemPrompt, messages, ...(parsed.tools ? { tools: parsed.tools } : {}) };
+}
+export function liveCodeToolsCodec(plan: ScienceCodeToolsPlan, envelope: LiveEnvelope): GoalCodeToolsTranscriptCheck {
+  const equal = (actual: Uint8Array, expected: string) => Buffer.from(actual).equals(Buffer.from(expected));
+  const object = (input: Uint8Array) => JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(input));
+  return Object.freeze<GoalCodeToolsTranscriptCheck>({ contextFormatSha256: CODE_TOOLS_LIVE_CONTEXT_FORMAT_SHA256, checkContext(input) {
+    const frame = plan.frames[input.frame];
+    if (!frame || frame.role !== input.role || input.scope.planSha256 !== plan.planSha256 || input.history.length !== input.turn
+      || (input.toolsEnabled && input.turn >= frame.toolSlots)) return false;
+    const prompt = rolePrompt(plan, frame, new Map(input.handoffs.map(h => [h.role, new TextDecoder('utf-8', { fatal: true }).decode(h.text)])));
+    return equal(input.actual, liveSerialize(plan, [prompt, ...input.history.flatMap(h => [object(h.assistant), object(h.result)])], input.toolsEnabled));
+  }, checkTool({ scope, intent, terminal, assistant, arguments: args, command, result, stdout, stderr }) {
+    if (scope.planSha256 !== plan.planSha256) return false;
+    const message = object(assistant);
+    if (!exact(message, ['role', 'api', 'provider', 'model', 'stopReason', 'timestamp', 'content'])
+      || message.timestamp !== timestamp(intent.frame, intent.turn) + 1) return false;
+    const { timestamp: _, ...rest } = message;
+    const classified = classify(liveNormalize(rest, envelope), timestamp(intent.frame, intent.turn) + 1, true, new Set(), plan.limits, false, () => true, envelope);
+    if (classified.kind !== 'tool-call' || classified.id !== intent.callId || !equal(assistant, classified.assistant)
+      || !equal(args, classified.arguments) || (command === null ? classified.command !== undefined
+        : classified.command === undefined || !equal(command, classified.command))) return false;
+    if (terminal.disposition === 'rejected' && command !== null || terminal.disposition === 'ran' && (!stdout || !stderr || command === null)) return false;
+    const outcome = terminal.disposition === 'ran' ? terminal.outcome : null;
+    if (outcome === 'oom') return false;
     const stream = (prefix: Uint8Array, proof: Pick<CodeToolsStream, 'truncated' | 'observedBytesAtLeast'>) =>
       ({ prefix: Buffer.from(prefix), text: '', prefixSha256: codeToolsSha256(prefix), truncated: proof.truncated, observedBytesAtLeast: proof.observedBytesAtLeast });
     const reply = toolReply(intent.callId, timestamp(intent.frame, intent.turn) + 2, terminal.disposition === 'ran' && outcome !== null
