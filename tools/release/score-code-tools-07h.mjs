@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Post-hoc 07h execution scoring for code-tools v2 evidence (no model, no network; local fixed Docker only).
+//   node tools/release/score-code-tools-07h.mjs --campaign <workspace> <campaign-id> score every started run of a campaign
 //   node tools/release/score-code-tools-07h.mjs --run <workspace> <goal-run-id>    score one finished pilot run
 //   node tools/release/score-code-tools-07h.mjs --rescore-07h <trial-id>          re-score a consumed 07h-claude-v1 answer and compare
 // Run `npm run test:build` first. Output files are create-only; nothing in the 07h tree or the run custody is changed.
@@ -74,22 +75,39 @@ function writeCreateOnly(path, value) {
   writeFileSync(path, JSON.stringify(value, null, 1) + '\n', { flag: 'wx', mode: 0o600 });
 }
 
-async function main() {
-  const [mode, a, b] = process.argv.slice(2);
-  if (mode === '--run' && a && b && process.argv.length === 5) {
-    const workspace = realpathSync(a);
+async function scoreRun(workspace, b) {
     const answer = await collectPilotAnswer(workspace, b);
     const out = join(workspace, 'code-pilot-scores', b, 'SCORE.json');
     if (answer.status !== 'collected') {
       const row = { schema: 'goal-code-tools-07h-run-score-v1', runId: b, shard: answer.index ?? null, status: answer.status, outcome: answer.outcome ?? null, reason: answer.reason ?? null };
-      writeCreateOnly(out, row); console.log(JSON.stringify({ ...row, out })); return;
+      writeCreateOnly(out, row); return { ...row, out };
     }
     const score = scoreRaw07h(answer.text);
     const row = { schema: 'goal-code-tools-07h-run-score-v1', runId: b, shard: answer.index, planSha256: answer.planSha256, finalSha256: answer.finalSha256,
       modelTurns: answer.modelTurns, toolSlots: answer.toolSlots, score };
     writeCreateOnly(out, row);
-    console.log(JSON.stringify({ runId: b, shard: answer.index, status: score.status, primary: score.metrics?.primary_score ?? null,
-      credited: score.metrics?.primary_credited ?? null, findings: score.metrics?.findings_total ?? null, pending: score.pending ?? null, out }));
+    return { runId: b, shard: answer.index, status: score.status, primary: score.metrics?.primary_score ?? null,
+      credited: score.metrics?.primary_credited ?? null, findings: score.metrics?.findings_total ?? null, pending: score.pending ?? null, out };
+}
+
+async function main() {
+  const [mode, a, b] = process.argv.slice(2);
+  if (mode === '--campaign' && a && b && process.argv.length === 5) {
+    // Every started run of one campaign, in ledger order (the ledger is read, never written).
+    const workspace = realpathSync(a);
+    if (!/^campaign-[a-z0-9.-]{1,64}-[0-9a-f]{12}$/.test(b)) fail('campaign id');
+    const ledger = JSON.parse(readFileSync(join(workspace, '.pi', 'workflow-campaigns', b, 'ledger.json'), 'utf8'));
+    const rows = [];
+    for (const run of ledger.runs ?? []) {
+      if (typeof run.goalRunId !== 'string') { rows.push({ index: run.index, status: run.status, scored: false }); continue; }
+      try { rows.push({ index: run.index, campaignStatus: run.status, ...await scoreRun(workspace, run.goalRunId) }); }
+      catch (error) { rows.push({ index: run.index, campaignStatus: run.status, runId: run.goalRunId, status: 'scoring-refused', error: String(error?.message ?? error).slice(0, 200) }); }
+    }
+    console.log(JSON.stringify({ campaign: b, runs: rows }, null, 1));
+    return;
+  }
+  if (mode === '--run' && a && b && process.argv.length === 5) {
+    console.log(JSON.stringify(await scoreRun(realpathSync(a), b)));
     return;
   }
   if (mode === '--rescore-07h' && a && process.argv.length === 4) {
@@ -114,7 +132,7 @@ async function main() {
     if (!result.matches) process.exitCode = 1;
     return;
   }
-  fail('usage: score-code-tools-07h.mjs --run <workspace> <goal-run-id> | --rescore-07h <trial-id>');
+  fail('usage: score-code-tools-07h.mjs --campaign <workspace> <campaign-id> | --run <workspace> <goal-run-id> | --rescore-07h <trial-id>');
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {

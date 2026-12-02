@@ -47,7 +47,7 @@ SHA 체인은 내용 무결성이지 서명이 아니다. 마지막 이벤트/�
 
 ## 4. 오프라인 07h 연결 (별도 custody, 가짜 모델 전용 runner 연결)
 
-오프라인 host는 새 `attemptPath` 아래 `evidence/`와 `root/`를 분리한다. `root/`는 기존 Goal Root 카운터를 사용하는 오프라인 예약, 원본 고정 영수증, 브로커 정리 관측 및 독립 seal/final 포인터를 보관한다. `readOfflineCodeToolsPointer`는 독립 검증한 scope와 이 Root 기록에서만 포인터를 구성한다. `offlineCodeToolsCodec`은 고정 합성 wire를 재생성하여 비교한다(모델이나 명령 재실행 없음). `collectGoalCodeToolsAnswer`까지 연결되어 있으며 실제 채점 실행기는 열지 않는다.
+오프라인 host는 새 `attemptPath` 아래 `evidence/`와 `root/`를 분리한다. `root/`는 기존 Goal Root 카운터를 사용하는 오프라인 예약, 원본 고정 영수증, 브로커 정리 관측 및 독립 seal/final 포인터를 보관한다. `readOfflineCodeToolsPointer`는 독립 검증한 scope와 이 Root 기록에서만 포인터를 구성한다. `offlineCodeToolsCodec`은 고정 합성 wire를 재생성하여 비교한다(모델이나 명령 재실행 없음). `collectGoalCodeToolsAnswer`까지 연결되어 있다. **2026-12-02 갱신:** 라이브 바인딩은 같은 Root adapter(`root/`)와 `custody.json`, `liveCodeToolsCodec`(thinking은 digest placeholder로 재직렬화)을 쓰며, `tools/release/score-code-tools-07h.mjs`가 독립 재컴파일한 plan으로 증거를 검증한 뒤 07h-claude-v1의 해시 고정 채점 코드(형식 검증 + `scoring.score_answer` 결함 재현 실행)를 고정 Docker에서 호출한다. §9 부모 결정에 따라 사람 사전 승인 해시 게이트는 이 bridge에 두지 않는다(아래 `scoreGoalCodeToolsAnswer`의 approvals 골격은 사용하지 않음).
 
 ```ts
 // src/goal-code-tools-scoring.ts
