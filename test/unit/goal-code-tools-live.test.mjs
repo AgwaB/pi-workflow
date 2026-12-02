@@ -302,3 +302,50 @@ test('campaign admission: the real 07h pilot table is admitted only for the qual
   assert.throws(() => parseGoalWorkflowSpec(definition), /HOST_SPEC|code tools/i);
   void readFile;
 });
+
+test('real 07h pilot shard: live runner custody -> scoring bridge collection (fake lane/Docker; format-only scoring, no execution)', { skip: !existsSync(REF) }, async t => {
+  const { buildPilot } = await import('../../tools/pilot/prepare-goal-codetools.mjs');
+  const { collectPilotAnswer, scoreRaw07h } = await import('../../tools/release/score-code-tools-07h.mjs');
+  await mkdir(localTmp, { recursive: true });
+  const ws = await realpath(await mkdtemp(join(localTmp, 'code-pilot-run-')));
+  t.after(async () => {
+    const unlock = async dir => { await chmod(dir, 0o700); for (const e of await readdir(dir, { withFileTypes: true })) if (e.isDirectory()) await unlock(join(dir, e.name)); };
+    await unlock(ws); await rm(ws, { recursive: true, force: true });
+  });
+  const { files } = buildPilot();
+  for (const [rel, bytes] of files) { await mkdir(dirname(join(ws, rel)), { recursive: true }); await writeFile(join(ws, rel), bytes, { mode: 0o644 }); }
+  const reviewed = await readGoalCampaignPlan(join(ws, 'SHARD-PLAN.json')), shard = reviewed.shards[0];
+  const doc = JSON.parse(readFileSync(join(ws, shard.definitionPath), 'utf8')), definition = parseGoalWorkflowSpec(doc);
+  const decl = definition.goal.authority.execution.requestPlan, raw = JSON.parse(readFileSync(join(ws, 'SHARD-PLAN.json'), 'utf8'));
+  const pinnedSource = p => ({ path: p.path, bytes: readFileSync(join(ws, p.path)), sha256: p.sha256 });
+  const plan = compileScienceCodeToolsShardPlanV2(raw.table, 1, [pinnedSource(raw.shards[0].packet), pinnedSource(raw.shards[0].answerSchema)],
+    { requestLimit: 80, requestsUsed: 0, generationsUsed: 0, generationLimit: 3, goalHeadroomRequests: 16, plannedGenerations: 1 });
+  assert.equal(plan.planSha256, shard.planSha256);
+  assert.equal(Buffer.byteLength(plan.frames[0].prompt.text), plan.frames[0].prompt.bytes);
+  const inputs = definition.goal.authority.allowedPaths;
+  const capture = await captureGoalExecutionInputs({ root: join(ws, 'capture'), owner: {}, ownerId: 'pilot-run', epoch: 0, operationId: 'paid-op',
+    expectedCandidateHash: 'b'.repeat(64), profileHash: 'c'.repeat(64), writePaths: inputs, readPaths: [],
+    files: inputs.map(path => ({ path, bytes: readFileSync(join(ws, path)), mode: 0o644 })), assertSourceCurrent: () => {}, maxBytes: 8 * 1024 * 1024,
+    requestPlan: plan, codeToolsHost: { definitionHash: goalHash(definition), imageId: CODE_TOOLS_IMAGE_ID, spec: decl.host } });
+  const runDir = join(ws, '.pi', 'workflows', 'pilot-run'); await mkdir(runDir, { recursive: true, mode: 0o700 }); await chmod(runDir, 0o700);
+  const rootBudget = createGoalRequestBudget(80); for (let i = 0; i < 4; i++) rootBudget.reservePaidLaneFrame();
+  const docker = fakeDocker(), final = 'Not JSON at all';
+  const { lane, calls } = fakeLane((turn, context) => {
+    if (turn === 0) {
+      assert.match(context.messages[0].content, /^PWF-ACTOR: solver\n\nTask packet \(JSON\):\n\{"answerSchema":/);
+      assert.match(context.messages[0].content, /at most 30 commands in total/);
+      return assistant('toolUse', [think(1), tool('toolu_1', 'ls tornado | head')]);
+    }
+    return assistant('stop', [{ type: 'text', text: final }]);
+  }, { driftBody: body => { body.max_tokens = 64000; } });
+  const summary = await runWorkflowGoalCodeToolsLive({ plan, spec: parseGoalCodeToolsHostSpec(decl.host), capture, definition: definition.goal.authority.execution,
+    definitionHash: goalHash(definition), operationId: 'paid-op', runId: 'pilot-run', generation: 0, custodyRoot: join(runDir, 'goal-code-tools-paid-op'),
+    rootBudget, viewedUsed: 4, deadline: performance.now() + 120_000, signal: new AbortController().signal, mayStart() {}, lane,
+    docker: { dockerPath: '/fake/docker', endpoint: `unix://${ws}/docker.sock`, spawn: docker.spawn } });
+  assert.deepEqual([summary.status, summary.requests, summary.toolSlots], ['known', 2, 1]);
+  assert.equal(calls.length, 2);
+  const collected = await collectPilotAnswer(ws, 'pilot-run');
+  assert.deepEqual([collected.status, collected.text, collected.index], ['collected', final, 1]);
+  const scored = scoreRaw07h(collected.text);
+  assert.deepEqual([scored.status, scored.valid, scored.strictRawValid, scored.metrics], ['answer-invalid', false, false, null]);
+});
