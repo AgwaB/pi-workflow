@@ -347,6 +347,9 @@ test('KI-R3-02: ordinary recovery and KI share the original lease; published KI 
 for (const cancelFirst of [true, false]) test(`REV-01: ${cancelFirst ? 'cancel during final KI observation' : 'KI commits before cancel'}`, async t => {
   const f = await staleResult(t, { runs: 6 });
   const source = f.w.store, reopened = await c.openGoalCampaign(f.cwd, source.campaignId);
+  const { workflowGoalCampaignCommand } = await import(U + 'extension.js');
+  const notices = [], ctx = { cwd: f.cwd, hasUI: true, ui: { notify: text => notices.push(text) } };
+  const cancel = () => workflowGoalCampaignCommand(`cancel ${source.campaignId}`, ctx, {}, { runtime: {} });
   const terms = f.nextTerms(await f.check());
   const before = f.journal(), sourceLedger = readFileSync(join(source.dir, 'ledger.json'));
   const lock = join(f.dir, 'goal-recovery.lock');
@@ -360,17 +363,19 @@ for (const cancelFirst of [true, false]) test(`REV-01: ${cancelFirst ? 'cancel d
   const publication = f.release(terms, f.w, p);
   try {
     await Promise.race([observed.promise, publication.then(() => assert.fail('did not hold at final KI observation'))]);
-    if (cancelFirst) await reopened.requestControl('cancel');
+    if (cancelFirst) await cancel();
   } finally { proceed.resolve(); }
   if (cancelFirst) {
     await assert.rejects(publication, /was cancelled/);
     assert.equal((await reopened.readControl()).cancel, true);
+    assert.match(notices[0], /Cancellation recorded/);
     assert.equal(await c.goalCampaignSuccessor(reopened), null);
     assert.deepEqual(f.journal(), before);
     assert.deepEqual(readFileSync(join(source.dir, 'ledger.json')), sourceLedger);
   } else {
     const child = await publication;
-    await assert.rejects(reopened.requestControl('cancel'), new RegExp(`cancel was not applied:.*${child.campaignId}`));
+    await assert.rejects(cancel(), new RegExp(`cancel was not applied:.*${child.campaignId}`));
+    assert.deepEqual(notices, []);
     assert.equal((await reopened.readControl()).cancel, false);
     await (await c.openGoalCampaign(f.cwd, child.campaignId)).requestControl('cancel');
     assert.deepEqual(await c.stepGoalCampaign(child, f.p, f.now), { kind: 'stopped', reason: 'cancelled' });
@@ -400,15 +405,17 @@ test('REV-03: reclaimed ordinary recovery cannot publish run.json after KI wins'
   const script = `
     const [unit, cwd, id, spec] = process.argv.slice(1);
     const { claimWorkflowGoalRecovery } = await import(unit + 'goal-workflow-recovery.js');
-    const { runWorkflowSpec } = await import(unit + 'engine.js');
+    const { runWorkflowSpec, setDynamicControllerHooksForTests } = await import(unit + 'engine.js');
     const { setRunLeaseTestHooksForTests } = await import(unit + 'store.js');
     globalThis.fetch = () => { throw new Error('network forbidden'); };
     const continueLaunch = new Promise(r => process.once('message', r));
     const claim = await claimWorkflowGoalRecovery(cwd, id);
+    let held = false;
+    setDynamicControllerHooksForTests({ onSchedulerObservation() { throw new Error('unexpected scheduler dispatch'); } });
     setRunLeaseTestHooksForTests({ onBeforeHeartbeat({ name, initial }) {
       if (name === 'goal-recovery' && !initial) return continueLaunch;
     }, async onBeforeAtomicRename({ file }) {
-      if (file.endsWith('/run.json')) { process.send('at first rename'); await continueLaunch; }
+      if (!held && file.endsWith('/run.json')) { held = true; process.send({ stage: 'at first rename', file }); await continueLaunch; }
     } });
     try {
       await runWorkflowSpec(spec, cwd, { task: 'offline', launchSignal: claim.signal,
@@ -418,16 +425,18 @@ test('REV-03: reclaimed ordinary recovery cannot publish run.json after KI wins'
     finally { await claim.release(); process.disconnect(); }
   `;
   const spec = join(f.cwd, 'offline.json');
-  writeFileSync(spec, JSON.stringify({ name: 'offline', artifactGraph: { stages: [{ id: 'main', type: 'single', prompt: 'Never dispatch' }] } }));
+  writeFileSync(spec, JSON.stringify({ schemaVersion: 1, name: 'offline', artifactGraph: { stages: [{ id: 'main', type: 'single', prompt: 'Never dispatch' }] } }));
   const child = spawn(process.execPath, ['--input-type=module', '-e', script, U, f.cwd, f.id, spec], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
   const closed = once(child, 'exit');
   t.after(async () => { if (child.exitCode === null) child.kill(); await closed; });
-  assert.deepEqual(await once(child, 'message'), ['at first rename']);
+  const [at] = await once(child, 'message');
+  assert.equal(at.stage, 'at first rename', String(at));
   // A not-yet-published workflow directory is normally visible to KI's proof,
   // so stage its name away to model a stalled launcher without a published run.
   const workflows = join(f.cwd, '.pi', 'workflows');
   const pending = readdirSync(workflows).find(name => name !== f.id && name.startsWith('workflow_'));
   assert(pending);
+  assert.equal(at.file, join(workflows, pending, 'run.json'));
   const held = join(f.cwd, 'held-run');
   renameSync(join(workflows, pending), held);
   const lock = join(f.dir, 'goal-recovery.lock');
@@ -436,6 +445,7 @@ test('REV-03: reclaimed ordinary recovery cannot publish run.json after KI wins'
   try {
     Date.now = () => realNow() + 8 * 24 * 60 * 60_000;
     await f.release(f.nextTerms(check));
+    assert.equal(existsSync(lock), false, 'KI reclaimed and released the original lock');
   } finally {
     Date.now = realNow;
     renameSync(held, join(workflows, pending));

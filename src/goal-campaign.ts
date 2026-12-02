@@ -1693,7 +1693,8 @@ async function verifyLedgerRecords(store: GoalCampaignStore, port: Pick<GoalCamp
 /** C3: reserve a table ordinal BEFORE writing a cell/restart. Journal-only history occupies initial ordinals;
  * entries with a reservation already occupy their slot (never add the journal count to the slot count).
  * Every contender for an ordinal uses the same exclusive link; a crash may burn room but never manufactures it. */
-async function reserveTableSlot(store: GoalCampaignStore, kind: "unknown-trial" | "restart", max: number, goalRunId: string): Promise<boolean> {
+async function reserveTableSlot(store: GoalCampaignStore, kind: "unknown-trial" | "restart", max: number, goalRunId: string,
+	beforeLink?: () => Promise<void>): Promise<boolean> {
 	const dir = journalDirOf(store), tableSha256 = store.consent.binding.tableSha256;
 	const journal = await readJournal(dir, tableSha256);
 	if (!journal.ok) return tamper("the campaign journal of this table was changed outside Pi");
@@ -1701,7 +1702,8 @@ async function reserveTableSlot(store: GoalCampaignStore, kind: "unknown-trial" 
 		: journal.entries.filter((e) => (e.type === "run" && e.status === "infra-failed") || (e.type === "table-stop-release" && !reclassifies(e))).length;
 	for (let n = 1; n <= max; n++) {
 		const file = join(dir, "slots", `${kind}-${n}.json`);
-		if (n > used && await writeJsonExclusive(file, { schema: "goal-campaign-table-slot-v1", tableSha256, kind, n, goalRunId })) {
+		if (n > used && await writeJsonExclusive(file, { schema: "goal-campaign-table-slot-v1", tableSha256, kind, n, goalRunId },
+			undefined, campaignCommitFence(beforeLink))) {
 			await syncFileAndDirectory(file);
 			await syncFileAndDirectory(dirname(file));
 			return true;
@@ -3622,9 +3624,9 @@ export async function continueGoalCampaignAfterTableStop(cwd: string, plan: Goal
 			if (view.restarts >= cap && !release.alreadyReleased) return refuse("the table's restart cap is used up");
 			const ordinalAt = (entries: readonly GoalCampaignJournalEntry[], before: number) => restartHistory(entries, index, before).length;
 			if (!release.alreadyReleased) {
-				if (binding.partition && !await reserveTableSlot(previous, "restart", cap, release.goalRunId))
+				if (binding.partition && !await reserveTableSlot(previous, "restart", cap, release.goalRunId, assertRecoveryOwner))
 					return refuse("the table's restart cap is used up");
-				const amendment = await recordReleaseAmendment(previous, release.stopSeq, b.infraRestart ?? null, rule, note, now);
+				const amendment = await recordReleaseAmendment(previous, release.stopSeq, b.infraRestart ?? null, rule, note, now, assertRecoveryOwner);
 				await appendJournal(previous, { type: "table-stop-release", campaignId: release.stopCampaignId, index,
 					goalRunId: release.goalRunId, settledCostMicros: rule.chargeMicros, notBefore: now + (rule.backoffMs?.[priorRestarts] ?? 0),
 					stopSeq: release.stopSeq, amendmentSeq: amendment.seq, amendmentSha256: sha(canonical(amendment)) }, now,
@@ -3670,11 +3672,12 @@ async function withTableReleaseLock<T>(tableSha256: string, work: () => Promise<
 	try { return await mine; } finally { if (tableReleaseLocks.get(tableSha256) === mine) tableReleaseLocks.delete(tableSha256); }
 }
 
-async function recordReleaseAmendment(store: GoalCampaignStore, stopSeq: number, from: unknown, to: unknown, note: string, now: number) {
+async function recordReleaseAmendment(store: GoalCampaignStore, stopSeq: number, from: unknown, to: unknown, note: string, now: number,
+	beforeLink?: () => Promise<void>) {
 	let winner: GoalCampaignJournalEntry | undefined;
 	const written = await appendJournal(store, { type: "rules-amendment", campaignId: store.campaignId, releaseForStopSeq: stopSeq,
 		fromRuleSha256: goalCampaignRuleSha256(from), toRuleSha256: goalCampaignRuleSha256(to), fromRule: from, toRule: to, note: note.slice(0, 500) }, now,
-		(entries) => !!(winner = entries.find((e) => e.type === "rules-amendment" && e.releaseForStopSeq === stopSeq)));
+		(entries) => !!(winner = entries.find((e) => e.type === "rules-amendment" && e.releaseForStopSeq === stopSeq)), beforeLink);
 	const entry = written ?? winner;
 	if (!entry || canonical(entry.fromRule) !== canonical(from) || canonical(entry.toRule) !== canonical(to))
 		return refuse("the recorded release amendment differs from the consent");

@@ -5030,7 +5030,7 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 			if (run.status === "running") await controlWorkflowGoal(sub, run, ctx, api, goalProduct);
 		}
 		emit(ctx, sub === "pause" ? `Campaign ${store.campaignId} pauses: no next run starts${going.length ? `; ${going.length} run${going.length === 1 ? "" : "s"} going finish${going.length === 1 ? "es" : ""} first (each limited by its own request ceiling)` : ""}.`
-			: `Campaign ${store.campaignId} cancelled.`, "info");
+			: `Cancellation recorded for campaign ${store.campaignId}; it will not start another run.`, "info");
 		return;
 	}
 	// JD (F1): one campaign runner per project in this Pi session; pause / cancel / status work while it runs.

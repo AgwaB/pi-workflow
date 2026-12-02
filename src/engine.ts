@@ -605,7 +605,7 @@ async function writeRunRecord(...args: Parameters<typeof writeOriginalRunRecord>
 		}
 	};
 	assertCurrent();
-	const work = writeOriginalRunRecord(args[0], args[1], args[2], assertCurrent);
+	const work = writeOriginalRunRecord(args[0], args[1], args[2], assertCurrent, args[4]);
 	// Register before yielding: publication claims the same original owner and
 	// drains these promises, including renames already submitted to the filesystem.
 	live?.runWrites.add(work);

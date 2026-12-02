@@ -103,7 +103,11 @@ async function setupWorker(dir: string, mirror: string, run: Row, task: Row): Pr
 // Missing, unreadable and mutable execution evidence cannot.
 export async function goalRunHasNonKILineage(cwd: string, runId: string): Promise<boolean> {
 	if (!id(runId)) return false;
-	const run = await metadata(join(workflowRunDir(cwd, runId), "run.json")).catch(() => null);
+	const run = await (async () => {
+		const dir = workflowRunDir(cwd, runId);
+		if (await realpath(dir) !== join(await realpath(cwd), ".pi", "workflows", runId)) return null;
+		return await metadata(join(dir, "run.json"));
+	})().catch(() => null);
 	return !!run && run.schemaVersion === 1 && run.runId === runId && (
 		(row(run.goalRecovery) && id(run.goalRecovery.fromRunId) && run.goalRecovery.fromRunId !== runId)
 		|| id(run.parentRunId));
