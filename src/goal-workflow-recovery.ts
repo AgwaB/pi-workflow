@@ -141,6 +141,8 @@ export async function claimWorkflowGoalRecovery(cwd: string, runId: string): Pro
 		const original = await sourceIdentity();
 		const first = await readGoalRecoveryWinner(cwd, runId);
 		const reservedRunId = first?.kind === "ordinary" ? first.successorRunId : undefined;
+		if (first?.kind === "ordinary" && first.sourceSha256 && first.sourceSha256 !== original)
+			throw new Error(`Goal recovery source ${runId} differs from its reservation ${reservedRunId}`);
 		const assertCanPublish = async (successorRunId?: string) => {
 			await lease.assertOwner();
 			await assertWorkflowRunNotVoided(cwd, runId);
@@ -161,7 +163,7 @@ export async function claimWorkflowGoalRecovery(cwd: string, runId: string): Pro
 				throw error;
 			})) throw new Error(`Goal recovery target ${target} is already published or occupied`);
 			if (successorRunId !== undefined)
-				await commitGoalRecoveryWinner(cwd, runId, { kind: "ordinary", successorRunId }, lease.assertOwner);
+				await commitGoalRecoveryWinner(cwd, runId, { kind: "ordinary", successorRunId, sourceSha256: original }, lease.assertOwner);
 			else await lease.assertOwner();
 		};
 		await assertCanPublish();

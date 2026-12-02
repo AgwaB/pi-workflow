@@ -2,7 +2,7 @@ import { dirname, join, resolve } from "node:path";
 import { assertSafeRunId, isSafeRunId, readJson, syncFileAndDirectory, writeJsonExclusive } from "./store.js";
 
 export type GoalRecoveryWinner =
-	| { readonly kind: "ordinary"; readonly successorRunId: string }
+	| { readonly kind: "ordinary"; readonly successorRunId: string; readonly sourceSha256?: string }
 	| { readonly kind: "campaign"; readonly campaignId: string; readonly stopSeq: number };
 
 function winnerPath(cwd: string, runId: string): string {
@@ -19,8 +19,10 @@ export async function readGoalRecoveryWinner(cwd: string, runId: string): Promis
 	const saved = await readJson<Record<string, unknown> | null>(winnerPath(cwd, runId));
 	if (saved === undefined) return;
 	if (saved?.schema === "goal-recovery-winner-v1" && saved.runId === runId) {
-		if (saved.kind === "ordinary" && isSafeRunId(saved.successorRunId) && saved.successorRunId !== runId)
-			return { kind: "ordinary", successorRunId: saved.successorRunId };
+		if (saved.kind === "ordinary" && isSafeRunId(saved.successorRunId) && saved.successorRunId !== runId &&
+			(saved.sourceSha256 === undefined || (typeof saved.sourceSha256 === "string" && /^[a-f0-9]{64}$/u.test(saved.sourceSha256))))
+			return { kind: "ordinary", successorRunId: saved.successorRunId,
+				...(saved.sourceSha256 ? { sourceSha256: saved.sourceSha256 } : {}) };
 		if (saved.kind === "campaign" && typeof saved.campaignId === "string" && typeof saved.stopSeq === "number" && Number.isSafeInteger(saved.stopSeq))
 			return { kind: "campaign", campaignId: saved.campaignId, stopSeq: saved.stopSeq };
 	}
@@ -34,7 +36,8 @@ export async function commitGoalRecoveryWinner(cwd: string, runId: string, choos
 	if (!await writeJsonExclusive(path, { schema: "goal-recovery-winner-v1", runId, ...choose }, undefined, assertOwner)) {
 		const winner = await readGoalRecoveryWinner(cwd, runId);
 		if (winner?.kind === "ordinary") {
-			if (choose.kind !== "ordinary" || winner.successorRunId !== choose.successorRunId)
+			if (choose.kind !== "ordinary" || winner.successorRunId !== choose.successorRunId ||
+				(winner.sourceSha256 !== undefined && winner.sourceSha256 !== choose.sourceSha256))
 				throw new Error(`Goal run ${runId} already reserved ordinary recovery as ${winner.successorRunId}; check its publication status`);
 		} else if (winner?.kind !== "campaign" || choose.kind !== "campaign" || winner.campaignId !== choose.campaignId || winner.stopSeq !== choose.stopSeq)
 			throw new Error(`Goal run ${runId} already has a pending campaign restart; check campaign ${winner?.campaignId ?? "status"}`);
