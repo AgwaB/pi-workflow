@@ -5161,8 +5161,10 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 			run.status === "interrupted" ? await campaign.goalCampaignTableJournal(store) : [], runId);
 		// JK: an UNKNOWN run whose own records show it failed in Goal setup before its paid lane started (sealed restart rule).
 		// KF: or one whose only failure is Goal requests that provably never left the process (every receipt sentCount 0).
-		const outcome = (status.status === "interrupted" || (status.status === "unknown" && run.status !== "interrupted"))
-			&& await campaign.goalCampaignOrchestrationOnlyFailure(ctx.cwd, runId) ? { ...status, orchestrationOnly: true as const }
+		const setup = status.status === "interrupted" || (status.status === "unknown" && run.status !== "interrupted")
+			? await campaign.goalCampaignOrchestrationFailureProof(ctx.cwd, runId) : false;
+		const outcome = setup === "retry" ? { ...status, interruptedProofRetry: true as const }
+			: setup ? { ...status, orchestrationOnly: true as const }
 			: status.status === "unknown" && await campaign.goalCampaignUnsentOnlyFailure(ctx.cwd, runId) ? { ...status, unsentOnly: true as const } : status;
 		// JT: the settled cost includes the run's paid frames (its own paid receipts at the host catalogue price, the registry the
 		// consent bound uses); a paid cost that is not known counts at one run's worst case (the consent's in-flight bound).
@@ -5299,7 +5301,7 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 		// KB (parent decision B): sanctioned continuation of the SAME table after a table stop whose cause is orchestration-only
 		// (no paid frame sent). The records are re-derived first; then a NEW consent (Run) under the amended rules (infra-restart v3).
 		const verified = await campaign.verifyGoalCampaignLedger(store, port);
-		if (verified.kind === "stopped") { emit(ctx, `Campaign ${store.campaignId} cannot continue: ${verified.reason}.`, "warning"); return; }
+		if (verified.kind !== "verified") { emit(ctx, `Campaign ${store.campaignId} cannot continue: ${verified.reason}.`, "warning"); return; }
 		const paused = verified.ledger.state === "paused";
 		const adoption = paused && store.consent.binding.partition ? await campaign.goalCampaignTableStopReleaseCheck(store, port) : undefined;
 		const adoptInterrupted = adoption?.ok && adoption.plan.interruptedBeforePaid;
@@ -5386,6 +5388,7 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 			if (resumed === "over") { emit(ctx, campaign.formatGoalCampaignStatus(await store.readLedger()), "info"); return; }
 			emit(ctx, resumed === "tampered" ? `Campaign ${store.campaignId} stopped: its records were changed outside Pi or do not match the runs.`
 				: resumed === "superseded" ? `Campaign ${store.campaignId} was continued by ${await campaign.goalCampaignSuccessor(store)} and cannot be resumed; resume its successor(s) instead.`
+				: resumed === "retry" ? `Campaign ${store.campaignId} not resumed: workflow inventory is not yet readable; try again.`
 				: `Campaign ${store.campaignId} not resumed.`, resumed === "declined" ? "info" : "warning");
 			return;
 		}

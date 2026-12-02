@@ -42,8 +42,8 @@ async function setupWorker(dir: string, mirror: string, run: Row, task: Row): Pr
 		|| !absent(task, "resumeEvents outputRetry launchRetry foreachBatch foreachGenerated dispatchMap goal goalRoot")) return false;
 	// Terminal materialization clears the live handle. Use the retained launch
 	// barrier and check the terminal artifact and mirror against its identity.
-	// KI r3 (live run 64): terminal materialization keeps the numeric worker `pid` on completed and interrupted tasks
-	// (every real run does); the live handle, backend files and launch token must still be gone.
+	// A worker PID observed by the SDK may remain after terminal materialization;
+	// the live handle, backend files and launch token must still be gone.
 	if (!absent(task, "backendHandle backendFiles launchToken")
 		|| (task.pid !== undefined && !(typeof task.pid === "number" && Number.isSafeInteger(task.pid) && task.pid > 0))) return false;
 	const barrier = task.durableLaunchBarrier;
@@ -100,7 +100,7 @@ async function setupWorker(dir: string, mirror: string, run: Row, task: Row): Pr
 }
 
 const rootId = "goal.$rootPlanner.main", policyId = "goal.main", resultId = "goal.result";
-export async function interruptedGoalSetupOnly(cwd: string, runId: string): Promise<boolean> {
+export async function interruptedGoalSetupOnly(cwd: string, runId: string): Promise<boolean | "retry"> {
 	if (!id(runId)) return false;
 	const dir = workflowRunDir(cwd, runId);
 	if (await realpath(dir) !== join(await realpath(cwd), ".pi", "workflows", runId)) return false;
@@ -110,16 +110,21 @@ export async function interruptedGoalSetupOnly(cwd: string, runId: string): Prom
 		|| graph?.schemaVersion !== 1 || graph.name !== run.name || graph.type !== run.type
 		|| fingerprint(graph.backend) !== fingerprint(run.backend)
 		|| !Array.isArray(graph.tasks) || !Array.isArray(run.tasks) || graph.tasks.length !== run.tasks.length) return false;
-	// KI r2 (KI-R2-03): a recovery successor (another run whose goalRecovery.fromRunId names this run) means the trial was already
-	// recovered separately; an unreadable run record means that cannot be ruled out. Either way this is not a pre-paid restart.
+	// A recorded recovery rules out KI. An unreadable sibling may simply be
+	// publishing its initial record; that is not proof of contradictory history.
 	const root = join(await realpath(cwd), ".pi", "workflows");
-	for (const entry of await readdir(root, { withFileTypes: true })) {
-		if (!entry.isDirectory() || entry.name === runId || !entry.name.startsWith("workflow_")) continue;
-		const other = await metadata(join(root, entry.name, "run.json"));
-		if (!other) return false;
-		const recovery = other.goalRecovery;
+	let inventoryIncomplete = false;
+	const entries = await readdir(root, { withFileTypes: true }).catch(() => null);
+	if (!entries) return "retry";
+	for (const entry of entries) {
+		if (entry.name === runId || !entry.name.startsWith("workflow_")) continue;
+		if (!entry.isDirectory()) { if (entry.isSymbolicLink()) inventoryIncomplete = true; continue; }
+		const other = await metadata(join(root, entry.name, "run.json")).catch(() => null);
+		const recovery = other?.goalRecovery;
 		if (row(recovery) && recovery.fromRunId === runId) return false;
+		if (!other || other.schemaVersion !== 1 || other.runId !== entry.name) inventoryIncomplete = true;
 	}
+	if (inventoryIncomplete) return "retry";
 	const tasks = new Map<string, Row>(), compiled = new Map<string, Row>();
 	for (const [i, task] of run.tasks.entries()) {
 		const spec: unknown = graph.tasks[i];
@@ -137,7 +142,11 @@ export async function interruptedGoalSetupOnly(cwd: string, runId: string): Prom
 		|| !row(frozenGoal.definition) || frozenGoal.definitionFingerprint !== fingerprint(frozenGoal.definition)
 		|| policy.backendTaskId !== policy.taskId || !absent(policy, "goal backendHandle backendFiles pid launchToken durableLaunchBarrier launchBootstrap launchAuthority resumeEvents launchRetry outputRetry")) return false;
 	const dynamicDir = join(dir, "dynamic"), tasksDir = join(dir, "tasks");
-	if ((await readdir(dir)).some(unexpected) || !await isDir(tasksDir)) return false;
+	// The shared ordinary-recovery lease is not execution evidence; its JSON
+	// recovery marker (or a successor in the inventory) still vetoes KI.
+	const recoveryLock = /^goal-recovery\.lock(?:\.(?:abandoned|reclaim|release)-[a-zA-Z0-9-]+)?$/u;
+	if ((await readdir(dir, { withFileTypes: true })).some(e => unexpected(e.name) && !(e.isFile() && recoveryLock.test(e.name)))
+		|| !await isDir(tasksDir)) return false;
 	const mirrorRoot = join(cwd, ".pi", "workflow-subagents", runId);
 	if (await realpath(mirrorRoot) !== join(await realpath(cwd), ".pi", "workflow-subagents", runId)) return false;
 	const expected = result ? ["task-1", "task-3"] : ["task-1"];

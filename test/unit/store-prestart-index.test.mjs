@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import * as s from '../../.tmp/unit/store.js';
 const tmp = new URL('../../.tmp/', import.meta.url).pathname;
@@ -43,6 +43,19 @@ test('A1: an active local owner is not reclaimed while its write or release is i
   await entered;
   try { assert.equal(await s.withRunLease(cwd, 'workflow_ks', async () => 'must not run'), undefined); }
   finally { unblock(); await inFlight; }
+});
+
+test('A1-OWNER-PROVENANCE: unknown same-PID owners (legacy and current format) are not locally abandoned', async t => {
+  const cwd = await project(t);
+  const dir = s.workflowRunDir(cwd, 'workflow_foreign_owner');
+  await mkdir(dir, { recursive: true });
+  for (const length of [12, 24]) {
+    const path = join(dir, 'supervisor.lock');
+    const issuedByOtherModule = `${process.pid}-${'a'.repeat(length)}\n${process.pid}\n${new Date().toISOString()}\n`;
+    await writeFile(path, issuedByOtherModule);
+    assert.equal(await s.acquireRunFileLease(cwd, 'workflow_foreign_owner', 'supervisor', 0), undefined);
+    assert.equal(await readFile(path, 'utf8'), issuedByOtherModule);
+  }
 });
 
 test('A2: a post-publication index failure warns, preserves the returned run, and is repairable', async t => {

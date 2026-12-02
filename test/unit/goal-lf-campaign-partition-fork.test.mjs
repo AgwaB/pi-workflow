@@ -136,6 +136,49 @@ async function fixture({ runs = 50, kp = true, restarts = 0 } = {}) {
   return { head, cwd, plan, terms, port, outcomes, started, time, advance, open, fork, resume, journal, journalDir, view };
 }
 
+for (const damage of [null, 'competing claim', 'wrong successor']) test(`R7-01: missing ordinary retirement (${damage ?? 'recoverable'})`, async () => {
+  const f = await fixture({ runs: 3, kp: false });
+  const [id] = await f.fork();
+  const owner = await f.resume(id, () => ({ status: 'interrupted', requests: null, settledCostMicros: null }));
+  assert.deepEqual(await owner.step(), { kind: 'paused' });
+  const source = owner.store, terms = { ...source.consent.binding, launchFactsSha256: 'd'.repeat(64) };
+  const seq = (await f.journal()).length;
+  setRunLeaseTestHooksForTests({ onBeforeExclusiveLink({ file }) {
+    if (file === join(f.journalDir, 'entries', `${String(seq).padStart(8, '0')}.json`)) throw new Error('retire append failed');
+  } });
+  try { await assert.rejects(c.createGoalCampaign(f.cwd, f.plan, terms, f.time(), source), /retire append failed/); }
+  finally { setRunLeaseTestHooksForTests(); }
+  const childId = await c.goalCampaignSuccessor(source);
+  const child = await f.open(childId);
+  const p = f.port(child);
+  assert.equal((await f.journal()).length, seq);
+  if (damage) {
+    const path = damage === 'wrong successor' ? join(source.dir, 'retired.json') : join(f.journalDir, 'shards', '1.json');
+    const originalPath = damage === 'wrong successor' ? path : join(f.journalDir, 'shards', readdirSync(join(f.journalDir, 'shards'))[0]);
+    const record = JSON.parse(readFileSync(originalPath));
+    json(originalPath, damage === 'wrong successor' ? { ...record, successor: 'wrong' } : { ...record, campaignId: f.head.campaignId });
+    await assert.rejects(c.confirmGoalCampaignResume(child, p, () => assert.fail('inconsistent evidence must not prompt')), /retirement evidence differs/);
+    assert.equal((await f.journal()).length, seq);
+    return;
+  }
+  p.start = () => assert.fail('must resume the same Goal run');
+  let resumed = 0;
+  p.resumeInPlace = async runId => {
+    assert.equal(runId, 'fake-1-0');
+    assert.equal((await f.journal())[seq].successor, childId);
+    f.outcomes.set(runId, OK); resumed++;
+    return true;
+  };
+  const another = await f.open(childId);
+  assert.deepEqual(await Promise.all([c.confirmGoalCampaignResume(child, p, async () => true),
+    c.confirmGoalCampaignResume(another, p, async () => true)]), ['resumed', 'resumed']);
+  assert.equal((await c.stepGoalCampaign(child, p, f.time)).status, 'achieved');
+  const entries = await f.journal();
+  assert.deepEqual(entries.filter(e => e.type === 'retire' && e.campaignId === id).map(e => e.seq), [seq]);
+  assert.equal(entries.filter(e => e.goalRunId === 'fake-1-0' && e.status === 'achieved').length, 1);
+  assert.deepEqual([resumed, f.started.length, (await f.view()).settledCostMicros], [1, 1, OK.settledCostMicros]);
+});
+
 test('LF: KP head forks into three workers; inherited outcomes and cost count once after cross-worker completion', async () => {
   const f = await fixture();
   const text = await c.formatGoalCampaignPartitionFork(f.head, 3, f.port(f.head), 1000);

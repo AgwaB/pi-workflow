@@ -8,7 +8,7 @@ import { workflowDefinitionFingerprint } from "./execution-profile.js";
 import { goalInvocationRequest } from "./goal-workflow-generated-template.js";
 import { parseGoalWorkflowSpec } from "./goal-workflow-schema.js";
 import { acquireRunFileLease, isWorkflowRunLeaseLive, syncFileAndDirectory, workflowRunDir, workflowsRoot,
-	WORKFLOW_PRESTART_VOID_FILE, writeJsonExclusive } from "./store.js";
+	WORKFLOW_AUTO_ROUTER_RUNS, WORKFLOW_PRESTART_VOID_FILE, writeJsonExclusive } from "./store.js";
 
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -60,6 +60,9 @@ export async function findPrestartWorkflow(cwd: string, expected: PrestartSearch
 		present.add(id);
 		if (expected.earlierRuns.has(id)) continue;
 		if (await realpath(dir) !== join(physical, id)) return fail("workflow run path is ambiguous");
+		// The one-shot auto-router owns this exact reserved container, not a
+		// workflow run. Do not ignore arbitrary incomplete run directories.
+		if (id === WORKFLOW_AUTO_ROUTER_RUNS) continue;
 		const run = await readPrestartMetadata(join(dir, "run.json"));
 		// Frozen compile is written before run.json, and preserves the raw submitted task.
 		const compiled = await readPrestartMetadata(join(dir, "compiled.json"));
@@ -158,9 +161,10 @@ export async function voidPrestartWorkflow(cwd: string, id: string, marker: Reco
 		if (!lease) return fail("workflow supervisor lease is busy");
 		try {
 			await provePristine(cwd, id);
-			await recovery.assertOwner(); await lease.assertOwner();
 			const path = join(workflowRunDir(cwd, id), WORKFLOW_PRESTART_VOID_FILE);
-			await writeJsonExclusive(path, marker);
+			await writeJsonExclusive(path, marker, undefined, async () => {
+				await recovery.assertOwner(); await lease.assertOwner();
+			}, workflowsRoot(cwd));
 			if (!await hasPrestartVoid(cwd, id, marker)) return fail("workflow void marker differs from the pre-start proof");
 			await syncFileAndDirectory(path);
 			await syncFileAndDirectory(workflowRunDir(cwd, id));

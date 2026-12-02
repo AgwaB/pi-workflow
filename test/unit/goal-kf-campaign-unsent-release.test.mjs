@@ -240,11 +240,15 @@ async function staleResult(t, { n = 3, rule = 'v4', runs = n, previous = 0, befo
   const dir = join(cwd, '.pi', 'workflows', id);
   const run = await staleGoal(engine, cwd, id, rootInterrupted);
   const save = () => writeFileSync(join(dir, 'run.json'), JSON.stringify(run));
-  // as every real run (live run 64): terminal headless tasks keep their numeric worker pid after materialization
+  // A worker PID observed by the SDK may remain after terminal materialization (as in live run 64).
   for (const task of run.tasks) if (task.kind !== 'goal' && task.pid === undefined) task.pid = 4242;
   save();
   const fallback = p.observe;
-  p.observe = async runId => runId !== id ? fallback(runId) : { ...interrupted, orchestrationOnly: await c.goalCampaignOrchestrationOnlyFailure(cwd, runId) };
+  p.observe = async runId => {
+    if (runId !== id) return fallback(runId);
+    const proof = await c.goalCampaignOrchestrationFailureProof(cwd, runId);
+    return proof === 'retry' ? { ...interrupted, interruptedProofRetry: true } : { ...interrupted, orchestrationOnly: proof };
+  };
   let blocked;
   p.resumeInPlace = async runId => { blocked = runId === id && await goalResumeBlocker(cwd, run); return false; };
   await beforeStop?.({ ...f, now, clock, started });
@@ -303,6 +307,46 @@ test('interrupted release: stale result, pause, resume refusal and stop; v3 refu
   await assert.rejects(f.release(f.w.terms), /bind this stop/);
   await assert.rejects(f.release({ ...f.nextTerms(await f.check()), stopLineMicros: f.w.terms.stopLineMicros + 1 }), /keep the sealed/);
   assert.equal(f.journal().some(e => e.type === 'table-stop-release'), false);
+});
+
+test('KI-R3-01: a sibling between directory creation and run.json is retryable, not tampering', async t => {
+  const f = await staleResult(t);
+  const terms = f.nextTerms(await f.check());
+  const child = await f.release(terms);
+  const reopened = await c.openGoalCampaign(f.cwd, child.campaignId);
+  const sibling = join(f.cwd, '.pi', 'workflows', 'workflow_sibling_publishing');
+  mkdirSync(sibling);
+  const file = join(reopened.dir, 'ledger.json'), before = readFileSync(file), journal = f.journal(), starts = [...f.started];
+  assert.equal((await c.verifyGoalCampaignLedger(reopened, f.p)).kind, 'retry');
+  assert.equal(await c.confirmGoalCampaignResume(reopened, f.p, () => assert.fail('no prompt while unreadable')), 'retry');
+  await assert.rejects(c.stepGoalCampaign(reopened, f.p, f.now), /inventory.*try again/);
+  assert.deepEqual(readFileSync(file), before);
+  assert.deepEqual(f.journal(), journal);
+  assert.deepEqual(f.started, starts);
+  writeFileSync(join(sibling, 'run.json'), JSON.stringify({ schemaVersion: 1, runId: 'workflow_sibling_publishing' }));
+  assert.equal((await c.verifyGoalCampaignLedger(reopened, f.p)).kind, 'verified');
+});
+
+test('KI-R3-02: ordinary recovery and KI share the original lease; published KI redirects recovery', async t => {
+  const f = await staleResult(t);
+  const { claimWorkflowGoalRecovery, planWorkflowGoalRecovery } = await import(U + 'goal-workflow-recovery.js');
+  const terms = f.nextTerms(await f.check());
+  const ordinary = await claimWorkflowGoalRecovery(f.cwd, f.id);
+  try { await assert.rejects(f.release(terms), /ordinary Goal recovery is in progress/); }
+  finally { await ordinary(); }
+  assert.equal(f.journal().some(e => e.type === 'table-stop-release'), false);
+  const child = await f.release(terms);
+  const expected = new RegExp(`resume campaign successor ${child.campaignId}`);
+  await assert.rejects(claimWorkflowGoalRecovery(f.cwd, f.id), expected);
+  await assert.rejects(planWorkflowGoalRecovery(f.cwd, f.id, () => false), expected);
+  assert.equal(f.started.length, 1);
+});
+
+test('KI-R4-01: terminal setup proof also accepts a worker with no observed PID', async t => {
+  const f = await staleResult(t);
+  for (const task of f.run.tasks) delete task.pid;
+  f.save();
+  assert.equal((await f.check()).ok, true);
 });
 
 test('interrupted release: two peers (paused and table-stopped) adopt one published restart; consent shows cost, caps and no K', async t => {

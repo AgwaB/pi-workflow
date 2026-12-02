@@ -16,6 +16,7 @@ import {
 	type WorkflowRoutingSpecRecord,
 } from "./workflow-specs.js";
 import { compileWorkflow } from "./compiler.js";
+import { WORKFLOW_AUTO_ROUTER_RUNS } from "./store.js";
 import {
 	isArtifactGraphWorkflowSpecShape,
 	parseArtifactGraphWorkflowSpec,
@@ -69,7 +70,7 @@ export const WORKFLOW_AUTO_METADATA_BOUNDS = Object.freeze({
 	ioConcurrency: 1,
 });
 
-const AUTO_ROUTER_RUNS_DIR = ".pi/workflows/auto-router-runs";
+const AUTO_ROUTER_RUNS_DIR = `.pi/workflows/${WORKFLOW_AUTO_ROUTER_RUNS}`;
 const AUTO_ROUTER_OUTPUT_MAX_BYTES = 65_536;
 const AUTO_ROUTER_SAFE_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
 const AUTO_ROUTER_SYSTEM_PROMPT = [

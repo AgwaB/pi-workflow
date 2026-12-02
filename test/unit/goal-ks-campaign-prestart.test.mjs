@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as c from '../../.tmp/unit/goal-campaign.js';
 import * as s from '../../.tmp/unit/store.js';
@@ -226,6 +226,73 @@ test('KS r4: a restart the journal lost (old one-worker ledger ahead) blocks the
   assert.equal(entries(w).some(e => e.type === 'prestart-void' || e.type === 'table-stop-release'), false);
 });
 
+test('KS-INVENTORY-NAMESPACE: ignores the official router container, not unpublished workflows', async t => {
+  const w = await prepare(t), source = await w.reopen();
+  const root = s.workflowsRoot(w.cwd);
+  mkdirSync(join(root, 'auto-router-runs', 'auto-1', 'attempts', 'attempt-1'), { recursive: true });
+  await w.check(source);
+  mkdirSync(join(root, 'workflow_unpublished'));
+  assert.match((await c.goalCampaignTableStopReleaseCheck(source, w.port)).reason, /inventory is incomplete/);
+});
+
+for (const hook of ['onBeforeExclusiveLink', 'onAfterExclusiveLink']) test(`KS-VOID-TEMP: process exit at ${hook} permits replay`, async t => {
+  const w = await prepare(t), source = await w.reopen();
+  const { checked, nextTerms } = await w.check(source);
+  const marker = { ...checked.plan.preStart, schema: 'goal-campaign-prestart-void-v1',
+    campaignId: source.campaignId, tableSha256: w.plan.tableSha256 };
+  const code = `import * as s from ${JSON.stringify(new URL('../../.tmp/unit/store.js', import.meta.url).href)};
+    import { voidPrestartWorkflow } from ${JSON.stringify(new URL('../../.tmp/unit/goal-campaign-prestart.js', import.meta.url).href)};
+    s.setRunLeaseTestHooksForTests({ ${hook}({ file }) { if (file.endsWith(s.WORKFLOW_PRESTART_VOID_FILE)) process.exit(37); } });
+    await voidPrestartWorkflow(${JSON.stringify(w.cwd)}, ${JSON.stringify(w.orphanId)}, ${JSON.stringify(marker)});`;
+  const crashed = spawnSync(process.execPath, ['--input-type=module', '-e', code], { cwd: w.cwd, encoding: 'utf8' });
+  assert.equal(crashed.status, 37, crashed.stderr);
+  assert.equal(existsSync(join(w.orphanDir, s.WORKFLOW_PRESTART_VOID_FILE)), hook === 'onAfterExclusiveLink');
+  assert.ok(readdirSync(s.workflowsRoot(w.cwd)).some(x => x.endsWith('.tmp')));
+  const stale = new Date(Date.now() - 2 * s.LEASE_STALE_MS);
+  for (const name of ['supervisor.lock', 'goal-recovery.lock']) utimesSync(join(w.orphanDir, name), stale, stale);
+  const foreign = join(w.orphanDir, '.unrelated.tmp');
+  writeFileSync(foreign, 'unknown sidecar');
+  assert.match((await c.goalCampaignTableStopReleaseCheck(source, w.port)).reason, /unexpected sidecar/);
+  rmSync(foreign);
+  await w.continue(source, nextTerms);
+  assert.equal(readdirSync(w.orphanDir).filter(x => x === s.WORKFLOW_PRESTART_VOID_FILE).length, 1);
+  assert.equal(entries(w).filter(e => e.type === 'prestart-void').length, 1);
+  assert.equal(entries(w).filter(e => e.type === 'table-stop-release').length, 1);
+});
+
+test('R3-05: KF after KS uses the second backoff and independently reopens', async t => {
+  const w = await prepare(t, { partition: c.goalCampaignPartition(2, 2) });
+  const source = await w.reopen();
+  const { nextTerms } = await w.check(source);
+  const ks = await w.continue(source, nextTerms);
+  const p = port(w, c, () => ks, () => nextTerms, async () => {
+    w.outcomes.set('kf-after-ks', UNKNOWN); return 'kf-after-ks';
+  });
+  w.now += 60_000;
+  assert.deepEqual(await c.stepGoalCampaign(ks, p, () => w.now), { kind: 'stopped', reason: 'unknown' });
+  w.outcomes.set('kf-after-ks', { ...UNKNOWN, unsentOnly: true });
+  const check = await c.goalCampaignTableStopReleaseCheck(ks, p);
+  assert.equal(check.plan?.priorRestarts, 1, check.reason);
+  const { preStartRelease, ...base } = nextTerms;
+  const child = await c.continueGoalCampaignAfterTableStop(w.cwd, w.plan, { ...base, restartReleaseStopSeq: check.plan.stopSeq }, w.now, ks, p, 'KF test');
+  const reopened = await c.openGoalCampaign(w.cwd, child.campaignId);
+  assert.equal((await reopened.readLedger()).runs[w.index - 1].restarts[1].notBefore, w.now + 300_000);
+  assert.equal((await c.verifyGoalCampaignLedger(reopened, p)).kind, 'verified');
+});
+
+test('KS-CONSENT-NEXT-RUN: approval continues immediately and a different shard starts during backoff', async t => {
+  const w = await prepare(t), source = await w.reopen(), { checked, nextTerms } = await w.check(source);
+  const header = c.formatGoalCampaignContinuation(source, await source.readLedger(), await c.readGoalCampaignTableView(w.cwd, w.plan.tableSha256, 0), checked.plan, w.terms.infraRestart);
+  assert.match(header.replace(/\s+/g, ' '), /Choosing Run continues the campaign immediately; another shard may start first/);
+  const child = await w.continue(source, nextTerms);
+  const starts = [];
+  const p = port(w, c, () => child, () => nextTerms, async (shard, attempt) => {
+    starts.push([shard.index, attempt]); w.outcomes.set('first-after-run', cost); return 'first-after-run';
+  });
+  assert.equal((await c.stepGoalCampaign(child, p, () => w.now)).index, w.index + 1);
+  assert.deepEqual(starts, [[w.index + 1, 0]]);
+});
+
 for (const damage of ['duplicate', 'started-at', 'task-store', 'subagent-mirror', 'live-supervisor', 'unreadable-inventory']) test(`KS: refuses ${damage}`, async t => {
   const w = await prepare(t);
   const dir = w.orphanDir;
@@ -277,6 +344,61 @@ for (const stage of ['after-marker', 'after-void', 'after-release', 'publishing'
   await finish(w, child, nextTerms);
   assert.equal(entries(w).filter(e => e.type === 'prestart-void').length, 1);
   assert.equal(entries(w).filter(e => e.type === 'table-stop-release').length, 1);
+});
+
+test('KS-RETRY-TARGET: release A survives a later stop B from an already-admitted sibling', async t => {
+  const w = { ...fixture(t, 3), now: Date.now(), outcomes: new Map() };
+  w.plan = await c.readGoalCampaignPlan(w.path);
+  w.entriesDir = join(w.cwd, '.pi', 'workflow-campaign-journal', `table-${w.plan.tableSha256}`, 'entries');
+  const time = () => w.now;
+  const base = { stopLineMicros: 1_000_000_000, perRunCeiling: 80, pin, launchFactsSha256: 'c'.repeat(64),
+    infraRestart: c.goalCampaignInfraRestartRuleV4(w.plan) };
+  const head = await c.createGoalCampaign(w.cwd, w.plan, base, w.now);
+  await head.requestControl('pause');
+  const dontStart = async () => assert.fail('unexpected new launch');
+  const headPort = port(w, c, () => head, () => base, dontStart);
+  assert.deepEqual(await c.stepGoalCampaign(head, headPort, time), { kind: 'paused' });
+  const [idA, idB] = await c.forkGoalCampaign(head, 2, headPort, time);
+  const [a, b] = await Promise.all([c.openGoalCampaign(w.cwd, idA), c.openGoalCampaign(w.cwd, idB)]);
+  const pA = port(w, c, () => a, () => a.consent.binding, async shard => {
+    await publishOrphan(w, shard, 'workflow_ks_retry_a');
+    throw new Error('launch lost ID');
+  });
+  const pB = port(w, c, () => b, () => b.consent.binding, async () => 'sibling-b');
+  let entered, finish;
+  const waiting = new Promise(resolve => { entered = resolve; });
+  const done = new Promise(resolve => { finish = resolve; });
+  pB.wait = async () => { entered(); await done; return UNKNOWN; };
+  for (const [s, p] of [[a, pA], [b, pB]]) {
+    assert.equal(await c.confirmGoalCampaignResume(s, p, async () => true), 'resumed');
+    await s.requestControl('resume');
+  }
+  const inFlight = c.stepGoalCampaign(b, pB, time);
+  try {
+    await waiting;
+    assert.deepEqual(await c.stepGoalCampaign(a, pA, time), { kind: 'stopped', reason: 'unknown' });
+    const check = await c.goalCampaignTableStopReleaseCheck(a, pA);
+    assert.equal(check.ok, true, check.reason);
+    const terms = { ...a.consent.binding, preStartRelease: check.plan.preStart };
+    const publish = () => c.continueGoalCampaignAfterTableStop(w.cwd, w.plan, terms, w.now, a, pA, 'KS test');
+    s.setRunLeaseTestHooksForTests({ onBeforeExclusiveLink({ file }) {
+      if (file.endsWith(`/continuations/${idA}.json`)) throw enospc();
+    } });
+    try { await assert.rejects(publish, { code: 'ENOSPC' }); } finally { s.setRunLeaseTestHooksForTests(); }
+    finish();
+    await inFlight;
+    const view = () => c.readGoalCampaignTableView(w.cwd, w.plan.tableSha256, 0);
+    assert.equal((await view()).tableStop.campaignId, idB);
+    assert.deepEqual((await view()).pendingPublications, [1]);
+    const retry = await c.goalCampaignTableStopReleaseCheck(a, pA);
+    assert.equal(retry.plan?.stopSeq, check.plan.stopSeq, retry.reason);
+    const child = await publish();
+    const p = port(w, c, () => child, () => terms, dontStart);
+    assert.equal((await c.stepGoalCampaign(child, p, time)).reason, 'table-stopped');
+    assert.deepEqual((await view()).pendingPublications, []);
+    assert.equal((await view()).tableStop.campaignId, idB);
+    assert.deepEqual(entries(w).filter(e => e.type === 'table-stop-release').map(e => [e.campaignId, e.stopSeq]), [[idA, check.plan.stopSeq]]);
+  } finally { finish(); await inFlight; }
 });
 
 test('KS: partition owner and stopped peer can each continue, with one shared restart', async t => {

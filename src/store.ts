@@ -69,10 +69,11 @@ const lockOwnersKey = Symbol.for("pi-workflow.store.active-lock-owners");
 const lockOwnersGlobal = globalThis as typeof globalThis & { [lockOwnersKey]?: Set<string> };
 const activeLockOwners = lockOwnersGlobal[lockOwnersKey] ??= new Set<string>();
 const newLockOwner = () => `${localOwnerPrefix}${randomBytes(12).toString("hex")}`;
-function isLocalLockOwner(ownerId: string): boolean {
-	if (!ownerId.startsWith(localOwnerPrefix)) return false;
-	return /^[0-9a-f]+$/u.test(ownerId.slice(localOwnerPrefix.length));
-}
+// Only failed release/abandonment needs in-memory recovery. Track the exact
+// lock path as well as the issued token; a same-PID legacy owner is not ours.
+const abandonedLocksKey = Symbol.for("pi-workflow.store.locally-abandoned-locks-v1");
+const abandonedLocksGlobal = globalThis as typeof globalThis & { [abandonedLocksKey]?: Map<string, string> };
+const locallyAbandonedLocks = abandonedLocksGlobal[abandonedLocksKey] ??= new Map<string, string>();
 const DEFAULT_INDEX_UPDATE_DEBOUNCE_MS = 500;
 const RUN_FILE_LEASE_RELEASE_RETRY_DELAYS_MS = [0, 10, 25] as const;
 let indexUpdateDebounceMs = DEFAULT_INDEX_UPDATE_DEBOUNCE_MS;
@@ -186,6 +187,9 @@ export function isSafeRunId(runId: unknown): runId is string {
 		return false;
 	}
 }
+
+// Reserved adjunct of the workflow store, not a workflow run namespace.
+export const WORKFLOW_AUTO_ROUTER_RUNS = "auto-router-runs";
 
 export function workflowsRoot(cwd: string): string {
 	return join(cwd, ".pi", "workflows");
@@ -1150,6 +1154,9 @@ export async function writeJsonExclusive(
 	value: unknown,
 	abortSignal?: AbortSignal,
 	commitFence?: () => void | Promise<void>,
+	// Must be on the same filesystem. Keep crash remnants outside inventories
+	// that validate the exact contents of the publication directory.
+	stagingDir = dirname(file),
 ): Promise<boolean> {
 	const lease = runLeaseContext.getStore();
 	const activeAbortSignal = abortSignal ?? lease?.abortSignal;
@@ -1157,7 +1164,7 @@ export async function writeJsonExclusive(
 	await assertLeaseContextOwnership(lease);
 	await ensureDir(dirname(file));
 	const temp = join(
-		dirname(file),
+		stagingDir,
 		`.${Date.now().toString(36)}-${randomBytes(6).toString("hex")}.tmp`,
 	);
 	try {
@@ -1775,6 +1782,7 @@ async function acquireLock(
 	let acquired = false;
 	try {
 		acquired = await tryCreate() || (await reclaimStaleLock(lockFile) && await tryCreate());
+		if (acquired) locallyAbandonedLocks.delete(resolve(lockFile));
 		return acquired;
 	} finally {
 		if (!acquired) activeLockOwners.delete(ownerId);
@@ -1865,11 +1873,12 @@ async function lockReclaimDecision(
 	snapshot: LockSnapshot,
 	useLocalCustody = true,
 ): Promise<LockReclaimDecision> {
-	const local = useLocalCustody && snapshot.pid === process.pid && isLocalLockOwner(snapshot.ownerId);
+	const local = useLocalCustody && snapshot.pid === process.pid;
 	if (local && activeLockOwners.has(snapshot.ownerId)) return { reclaimable: false, durablyAbandoned: false };
 	if (await isRunFileLeaseDurablyAbandoned(lockFile, snapshot.ownerId))
 		return { reclaimable: true, durablyAbandoned: true };
-	if (local) return { reclaimable: true, durablyAbandoned: false };
+	if (local && locallyAbandonedLocks.get(resolve(lockFile)) === snapshot.ownerId)
+		return { reclaimable: true, durablyAbandoned: false };
 	const now = Date.now();
 	const leaseStale = now - snapshot.mtimeMs > LEASE_STALE_MS;
 	const absoluteStale =
@@ -2004,6 +2013,9 @@ async function releaseRunFileLockWithRetries(
 ): Promise<boolean> {
 	try {
 		return await releaseOrAbandonLock(lockFile, ownerId);
+	} catch (error) {
+		if (activeLockOwners.has(ownerId)) locallyAbandonedLocks.set(resolve(lockFile), ownerId);
+		throw error;
 	} finally {
 		activeLockOwners.delete(ownerId);
 	}
