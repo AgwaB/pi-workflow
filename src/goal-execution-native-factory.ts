@@ -781,7 +781,16 @@ function reserveWorkflowGoalPaidNativeFactory(lifetime: PreparedWorkflowGoalHost
               async mayStart() { live(); signal.throwIfAborted(); queue.assertMayStartRequest(); await assertGoalExecutionCaptureCurrent(capture); live(); },
               lane: request => extension.lane.frame({ id: request.id, bindingId, context: request.context, signal: request.signal, onPayload: request.onPayload }) as never,
               docker: { dockerPath: realpathSync(CODE_TOOLS_LIVE_DOCKER), endpoint: `unix://${join(homedir(), ".docker/run/docker.sock")}` } });
-          } finally { entry.lanePublication = extension.lane.publish(); }
+          } catch (error) {
+            // A refusal before the frame loop (custody, staging, Docker support, Root drift) sent nothing: a known,
+            // zero-request stop, never UNKNOWN. Anything after a stream call is the runner's own sealed summary.
+            entry.lanePublication = extension.lane.publish();
+            if (entry.lanePublication.ledger.used !== 0) throw error;
+            return { kind: "known", output: Object.freeze({ schema: "goal-paid-code-tools-summary-v1", status: "stopped",
+              cause: /\bGOAL_[A-Z0-9_]{2,80}\b/.exec(String((error as Error)?.message ?? ""))?.[0] ?? "UNCLASSIFIED", planSha256: plan.planSha256,
+              requests: 0, settled: 0, unknown: 0, toolSlots: 0, knownMicros: 0, heldMicros: 0, cleanupUnconfirmed: false, final: null }) as unknown as GoalExecutionData };
+          }
+          entry.lanePublication = extension.lane.publish();
           return summary.status === "unknown" ? { kind: "unknown" } : { kind: "known", output: summary as unknown as GoalExecutionData };
         }
         try { paidViewQualification(context, workflowGoalHostExecutionContext(lifetime), capture, nativePlan, profile, maximumRequests, ledger.remaining); }

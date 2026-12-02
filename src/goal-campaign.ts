@@ -2911,7 +2911,10 @@ export async function goalCampaignRunPaidCost(cwd: string, goalRunId: string, co
 			const price = goalCampaignPaidFrameCostMicros(cost, usage);
 			if (price === undefined) known = false; else summaryMicros += price;
 		}
-		if (lane.length === 0 && summary.length === 0) known = false;
+		// Code-tools v2: a zero-request stop (nothing sent, empty lane ledger) is a known zero paid cost.
+		const codeToolsZero = isRecord(control.summary) && control.summary.schema === "goal-paid-code-tools-summary-v1" && control.summary.requests === 0
+			&& isRecord(control.extensionLane) && isRecord(control.extensionLane.ledger) && control.extensionLane.ledger.used === 0;
+		if (lane.length === 0 && summary.length === 0 && !codeToolsZero) known = false;
 		micros += Math.max(laneMicros, summaryMicros); frames += Math.max(lane.length, summary.length);
 	}
 	return { known, micros, frames };

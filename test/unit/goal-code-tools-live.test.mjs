@@ -349,3 +349,27 @@ test('real 07h pilot shard: live runner custody -> scoring bridge collection (fa
   const scored = scoreRaw07h(collected.text);
   assert.deepEqual([scored.status, scored.valid, scored.strictRawValid, scored.metrics], ['answer-invalid', false, false, null]);
 });
+
+test('campaign paid cost of a v2 run: lane usage is priced; a zero-request stop is a known zero; UNKNOWN stays unknown', async t => {
+  const { goalCampaignRunPaidCost, goalCampaignConsentedRunWorstMicros } = await import('../../.tmp/unit/goal-campaign.js');
+  await mkdir(localTmp, { recursive: true });
+  const cwd = await realpath(await mkdtemp(join(localTmp, 'code-cost-')));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const catalog = { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 };
+  const write = async (runId, control) => {
+    const dir = join(cwd, '.pi', 'workflows', runId, 'tasks', 'goal-task', 'goal-paid');
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'r.json'), JSON.stringify({ schema: 'goal-paid-sources-receipt-v1', generation: 0,
+      sources: [{ control, identity: { operationId: 'op' } }] }));
+  };
+  const summary = (requests, status = 'known') => ({ schema: 'goal-paid-code-tools-summary-v1', status, requests });
+  await write('run-a', { phase: 'settled', outcome: 'known', summary: summary(2), extensionLane: { ledger: { used: 2, records: [
+    { usage: { input: 1000, output: 100, cacheRead: 0, cacheWrite: 0 } }, { usage: { input: 10, output: 10, cacheRead: 1000, cacheWrite: 1000 } }] } } });
+  await write('run-z', { phase: 'settled', outcome: 'known', summary: summary(0, 'stopped'), extensionLane: { ledger: { used: 0, records: [] } } });
+  await write('run-u', { phase: 'settled', outcome: 'known', summary: summary(1, 'unknown'), extensionLane: { ledger: { used: 1, records: [{ status: 'UNKNOWN' }] } } });
+  assert.deepEqual(await goalCampaignRunPaidCost(cwd, 'run-a', catalog, 31), { known: true, micros: 2000 + 1000 + 20 + 100 + 200 + 4000, frames: 2 });
+  assert.deepEqual(await goalCampaignRunPaidCost(cwd, 'run-z', catalog, 31), { known: true, micros: 0, frames: 0 });
+  assert.equal((await goalCampaignRunPaidCost(cwd, 'run-u', catalog, 31)).known, false);
+  assert.equal(goalCampaignConsentedRunWorstMicros({ costSha256: null, codeTools: { maxRunWorstMicros: 98_838_762 } }, null), 98_838_762);
+  assert.equal(goalCampaignConsentedRunWorstMicros({ costSha256: null }, null), null);
+});
