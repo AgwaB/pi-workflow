@@ -146,7 +146,7 @@ test("workflow state-root capabilities are private, stable, and physically bound
 	}
 });
 
-test("the packed workflow contract is locked to pi-subagent 0.7.2 durable APIs", async () => {
+test("the packed workflow contract is locked to pi-subagent 0.8.4 durable APIs", async () => {
 	const packageJson = parseJson(
 		readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
 		"package.json",
@@ -155,13 +155,13 @@ test("the packed workflow contract is locked to pi-subagent 0.7.2 durable APIs",
 		readFileSync(new URL("../../package-lock.json", import.meta.url), "utf8"),
 		"package-lock.json",
 	);
-	assert.equal(packageJson.dependencies["@agwab/pi-subagent"], "^0.7.2");
+	assert.equal(packageJson.dependencies["@agwab/pi-subagent"], "^0.8.4");
 	assert.ok(packageJson.bundleDependencies.includes("@agwab/pi-subagent"));
 	const locked = packageLock.packages["node_modules/@agwab/pi-subagent"];
-	assert.equal(locked.version, "0.7.2");
+	assert.equal(locked.version, "0.8.4");
 	assert.equal(
 		locked.integrity,
-		"sha512-LeQu4YBtJWYne7IkZEI+RH79GrobzVZzp+eYdlelXuI+XccXxQLQzMM6fKB01xkF31nBbIuOczRNCq/jRKQHvQ==",
+		"sha512-6+UBDOOZpBfj37wYSvuHS6tFluwt7/CZ91Bgbwn8T66rhOHqtq1e7H8UwamzGvbp3kzJpcfapYKUod9YN21/Zg==",
 	);
 	assert.equal(locked.inBundle, true);
 	const api = await import("@agwab/pi-subagent/api");
