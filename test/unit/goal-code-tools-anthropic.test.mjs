@@ -66,11 +66,10 @@ test('body ceiling holds before the fake transport; history rejects duplicate ID
   assert.throws(() => anthropicProbeContext([{ id: 'a' }, { id: 'a' }]), /GEOMETRY/);
 });
 
-test('paid-confirm fails closed even without an installed pin or Docker', () => {
-  const r = spawnSync(process.execPath, ['tools/release/qualify-code-tools-binding.mjs', '--paid-confirm'], {
+test('an extra argument cannot accidentally enter paid-confirm or the converter', () => {
+  const r = spawnSync(process.execPath, ['tools/release/qualify-code-tools-binding.mjs', '--paid-confirm', '--dry-run'], {
     env: { HOME: '/nonexistent', PATH: '/usr/bin:/bin' }, encoding: 'utf8', timeout: 5000,
   });
-  assert.equal(r.status, 1); assert.equal(r.stderr, '');
-  const report = JSON.parse(r.stdout);
-  assert.equal(report.status, 'paid-disabled'); assert.equal(report.paidRequests, 0);
+  assert.equal(r.status, 1); assert.equal(r.stdout, '');
+  assert.match(r.stderr, /no provider calls/);
 });

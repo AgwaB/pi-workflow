@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-// No login or provider startup. Child imports only the public converter under OS egress and write denial.
+// Default is offline; only the exact --paid-confirm invocation can load the live pin.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync, lstatSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { CODE_TOOLS_QUALIFICATION_COUNTING, qualifyRegisteredCodeToolsProbe } from '../../.tmp/unit/goal-execution-code-tools-qualification.js';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ANTHROPIC_CODE_TOOLS_PROBE as P, rehearseAnthropicCodeToolsProbe, refineAnthropicProbePayload } from '../../.tmp/unit/goal-execution-code-tools-anthropic.js';
 
@@ -85,12 +86,12 @@ async function withBroker(dockerPath, endpoint, f) {
     const manifest = { schema: 'code-tools-input-v1', fileCount: 1, files: [file] }, manifestSha256 = codeToolsInputManifestSha256(manifest);
     const input = await materializeCodeToolsInput(stateRoot, manifest, manifestSha256, [{ path: file.path, bytes: body }]);
     role = broker.openRole({ trialId: 'code-tools-anthropic-probe#r1', actor: 'solver', toolSlots: P.maxTools, input, manifestSha256 });
-    return await f(async command => {
-      const out = await runSealedCodeTool(role, command);
+    return await f(async (command, signal) => {
+      const out = await runSealedCodeTool(role, command, signal);
       if (out.kind !== 'ran' || out.outcome !== 'exit' || out.exitCode !== 0 || out.stdout.truncated || out.stderr.observedBytesAtLeast !== 0)
         fail('broker-outcome');
       return out.stdout.text;
-    }, support.platform);
+    }, support.platform, stateRoot);
   } finally {
     if (role && (await role.close()).kind !== 'confirmed') fail('owned-cleanup-unconfirmed');
     const unlock = async d => {
@@ -102,15 +103,48 @@ async function withBroker(dockerPath, endpoint, f) {
   }
 }
 
+async function paid() {
+  const counting = CODE_TOOLS_QUALIFICATION_COUNTING;
+  let report = { qualified: false, streamCalls: 0, turns: [], stage: 'preflight' }, platform, cleanup = 'not-started';
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  process.once('SIGINT', cancel); process.once('SIGTERM', cancel);
+  try {
+    if (process.platform !== 'darwin') fail('paid-platform');
+    const agentDir = join(homedir(), '.pi', 'agent');
+    if ((process.env.PI_CODING_AGENT_DIR !== undefined && process.env.PI_CODING_AGENT_DIR !== agentDir)
+      || (process.env.PI_AGENT_DIR !== undefined && process.env.PI_AGENT_DIR !== agentDir)) fail('agent-dir');
+    // Before evaluating the pin: independently verify the reviewed public source fingerprints.
+    pin(pinnedDir());
+    console.error(`${counting.note} ${counting.extensionInternal} ${counting.sentCount}`);
+    await withBroker('/opt/homebrew/bin/docker', `unix://${homedir()}/.docker/run/docker.sock`, async (runFixedCommand, dockerPlatform, scratch) => {
+      platform = dockerPlatform;
+      cleanup = 'pending';
+      controller.signal.throwIfAborted();
+      const { loadProbeRegistry } = await import('./code-tools-qualification-pi.mjs');
+      report.stage = 'registry';
+      const binding = await loadProbeRegistry(scratch, agentDir);
+      try {
+        report = await qualifyRegisteredCodeToolsProbe({ ...binding, runFixedCommand, signal: controller.signal });
+      } finally { binding.close(); }
+    });
+    cleanup = 'confirmed';
+  } catch {
+    // Never print SDK/extension error strings, raw payloads, or model thinking.
+    if (report.qualified) report = { ...report, qualified: false, stage: 'cleanup' };
+    if (cleanup === 'pending') cleanup = 'not-confirmed';
+  } finally {
+    process.off('SIGINT', cancel); process.off('SIGTERM', cancel);
+  }
+  if (!report.qualified) process.exitCode = 1;
+  console.log(JSON.stringify({ schema: 'code-tools-binding-qualification-v1', status: report.qualified ? 'qualified' : 'qualification-failed',
+    model: P.model, effort: P.effort, maxOutputTokens: P.maxTokens, counting, ...report, platform, cleanup,
+    campaignAdmission: false }, null, 2));
+}
+
 async function main(args) {
   if (args.length === 2 && args[0] === '--converter-child') return convert(args[1]);
-  if (args.includes('--paid-confirm')) {
-    process.exitCode = 1;
-    console.log(JSON.stringify({ status: 'paid-disabled', paidRequests: 0, maxEstimatedUsd: P.maxEstimatedUsd,
-      blockers: ['no pre-send physical dispatch gate for pinned stream', 'no signed/compressed request and provider receipt parity',
-        'live replay with tool declarations omitted is unverified', 'no live disclosure approval'] }));
-    return;
-  }
+  if (args.length === 1 && args[0] === '--paid-confirm') return paid();
   const docker = args.length === 3 && args[0] === '--docker-rehearsal';
   if (!docker && args.length) fail('arguments');
   const requests = [];

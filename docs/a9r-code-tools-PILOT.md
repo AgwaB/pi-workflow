@@ -1,23 +1,28 @@
-# Code-tools v2 pilot 준비 — 유료/Pi 실행 차단
+# Code-tools v2: 고정 전송 qualification 운영 절차
 
-이 변경은 오프라인 준비만 한다. `--check` 성공은 설치된 **serializer 및 로컬 Docker 실측**을 뜻하며, 유료 동의나 provider qualification을 뜻하지 않는다. 원래 v2 admission/native/campaign 거부 경로는 변경하지 않았다.
+유료 경로는 **두 개의 고정 무해 명령만 실행하는 연결 검증**에 한정한다. 일반 Goal Code-tools 캠페인의 admission, native 실행, Pi 런처는 여전히 거부한다. qualification JSON은 관측 기록이지 캠페인 승인 파일이 아니다.
 
-## 확인한 전송 경로와 차단 사유
+## 실행 순서
 
-- 기존 `parallel-im-smoke/RESULT.md`의 유료 frame provenance는 `@cortexkit/pi-anthropic-auth@2.6.0`이다. v1 소스 경로는 `goal-execution-native-factory.ts`의 pinned extension binding → `goal-execution-extension-paid-lane.ts` → `goal-execution-extension-wire.ts` → 등록된 provider의 `streamSimple`이다. Stock `goal-execution-sdk-transport.ts`가 아니다. v1 Goal 요청 facade의 unsent re-issue는 outbound 관측 0, 사전 실패, 미취소 조건에서만 예약을 새로 잡는다. 이 관측은 전송을 **차단**하지 않는다.
-- 설치된 extension의 public source를 확인했다. v1 stream-call ceiling은 물리 요청 상한이 아니다. 해당 버전은 송신 뒤 401 회전 재시도, relay fallback/recovery 등을 구현하고, `onPayload`는 signing, thread framing, gzip보다 앞에 있다. `maxRetries: 0`만으로 이 경로를 제한할 수 없다. 보내기 전에 1회 전송을 강제하고 실제 바이트와 upstream 영수증을 독립 확인하는 host port가 없으므로 `--paid-confirm`은 항상 실패한다. 운영 disclosure와 signed/redacted thinking replay 또한 미검증이다.
-- qualification fixture는 고정 `claude-sonnet-5-5 low`, 3 모델 턴/2 도구 슬롯, 턴당 최대 출력 256 토큰, 합성 body/terminal 각 4096 B, 합성 입력 예산 8192 토큰(4096 B framing 여유 포함)이다. 바이트 예산은 live tokenizer 증명이 아니다. 3회 모두 한도 사용 시 **가정상** $0.601344 (입력 $24/MTok, 출력 $15/MTok); 청구/결제 보장 아님. 실행 가능한 paid 요청 수는 0이다. 실제 로그인, live stream, credential state, 실제 응답은 사용하지 않는다.
-- 변환 전송 미리보기는 현 설치본의 public `dist/convert.js`를 사용한다. 고정 public source hash 및 OS 네트워크/쓰기 차단을 사용한다. 고정 bytes fixture는 synthetic unsigned body이며, actual OAuth payload가 아니다. fake transport 사용량·영수증만 대조했다. 마지막 턴의 도구 무선언 replay가 live API에서 허용되는지는 확인하지 않았다.
+1. 이 checkout에서 `npm run test:build` 후 기본 dry-run을 실행한다. 인증 확장을 실행하지 않으며, 공개 converter만 macOS `sandbox-exec`의 네트워크·쓰기 차단 안에서 불러온다. 합성 fixture의 3개 unsigned body와 fake transport 왕복을 검증한다. `qualified: false`, `paidRequests: 0`이 정상이다.
 
-## 07h와 준비된 표
+   ```sh
+   node tools/release/qualify-code-tools-binding.mjs > .tmp/code-tools-binding-dry.json
+   ```
 
-07h는 보안 취약점의 재현도 포함하므로 자율 실행 파일럿으로 구성하지 않았고 기존 repro를 재실행하지 않았다. 오프라인 review bridge는 독립적으로 검증된 v2 evidence의 최종 answer에서, 읽기 전용 경로 참조로 고정 07h formatter와 validator만 적용한다. 출력은 validity/count/digest이며 repro 실행은 0이다. `scoring.py`, Docker execution scorer, defect cards를 구동하지 않는다. 기존 수치와의 재채점 비교는 없었다.
+2. **승인받은 담당자만** 같은 checkout의 Node v24.22.2로 아래 명령을 실행한다. 로컬 Docker Desktop이 실행 중이어야 하며 CLI `/opt/homebrew/bin/docker`, Unix 소켓 `~/.docker/run/docker.sock`, 고정 이미지가 필요하다. 이미지 pull이나 로그인 설치는 하지 않는다. 사전에 `--check`를 실행해 Docker를 확인해도 된다. `PI_CODING_AGENT_DIR`, `PI_AGENT_DIR`는 설정하지 않거나 기본 `~/.pi/agent`와 같아야 한다. 운영자가 이미 연결해 둔 CortexKit Native 로그인을 사용한다. 인증 파일을 이 도구로 전달하거나 열거나 출력하지 않는다. 외부 preload(`NODE_OPTIONS` 등)나 제3자 확장을 주입하지 않는다.
 
-`~/goal-code-pilot-01`의 `REQUESTED-TABLE.json`은 07h · Sonnet 5.5 high · S0 · 2회 · B30의 실행 불가 명세다. 동일한 슬롯 기하의 산술 과제가 `SYNTHETIC-SHARD-PLAN.json`에서 실제 v2 compiler로 두 shard로 생성된다(각 도구 30회, 모델 턴 최대 31회, Goal 예비 16회). `DEFINITION-PREVIEW.json`은 미리보기이며 Goal 실행 정의가 아니다. 가격과 비용 가정은 `PRICES.json`, `COST-ESTIMATE.json`, 동의 문구는 `CONSENT-PREVIEW.md`에 있다. 실제 비용, 승인, 순위 데이터가 아니다.
+   ```sh
+   (umask 077; node tools/release/qualify-code-tools-binding.mjs --paid-confirm \
+     > .tmp/code-tools-binding-qualification.json)
+   ```
 
-## 부모가 할 순서 (오프라인만)
+   Pi CLI를 띄우거나 프롬프트를 제출하지 않는다. checkout의 Pi SDK `DefaultResourceLoader`가 ambient discovery 없이 인증 확장 `@cortexkit/pi-anthropic-auth@2.6.0`의 고정 entry와 빈 qualification anchor만 명시적으로 로드한다. SDK 레지스트리에는 로컬 모델 설정 overlay나 Pi 자격증명 저장을 연결하지 않는다. 실제 인증은 pin 확장에 맡기고, 등록된 provider의 `streamSimple`을 v1 `goal-execution-extension-wire.ts`로 호출한다. Stock fallback은 없다.
 
-1. 커밋과 미리보기를 검토한다. 기존 작업 폴더가 있으면 `--create`를 다시 실행하지 않는다. `npm run test:build` 후 `node tools/pilot/prepare-goal-codetools.mjs --verify`로 동일성 확인.
-2. `node tools/release/qualify-code-tools-binding.mjs`로 3회 합성 요청의 바이트/해시를 확인한다. JSON을 파일로 보관하려면 stdout을 작업 폴더 아래로 redirection한다. 실제 provider 요청은 0이다.
-3. `tools/pilot/goal-pi-codetools.sh --check`로 고정 public pin, 산술 계획, Docker Unix socket 및 로컬 이미지, broker의 `--pull never`/`--network none` 경로를 확인한다. 필요한 것은 고정 Node와 설치된 Docker Desktop 이미지이며 자동 다운로드하지 않는다. Docker 리허설은 고정 `echo`와 Python `print(1)`만 사용하고 자기 nonce만 정리한다.
-4. Pi 또는 유료 qualification을 시작하지 않는다. 향후 무해한 과제에서만 물리 전송 사전 차단/영수증, 실제 replay와 프레이밍 한도, disclosure, 별도 동의가 입증되면 재검토한다. 이 문서는 유료 실행 절차나 승인이 아니다.
+   고정 `claude-sonnet-5-5 low`, 최대 3 stream calls, 턴당 출력 최대 256 토큰이다. `sandbox_exec`는 `echo probe-one`, `python -c 'print(1)'` 두 상수만 각각 한 번 실행한다. 마지막 턴은 이전 `tool_use`/`tool_result` 쌍을 보존하되 도구 선언 및 선택을 넣지 않는다. 출력 JSON은 단계, provider provenance, 응답과 replay의 구조, usage, v1 wire receipt, v4 outbound 관측 및 고정 Docker 결과를 담는다. 원본 provider body, 응답 텍스트, thinking 및 SDK 에러 문자열은 저장하지 않는다. 성공은 `status: "qualified"`, `streamCalls: 3`, 도구 성공 두 건, `cleanup: "confirmed"`이다. 실패하면 추가 모델 턴이나 `unsent` 재발급 없이 멈춘다. 결과만으로 자동 재실행하지 않는다.
+
+   **동의 문구:** “Counted once per SDK stream call; provider-internal retries are not visible at this level.” 401 회전 재시도와 relay fallback은 v1과 동일하게 확장 내부 동작이다. 3회 상한은 물리 전송 상한이 아니다. `sentCount`는 v4가 보는 outbound 시도 이벤트 수이며 여러 채널이 동일한 전송을 관측할 수도 있다. 사전 실패이고 관측 0이며 취소되지 않은 경우에만 `unsent`로 분류한다. 청구 확정 영수증은 아니다. 합성 입력/출력 상한 가정으로 계산한 $0.601344는 예시이며 live token·과금 상한이 아니다.
+
+3. `bash tools/pilot/goal-pi-codetools.sh --check`는 오프라인 합성 산술 표 및 같은 고정 이미지 Docker 리허설만 검증한다. 네트워크 없음, 읽기 전용 루트와 입력, 비루트, 자원 제한이며 자기 nonce 컨테이너만 정리한다. `--check` 성공은 provider qualification이나 유료 동의가 아니다.
+4. 실제 07h 과제와 결함 재현 워크플로는 이 파일럿에 포함하지 않았다. `~/goal-code-pilot-01`은 기존 합성 표 그대로이며 Pi 캠페인 동의 또는 Run 단계가 없다. `COST-ESTIMATE.json`의 값은 합성 표 가정치다.
+5. 기존 `tools/release/review-code-tools-07h.mjs`는 독립적으로 검증된 증거의 최종 답을 고정 formatter/validator로 **형식만** 확인한다. 결함 재현 실행, 기존 점수 재채점 또는 점수 비교를 하지 않는다.

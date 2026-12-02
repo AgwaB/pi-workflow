@@ -1,4 +1,4 @@
-// Offline qualification seam only. No provider stream, auth, fetch, or general-purpose command runner.
+// Fixed synthetic qualification contract; never takes a task packet or arbitrary commands.
 import { CODE_TOOLS_TOOL, codeToolsSha256 } from './goal-execution-code-tools-contract.js';
 import { exact, nat, utf8 } from './goal-execution-code-tools-codec.js';
 
@@ -13,7 +13,8 @@ const knownId = (s: unknown): s is string => typeof s === 'string' && /^[A-Za-z0
 const fits = (text: unknown, bytes: number): text is string => utf8(text) && Buffer.byteLength(text) <= bytes;
 const fail = (label: string): never => { throw new Error(`CODE_TOOLS_ANTHROPIC_${label}`); };
 
-type Use = { readonly id: string; readonly command: string; readonly stdout: string };
+export type AnthropicProbeUse = { readonly id: string; readonly command: string; readonly stdout: string; readonly replay?: readonly object[] };
+type Use = AnthropicProbeUse;
 export function anthropicProbeContext(history: readonly Use[]) {
   if (!Array.isArray(history) || history.length > P.maxTools || new Set(history.map(h => h.id)).size !== history.length)
     fail('GEOMETRY');
@@ -23,7 +24,7 @@ export function anthropicProbeContext(history: readonly Use[]) {
     const text = JSON.stringify({ exitCode: 0, stdout: h.stdout });
     if (!fits(text, P.maxResultBytes)) fail('RESULT_CAP');
     messages.push({ role: 'assistant', api: P.api, provider: P.provider, model: P.model,
-      stopReason: 'toolUse', timestamp: 2 * i + 2, content: [{ type: 'toolCall', id: h.id, name: 'sandbox_exec', arguments: { command: h.command } }] },
+      stopReason: 'toolUse', timestamp: 2 * i + 2, content: h.replay ?? [{ type: 'toolCall', id: h.id, name: 'sandbox_exec', arguments: { command: h.command } }] },
       { role: 'toolResult', toolName: 'sandbox_exec', toolCallId: h.id, isError: false,
         timestamp: 2 * i + 3, content: [{ type: 'text', text }] });
   }
@@ -37,8 +38,16 @@ export function refineAnthropicProbePayload(body: unknown, toolsEnabled: boolean
     || !exact(body.output_config, ['effort']) || body.output_config.effort !== P.effort
     || !exact(body.thinking, ['type', 'display']) || body.thinking.type !== 'adaptive' || body.thinking.display !== 'summarized')
     return fail('PAYLOAD_DRIFT');
-  if (!toolsEnabled) return body; // omit BOTH tool declarations and choice; provider acceptance of history not yet established
-  if (!Array.isArray(body.tools) || body.tools.length !== 1) return fail('TOOL_SURFACE');
+  return refineProbeToolSurface(body, toolsEnabled);
+}
+
+/** Same tool surface for synthetic and live conversion; live-only metadata is preserved. */
+export function refineProbeToolSurface(body: Record<string, unknown>, toolsEnabled: boolean) {
+  if (!toolsEnabled) {
+    if ('tools' in body || 'tool_choice' in body) return fail('TOOL_SURFACE');
+    return body;
+  }
+  if (!Array.isArray(body.tools) || body.tools.length !== 1 || 'tool_choice' in body) return fail('TOOL_SURFACE');
   const tool: unknown = body.tools[0];
   if (!exact(tool, ['name', 'description', 'input_schema', 'cache_control']) || tool.name !== CODE_TOOLS_TOOL.name
     || tool.description !== CODE_TOOLS_TOOL.description || !exact(tool.input_schema, ['type', 'properties', 'required'])
