@@ -132,7 +132,15 @@ export async function claimWorkflowGoalRecovery(cwd: string, runId: string): Pro
 	const lease = await acquireRunFileLease(cwd, runId, "goal-recovery", 0);
 	if (!lease) throw new Error(`Goal run ${runId} is being recovered by another command; try again after it finishes`);
 	try {
-		await lease.assertOwner();
+		const campaign = await import("./goal-campaign.js");
+		const assertSourceAllowed = async () => {
+			await lease.assertOwner();
+			await assertWorkflowRunNotVoided(cwd, runId);
+			// Preserve the more specific diagnostics for already-published KI releases.
+			await campaign.assertGoalCampaignInterruptionNotReleased(cwd, runId);
+			await campaign.assertNotGoalCampaignShard(cwd, runId);
+		};
+		await assertSourceAllowed();
 		const sourceIdentity = async () => {
 			const source = await readRunRecord(cwd, runId);
 			if (source.runId !== runId) throw new Error(`Goal recovery source ${runId} is unavailable`);
@@ -144,11 +152,7 @@ export async function claimWorkflowGoalRecovery(cwd: string, runId: string): Pro
 		if (first?.kind === "ordinary" && first.sourceSha256 && first.sourceSha256 !== original)
 			throw new Error(`Goal recovery source ${runId} differs from its reservation ${reservedRunId}`);
 		const assertCanPublish = async (successorRunId?: string) => {
-			await lease.assertOwner();
-			await assertWorkflowRunNotVoided(cwd, runId);
-			const campaign = await import("./goal-campaign.js");
-			await campaign.assertGoalCampaignInterruptionNotReleased(cwd, runId);
-			await campaign.assertNotGoalCampaignShard(cwd, runId);
+			await assertSourceAllowed();
 			if (await sourceIdentity() !== original) throw new Error(`Goal recovery source ${runId} changed; review recovery again`);
 			const winner = await readGoalRecoveryWinner(cwd, runId);
 			if (winner?.kind === "ordinary" && winner.successorRunId !== reservedRunId)

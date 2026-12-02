@@ -123,7 +123,7 @@ test('KI-3: a finalized stop settles the host stop fence, and an in-place resume
   assert.match(finalizeLease, /markRunStopped\(run\);\s*await writeRunRecord\(cwd, run\);\s*if \(!cleanupError\)\s*settleWorkflowGoalHostStopFence\(cwd, run\);/);
   const finalizeIntent = text.slice(text.indexOf('async function finalizeStopIntentIfRequested'), settle);
   assert.match(finalizeIntent, /clearWorkflowStopIntent\(cwd, run\.runId\);\s*settleWorkflowGoalHostStopFence\(cwd, run\);/);
-  const resume = text.slice(text.indexOf('async function resumeRun('), text.indexOf('async function resumeRun(') + 5000);
+  const resume = text.slice(text.indexOf('async function resumeRun('), text.indexOf('async function resumeSupervisors('));
   const refusal = resume.indexOf('that work is never replayed');
   assert.ok(refusal > 0, 'resume refuses after revoked host work');
   assert.ok(refusal < resume.indexOf('withRunLease('), 'refused before the run record is changed');

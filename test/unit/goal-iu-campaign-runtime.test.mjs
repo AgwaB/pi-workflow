@@ -267,8 +267,8 @@ async function realStoppedCampaign(t) {
   const sessionManager = { getSessionId: () => 'offline-r4', getSessionFile: () => join(dir, 's.jsonl'), getCwd: () => dir };
   await handlers.get('session_start')({}, { cwd: dir, sessionManager });
   t.after(async () => {
-    setDynamicControllerHooksForTests();
     await stopWorkflowWatchersForTests([dir]);
+    setDynamicControllerHooksForTests();
     await handlers.get('session_shutdown')?.({}, { cwd: dir, sessionManager });
   });
   const live = () => goalCampaignBindingNow(plan.planPath, terms);
@@ -355,7 +355,7 @@ test('R4-02: committed reset hands a thrown first schedule to the same admitted 
   f.setDynamicControllerHooksForTests({ onSchedulerObservation({ phase, runId }) {
     if (runId !== f.id) return;
     if (phase === 'schedule-lease' && failed === 0) { ++failed; throw new Error('offline one-shot schedule failure'); }
-    if (phase === 'dag-eligibility' && eligible === 0) {
+    if (phase === 'dag-eligibility') {
       ++eligible; retry.resolve(); throw new Error('offline fixture stops before model dispatch');
     }
   } });

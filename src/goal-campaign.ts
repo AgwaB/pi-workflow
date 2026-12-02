@@ -3942,12 +3942,12 @@ async function continueAsUnknownTrial(cwd: string, plan: GoalCampaignPlan, terms
 }
 
 /** LA (a8 runs 238/249 after the 10:55 reboot): whether a Goal run whose record still says running is ORPHANED: this Pi
- * process did not admit it, no supervisor holds it (no live lease: lock reclaimable, heartbeat stale or its pid gone) and
+ * process has no watcher for it, no supervisor holds it (no live lease: lock reclaimable, heartbeat stale or its pid gone) and
  * no task of it that is marked running has a live process. Such a run can never finish by itself. Conservative: any doubt
  * (a local watcher, a live or unreadable lease, a live task pid) is NOT orphaned. */
 export async function goalCampaignRunOrphaned(cwd: string, runId: string, run: { readonly status?: unknown; readonly tasks?: unknown },
-	admittedInThisProcess: boolean): Promise<boolean> {
-	if (run.status !== "running" || admittedInThisProcess) return false;
+	hasLocalWatcher: boolean): Promise<boolean> {
+	if (run.status !== "running" || hasLocalWatcher) return false;
 	if (await isWorkflowRunLeaseLive(cwd, runId)) return false;
 	for (const task of Array.isArray(run.tasks) ? run.tasks : []) {
 		if (!isRecord(task) || (task.status !== "running" && task.status !== "starting")) continue;
