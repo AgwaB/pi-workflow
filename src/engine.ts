@@ -1507,6 +1507,8 @@ export interface WorkflowRunOptions {
 	executionProfileOverride?: WorkflowCapturedExecutionProfile;
 	/** Cold recovery of an interrupted root Goal run, shown at this run's consent. */
 	goalRecovery?: WorkflowGoalRecoveryPlan;
+	/** Recheck source ownership and KI veto before publishing an ordinary recovery. */
+	beforeGoalRecoveryPublication?: () => Promise<void>;
 }
 
 export interface WorkflowScheduleOptions {
@@ -1944,6 +1946,7 @@ async function runLoadedWorkflowSpecInNativeHostScope(
 	try {
 	assertNoInitialLiveBindings();
 	try {
+		await options.beforeGoalRecoveryPublication?.();
 		if (launchCapture?.command.state === "captured")
 			await prepareWorkflowLaunchCommandArtifactPath(cwd, runId);
 		options.launchSignal?.throwIfAborted();
@@ -1993,7 +1996,11 @@ async function runLoadedWorkflowSpecInNativeHostScope(
 				);
 			}
 			options.launchSignal?.throwIfAborted();
-			await writeRunRecord(cwd, run, leaseSignal);
+			const fence = options.beforeGoalRecoveryPublication;
+			await writeRunRecord(cwd, run, leaseSignal, undefined, fence && (async () => {
+				await fence();
+				options.launchSignal?.throwIfAborted();
+			}));
 			const persisted = await readRunRecord(cwd, run.runId);
 			const persistedCompiled = await readCompiledWorkflow(cwd, run.runId);
 			if (
@@ -2022,8 +2029,8 @@ async function runLoadedWorkflowSpecInNativeHostScope(
 			return persisted;
 		});
 	} catch (error) {
-		if (options.autoLaunchBinding)
-			await removeUnpublishedAutoRunDirectory(cwd, run.runId);
+		if (options.autoLaunchBinding || (options.beforeGoalRecoveryPublication && !options.runId))
+			await removeUnpublishedRunDirectory(cwd, run.runId);
 		throw error;
 	}
 	if (!initialized) {
@@ -2127,8 +2134,8 @@ async function runLoadedWorkflowSpecInNativeHostScope(
 	}
 }
 
-/** A stale auto source must not leave an unregistered run snapshot discoverable as a workflow. */
-async function removeUnpublishedAutoRunDirectory(
+/** A stale launch source must not leave an unregistered run snapshot discoverable as a workflow. */
+async function removeUnpublishedRunDirectory(
 	cwd: string,
 	runId: string,
 ): Promise<void> {

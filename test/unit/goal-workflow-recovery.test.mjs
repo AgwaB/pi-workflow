@@ -168,13 +168,13 @@ test("recovery is refused for a changed definition, an achieved Goal, a live own
 
 test("a run is recovered at most once and concurrent recoveries are refused", async () => {
   const { cwd } = await interruptedRun();
-  const release = await claimWorkflowGoalRecovery(cwd, RUN);
+  const claim = await claimWorkflowGoalRecovery(cwd, RUN);
   await assert.rejects(claimWorkflowGoalRecovery(cwd, RUN), /being recovered by another command/,
     "a second recover in the same process is refused while the first waits for consent");
-  await release();
+  await claim.release();
   const second = await claimWorkflowGoalRecovery(cwd, RUN);
   await completeWorkflowGoalRecovery(cwd, RUN, "workflow_mvzrecov_newrun");
-  await second();
+  await second.release();
   assert.equal(existsSync(join(cwd, ".pi", "workflows", RUN, "goal-recovery.lock")), false, "a released claim leaves no lock");
   assert.equal(await readWorkflowGoalRecoveredBy(cwd, RUN), "workflow_mvzrecov_newrun", "completion survives release");
   await assert.rejects(planWorkflowGoalRecovery(cwd, RUN, notLive), /already recovered as workflow_mvzrecov_newrun/);
@@ -203,6 +203,24 @@ test("recovery accumulates prior requests across a chain and starts clean withou
   const { plan } = await planWorkflowGoalRecovery(bare.cwd, RUN, notLive);
   assert.deepEqual([plan.feedbackGeneration, plan.feedback, plan.seed, plan.seedSkipped], [null, [], null, null]);
   assert.equal(plan.priorRequests, 5, "requests still count without any oracle observation");
+});
+
+test("REV-04: immutable recovery lineage bypasses unrelated journal damage; a possible KI source fails closed", async () => {
+  const priorRecovery = { fromRunId: "workflow_mvzrecov_older0", priorRequests: 3, priorGenerations: 1,
+    feedbackGeneration: 0, seededPaths: [] };
+  const [chained, bare] = [await interruptedRun({ priorRecovery }), await interruptedRun()];
+  for (const { cwd } of [chained, bare]) {
+    const entries = join(cwd, ".pi", "workflow-campaign-journal", `table-${"a".repeat(64)}`, "entries");
+    await mkdir(entries, { recursive: true });
+    await writeFile(join(entries, "00000000.json"), "{ corrupt chain");
+  }
+  const claim = await claimWorkflowGoalRecovery(chained.cwd, RUN);
+  try {
+    assert.equal((await planWorkflowGoalRecovery(chained.cwd, RUN, notLive)).plan.priorRequests, 8);
+    await claim.assertCanPublish();
+  } finally { await claim.release(); }
+  await assert.rejects(claimWorkflowGoalRecovery(bare.cwd, RUN), /campaign journal is damaged/);
+  await assert.rejects(planWorkflowGoalRecovery(bare.cwd, RUN, notLive), /campaign journal is damaged/);
 });
 
 test("only receipts of recorded generations for the consented criteria are used", async () => {

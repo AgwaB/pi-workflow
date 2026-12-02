@@ -136,28 +136,54 @@ async function fixture({ runs = 50, kp = true, restarts = 0 } = {}) {
   return { head, cwd, plan, terms, port, outcomes, started, time, advance, open, fork, resume, journal, journalDir, view };
 }
 
-for (const damage of [null, 'competing claim', 'wrong successor']) test(`R7-01: missing ordinary retirement (${damage ?? 'recoverable'})`, async () => {
+for (const [cut, damage] of [['retire link', null], ['retire link', 'competing claim'], ['retire link', 'wrong successor'],
+  ['parent rename', null], ['parent rename', 'changed parent'], ['parent rename', 'changed child'], ['legacy parent rename', null],
+  ['legacy parent rename', 'competing claim'], ['legacy parent rename', 'invalid prior state']])
+  test(`${cut === 'retire link' ? 'R7-01' : 'REV-02'}: ${cut} (${damage ?? 'recoverable'})`, async () => {
   const f = await fixture({ runs: 3, kp: false });
   const [id] = await f.fork();
   const owner = await f.resume(id, () => ({ status: 'interrupted', requests: null, settledCostMicros: null }));
   assert.deepEqual(await owner.step(), { kind: 'paused' });
   const source = owner.store, terms = { ...source.consent.binding, launchFactsSha256: 'd'.repeat(64) };
   const seq = (await f.journal()).length;
+  const original = await source.readLedger();
+  const intentPath = join(f.journalDir, 'continuations', `${id}.json`);
+  const marker = join(source.dir, 'retired.json'), sourceLedger = join(source.dir, 'ledger.json');
+  const fail = () => { throw new Error('publication cut'); };
   setRunLeaseTestHooksForTests({ onBeforeExclusiveLink({ file }) {
-    if (file === join(f.journalDir, 'entries', `${String(seq).padStart(8, '0')}.json`)) throw new Error('retire append failed');
+    if (cut === 'retire link' && file === join(f.journalDir, 'entries', `${String(seq).padStart(8, '0')}.json`)) fail();
+  }, onBeforeAtomicRename({ file }) {
+    if (cut !== 'retire link' && file === sourceLedger) fail();
   } });
-  try { await assert.rejects(c.createGoalCampaign(f.cwd, f.plan, terms, f.time(), source), /retire append failed/); }
+  try { await assert.rejects(c.createGoalCampaign(f.cwd, f.plan, terms, f.time(), source), /publication cut/); }
   finally { setRunLeaseTestHooksForTests(); }
   const childId = await c.goalCampaignSuccessor(source);
+  if (cut !== 'retire link') assert.deepEqual(await source.readLedger(), original);
+  const intent = JSON.parse(readFileSync(intentPath));
+  assert.match(intent.beforeSha256, /^[0-9a-f]{64}$/);
+  assert.equal(intent.consent.campaignId, childId);
+  const childDir = join(source.dir, '..', childId);
+  if (cut === 'legacy parent rename') {
+    // Recreate the old on-disk format at its parent-rename crash point.
+    rmSync(intentPath);
+    const { continuationPublication, ...legacy } = intent.consent;
+    json(join(childDir, 'consent.json'), legacy);
+    json(marker, { schema: 'goal-campaign-retired-v1', campaignId: id, successor: childId, retiredAt: legacy.consentedAt });
+  }
   const child = await f.open(childId);
   const p = f.port(child);
   assert.equal((await f.journal()).length, seq);
   if (damage) {
-    const path = damage === 'wrong successor' ? join(source.dir, 'retired.json') : join(f.journalDir, 'shards', '1.json');
-    const originalPath = damage === 'wrong successor' ? path : join(f.journalDir, 'shards', readdirSync(join(f.journalDir, 'shards'))[0]);
-    const record = JSON.parse(readFileSync(originalPath));
-    json(originalPath, damage === 'wrong successor' ? { ...record, successor: 'wrong' } : { ...record, campaignId: f.head.campaignId });
-    await assert.rejects(c.confirmGoalCampaignResume(child, p, () => assert.fail('inconsistent evidence must not prompt')), /retirement evidence differs/);
+    const change = (file, next) => json(file, { ...JSON.parse(readFileSync(file)), ...next });
+    if (damage === 'wrong successor') change(marker, { successor: 'wrong' });
+    if (damage === 'competing claim') change(join(f.journalDir, 'shards', readdirSync(join(f.journalDir, 'shards'))[0]), { campaignId: f.head.campaignId });
+    if (damage === 'changed parent') change(sourceLedger, { updatedAt: original.updatedAt + 1 });
+    if (damage === 'invalid prior state') change(sourceLedger, { state: 'stopped', stopReason: 'cancelled' });
+    if (damage === 'changed child') change(join(childDir, 'ledger.json'), { updatedAt: intent.ledger.updatedAt + 1 });
+    const unchanged = readFileSync(sourceLedger);
+    await assert.rejects(c.confirmGoalCampaignResume(child, p, () => assert.fail('inconsistent evidence must not prompt')),
+      /retirement evidence differs|source ledger changed|continuation ledger file differs/);
+    assert.deepEqual(readFileSync(sourceLedger), unchanged);
     assert.equal((await f.journal()).length, seq);
     return;
   }
@@ -170,6 +196,12 @@ for (const damage of [null, 'competing claim', 'wrong successor']) test(`R7-01: 
     return true;
   };
   const another = await f.open(childId);
+  if (cut === 'parent rename') {
+    await assert.rejects(c.createGoalCampaign(f.cwd, f.plan, { ...terms, pin: 'alternate' }, f.time(), await f.open(id)), /already consented binding/);
+    const replay = await c.recoverGoalCampaignContinuation(await f.open(id));
+    assert.equal(replay.campaignId, childId);
+    await assert.rejects(c.stepGoalCampaign(replay, p, f.time), /needs Run consent/);
+  }
   assert.deepEqual(await Promise.all([c.confirmGoalCampaignResume(child, p, async () => true),
     c.confirmGoalCampaignResume(another, p, async () => true)]), ['resumed', 'resumed']);
   assert.equal((await c.stepGoalCampaign(child, p, f.time)).status, 'achieved');

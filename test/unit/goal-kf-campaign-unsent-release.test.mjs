@@ -3,7 +3,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { staleGoal } from './helpers/ki-stale-goal.mjs';
@@ -333,12 +335,116 @@ test('KI-R3-02: ordinary recovery and KI share the original lease; published KI 
   const terms = f.nextTerms(await f.check());
   const ordinary = await claimWorkflowGoalRecovery(f.cwd, f.id);
   try { await assert.rejects(f.release(terms), /ordinary Goal recovery is in progress/); }
-  finally { await ordinary(); }
+  finally { await ordinary.release(); }
   assert.equal(f.journal().some(e => e.type === 'table-stop-release'), false);
   const child = await f.release(terms);
   const expected = new RegExp(`resume campaign successor ${child.campaignId}`);
   await assert.rejects(claimWorkflowGoalRecovery(f.cwd, f.id), expected);
   await assert.rejects(planWorkflowGoalRecovery(f.cwd, f.id, () => false), expected);
+  assert.equal(f.started.length, 1);
+});
+
+for (const cancelFirst of [true, false]) test(`REV-01: ${cancelFirst ? 'cancel during final KI observation' : 'KI commits before cancel'}`, async t => {
+  const f = await staleResult(t, { runs: 6 });
+  const source = f.w.store, reopened = await c.openGoalCampaign(f.cwd, source.campaignId);
+  const terms = f.nextTerms(await f.check());
+  const before = f.journal(), sourceLedger = readFileSync(join(source.dir, 'ledger.json'));
+  const lock = join(f.dir, 'goal-recovery.lock');
+  const observed = Promise.withResolvers(), proceed = Promise.withResolvers();
+  const start = [...f.started];
+  const p = { ...f.p, async observe(id) {
+    const result = await f.p.observe(id);
+    if (id === f.id && existsSync(lock)) { observed.resolve(); await proceed.promise; }
+    return result;
+  } };
+  const publication = f.release(terms, f.w, p);
+  try {
+    await Promise.race([observed.promise, publication.then(() => assert.fail('did not hold at final KI observation'))]);
+    if (cancelFirst) await reopened.requestControl('cancel');
+  } finally { proceed.resolve(); }
+  if (cancelFirst) {
+    await assert.rejects(publication, /was cancelled/);
+    assert.equal((await reopened.readControl()).cancel, true);
+    assert.equal(await c.goalCampaignSuccessor(reopened), null);
+    assert.deepEqual(f.journal(), before);
+    assert.deepEqual(readFileSync(join(source.dir, 'ledger.json')), sourceLedger);
+  } else {
+    const child = await publication;
+    await assert.rejects(reopened.requestControl('cancel'), new RegExp(`cancel was not applied:.*${child.campaignId}`));
+    assert.equal((await reopened.readControl()).cancel, false);
+    await (await c.openGoalCampaign(f.cwd, child.campaignId)).requestControl('cancel');
+    assert.deepEqual(await c.stepGoalCampaign(child, f.p, f.now), { kind: 'stopped', reason: 'cancelled' });
+  }
+  assert.deepEqual(f.started, start);
+});
+
+test('REV-03: lost KI recovery lease at the release link vetoes the release', async t => {
+  const f = await staleResult(t, { n: 1 });
+  const terms = f.nextTerms(await f.check());
+  const boundary = `${String(f.journal().length + 1).padStart(8, '0')}.json`;
+  const lock = join(f.dir, 'goal-recovery.lock');
+  setRunLeaseTestHooksForTests({ onBeforeExclusiveLink({ file }) {
+    if (file.endsWith(`/entries/${boundary}`)) rmSync(lock);
+  } });
+  try { await assert.rejects(f.release(terms), /lease|lock|owner/i); }
+  finally { setRunLeaseTestHooksForTests(); }
+  assert.equal(f.journal().some(e => e.type === 'table-stop-release'), false);
+  assert.equal(await c.goalCampaignSuccessor(f.w.store), null);
+  assert.equal(f.started.length, 1);
+});
+
+test('REV-03: reclaimed ordinary recovery cannot publish run.json after KI wins', { timeout: 20_000 }, async t => {
+  const f = await staleResult(t, { n: 1 });
+  // Block the original launcher at the real first-rename boundary. Keep its own
+  // heartbeat stopped at the test hook without interrupting any other process.
+  const script = `
+    const [unit, cwd, id, spec] = process.argv.slice(1);
+    const { claimWorkflowGoalRecovery } = await import(unit + 'goal-workflow-recovery.js');
+    const { runWorkflowSpec } = await import(unit + 'engine.js');
+    const { setRunLeaseTestHooksForTests } = await import(unit + 'store.js');
+    globalThis.fetch = () => { throw new Error('network forbidden'); };
+    const continueLaunch = new Promise(r => process.once('message', r));
+    const claim = await claimWorkflowGoalRecovery(cwd, id);
+    setRunLeaseTestHooksForTests({ onBeforeHeartbeat({ name, initial }) {
+      if (name === 'goal-recovery' && !initial) return continueLaunch;
+    }, async onBeforeAtomicRename({ file }) {
+      if (file.endsWith('/run.json')) { process.send('at first rename'); await continueLaunch; }
+    } });
+    try {
+      await runWorkflowSpec(spec, cwd, { task: 'offline', launchSignal: claim.signal,
+        beforeGoalRecoveryPublication: claim.assertCanPublish });
+      process.send('published');
+    } catch (e) { process.send(String(e)); }
+    finally { await claim.release(); process.disconnect(); }
+  `;
+  const spec = join(f.cwd, 'offline.json');
+  writeFileSync(spec, JSON.stringify({ name: 'offline', artifactGraph: { stages: [{ id: 'main', type: 'single', prompt: 'Never dispatch' }] } }));
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script, U, f.cwd, f.id, spec], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+  const closed = once(child, 'exit');
+  t.after(async () => { if (child.exitCode === null) child.kill(); await closed; });
+  assert.deepEqual(await once(child, 'message'), ['at first rename']);
+  // A not-yet-published workflow directory is normally visible to KI's proof,
+  // so stage its name away to model a stalled launcher without a published run.
+  const workflows = join(f.cwd, '.pi', 'workflows');
+  const pending = readdirSync(workflows).find(name => name !== f.id && name.startsWith('workflow_'));
+  assert(pending);
+  const held = join(f.cwd, 'held-run');
+  renameSync(join(workflows, pending), held);
+  const lock = join(f.dir, 'goal-recovery.lock');
+  const old = new Date(Date.now() - 120_000); utimesSync(lock, old, old);
+  const check = await f.check(), realNow = Date.now;
+  try {
+    Date.now = () => realNow() + 8 * 24 * 60 * 60_000;
+    await f.release(f.nextTerms(check));
+  } finally {
+    Date.now = realNow;
+    renameSync(held, join(workflows, pending));
+  }
+  const result = once(child, 'message'); child.send('continue');
+  assert.match((await result)[0], /lock|lease|owner/i);
+  await closed;
+  assert.equal(existsSync(join(workflows, pending)), false);
+  assert.equal(f.journal().filter(e => e.type === 'table-stop-release').length, 1);
   assert.equal(f.started.length, 1);
 });
 

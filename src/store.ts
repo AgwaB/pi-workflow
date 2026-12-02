@@ -1380,8 +1380,9 @@ export async function acquireWorkflowTopologyLease(
 }
 
 /** Serialize campaign mutations (or table creation in its journal directory) across Pi processes. */
-export async function acquireGoalCampaignMutationLease(cwd: string, campaignId: string, dir: string, waitMs = 0): Promise<RunFileLease | undefined> {
-	return acquireFileLeaseInDirectory(cwd, campaignId, "campaign-mutation", dir, waitMs);
+export async function acquireGoalCampaignMutationLease(cwd: string, campaignId: string, dir: string, waitMs = 0,
+	lockName: "campaign-mutation" | "campaign-publication" = "campaign-mutation"): Promise<RunFileLease | undefined> {
+	return acquireFileLeaseInDirectory(cwd, campaignId, lockName, dir, waitMs);
 }
 
 async function acquireFileLeaseInDirectory(
@@ -2285,6 +2286,7 @@ export async function writeRunRecord(
 	run: WorkflowRunRecord,
 	abortSignal?: AbortSignal,
 	authorityFence?: () => void,
+	beforeFirstPublication?: () => Promise<void>,
 ): Promise<void> {
 	await assertActiveRunLease(cwd, run.runId, abortSignal);
 	assertLeaseNotAborted(abortSignal);
@@ -2382,6 +2384,7 @@ export async function writeRunRecord(
 	let sealedDefinition: Promise<CompiledWorkflow | undefined> | undefined;
 	const compiledDefinition = () => sealedDefinition ??= readCompiledWorkflow(cwd, run.runId);
 	let observedPublication = !firstWrite;
+	if (observedPublication && beforeFirstPublication) throw new Error("Workflow run already published");
 	const assertPublishedRunCurrent = async () => {
 		authorityFence?.();
 		let previous: WorkflowRunRecord;
@@ -2435,6 +2438,10 @@ export async function writeRunRecord(
 				await assertPublishedRunCurrent();
 				await topology.assertOwner();
 				authorityFence?.();
+				if (beforeFirstPublication) {
+					if (observedPublication) throw new Error("Workflow run already published");
+					await beforeFirstPublication();
+				}
 			});
 		} finally {
 			await topology.release();

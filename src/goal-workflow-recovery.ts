@@ -120,15 +120,24 @@ export async function readWorkflowGoalRecoveredBy(cwd: string, runId: string,
  * a second recovery (in this or another session) is refused while consent is
  * pending. The store lease reclaims the lease of a dead owner.
  */
-export async function claimWorkflowGoalRecovery(cwd: string, runId: string): Promise<() => Promise<void>> {
+export interface WorkflowGoalRecoveryClaim {
+	readonly signal: AbortSignal;
+	assertCanPublish(): Promise<void>;
+	release(): Promise<void>;
+}
+
+export async function claimWorkflowGoalRecovery(cwd: string, runId: string): Promise<WorkflowGoalRecoveryClaim> {
 	const lease = await acquireRunFileLease(cwd, runId, "goal-recovery", 0);
 	if (!lease) throw new Error(`Goal run ${runId} is being recovered by another command; try again after it finishes`);
-	try {
+	const assertCanPublish = async () => {
+		await lease.assertOwner();
 		await assertWorkflowRunNotVoided(cwd, runId);
 		await (await import("./goal-campaign.js")).assertGoalCampaignInterruptionNotReleased(cwd, runId);
-	}
+		await lease.assertOwner();
+	};
+	try { await assertCanPublish(); }
 	catch (error) { await lease.release(); throw error; }
-	return () => lease.release();
+	return { signal: lease.signal, assertCanPublish, release: lease.release };
 }
 
 export async function completeWorkflowGoalRecovery(cwd: string, runId: string, recoveredRunId: string): Promise<void> {

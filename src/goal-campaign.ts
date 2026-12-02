@@ -33,7 +33,8 @@ import { verifyScienceShardTable, type ScienceShardTable } from "./goal-executio
 import { GOAL_CONSENT_CANCEL, GOAL_CONSENT_CHANGE, GOAL_CONSENT_RUN, formatCostCap, wrapGoalConsentText } from "./goal-consent-summary.js";
 import { acquireGoalCampaignMutationLease, acquireRunFileLease, isWorkflowRunLeaseLive, syncFileAndDirectory, workflowRunDir, writeJsonAtomicDurable, writeJsonExclusive } from "./store.js";
 import { goalInvocationRequest } from "./goal-workflow-generated-template.js";
-import { interruptedGoalSetupOnly } from "./goal-campaign-interrupted-proof.js";
+import { goalRunHasNonKILineage, interruptedGoalSetupOnly } from "./goal-campaign-interrupted-proof.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { collectWorkflowProfileStageSlots, workflowDefinitionFingerprint } from "./execution-profile.js";
 import { describeGoalProviderProvenance, resolveGoalProviderExtension } from "./goal-provider-extension.js";
 import { parseGoalWorkflowSpec } from "./goal-workflow-schema.js";
@@ -980,7 +981,8 @@ async function readJournal(dir: string, tableSha256: string): Promise<{ readonly
 
 async function appendJournal(store: GoalCampaignStore, body: GoalCampaignJournalBody, now: number,
 	/** a9r (engine review R3): decided on EVERY attempt's fresh read, so two writers racing for one fact write it once. */
-	skipIf?: (entries: readonly GoalCampaignJournalEntry[]) => boolean): Promise<GoalCampaignJournalEntry | null> {
+	skipIf?: (entries: readonly GoalCampaignJournalEntry[]) => boolean,
+	beforeLink?: () => Promise<void>): Promise<GoalCampaignJournalEntry | null> {
 	const dir = journalDirOf(store), tableSha256 = store.consent.binding.tableSha256;
 	for (let attempt = 0; attempt < 64; attempt++) {
 		const journal = await readJournal(dir, tableSha256);
@@ -991,7 +993,7 @@ async function appendJournal(store: GoalCampaignStore, body: GoalCampaignJournal
 			prevSha256: last ? sha(canonical(last)) : journalGenesis(tableSha256), at: now, ...body };
 		const file = journalEntryPath(dir, entry.seq);
 		// a9r (engine review F6): the caller gets the entry IT wrote (never "the last entry" read again later)
-		if (await writeJsonExclusive(file, entry)) { await syncFileAndDirectory(file); return entry; }
+		if (await writeJsonExclusive(file, entry, undefined, campaignCommitFence(beforeLink))) { await syncFileAndDirectory(file); return entry; }
 	}
 	throw new Error("The campaign journal could not be appended; retry the campaign step");
 }
@@ -1167,6 +1169,7 @@ function interruptedRelease(entries: readonly GoalCampaignJournalEntry[], releas
 
 /** An ordinary recovery must not run the same interrupted Goal after KI reserved its replacement. */
 export async function assertGoalCampaignInterruptionNotReleased(cwd: string, runId: string): Promise<void> {
+	if (await goalRunHasNonKILineage(cwd, runId)) return;
 	const root = join(resolve(cwd), ".pi", "workflow-campaign-journal");
 	const tables = await readdir(root, { withFileTypes: true }).catch(error => {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
@@ -1765,6 +1768,28 @@ export async function stepGoalCampaign(store: GoalCampaignStore, port: GoalCampa
 	});
 }
 
+// Control must remain writable during observation (which can wait on a run), but not during
+// continuation publication. Both operations use this same cross-process mutation lease.
+const campaignPublication = new AsyncLocalStorage<() => Promise<void>>();
+function campaignCommitFence(extra?: () => Promise<void>): (() => Promise<void>) | undefined {
+	const owner = campaignPublication.getStore();
+	return owner && extra ? async () => { await owner(); await extra(); } : owner ?? extra;
+}
+
+async function withCampaignControlLease<T>(store: GoalCampaignStore, work: () => Promise<T>): Promise<T> {
+	const lease = await acquireGoalCampaignMutationLease(cwdOf(store), store.campaignId, store.dir, 2_000, "campaign-publication");
+	if (!lease) return refuse(`campaign ${store.campaignId} is publishing or recording control; this request was not applied, retry`);
+	try { return await campaignPublication.run(lease.assertOwner, work); }
+	finally { await lease.release(); }
+}
+
+async function withContinuationCommit<T>(store: GoalCampaignStore, work: () => Promise<T>): Promise<T> {
+	return await withCampaignControlLease(store, async () => {
+		if ((await store.readControl()).cancel) return refuse(`campaign ${store.campaignId} was cancelled; continuation was not applied`);
+		return await work();
+	});
+}
+
 async function withStepLock<T>(store: GoalCampaignStore, fn: (releaseMutation: () => Promise<void>) => Promise<T>): Promise<T> {
 	const previous = stepLocks.get(store) ?? Promise.resolve();
 	let release!: () => void;
@@ -2132,7 +2157,7 @@ function storeFor(dir: string, consent: GoalCampaignConsentRecord, shards: reado
 				if (current !== trusted) tamper("the campaign ledger was changed by another writer");
 			}
 			const next = canonical(ledger);
-			try { await writeJsonAtomicDurable(ledgerPath, ledger); }
+			try { await writeJsonAtomicDurable(ledgerPath, ledger, undefined, campaignCommitFence()); }
 			catch (error) {
 				// A sync error after the rename does not turn our own write into a foreign overwrite. The
 				// staged transaction still syncs its ledger again before acknowledging it to the table.
@@ -2151,9 +2176,15 @@ function storeFor(dir: string, consent: GoalCampaignConsentRecord, shards: reado
 			}
 		},
 		async requestControl(action) {
-			const current = await this.readControl();
-			await writeJsonAtomicDurable(controlPath, action === "cancel" ? { pause: current.pause, cancel: true }
-				: { pause: action === "pause", cancel: current.cancel });
+			await withCampaignControlLease(store, async () => {
+				if (action === "cancel") {
+					const successor = await goalCampaignSuccessor(store);
+					if (successor !== null) return refuse(`cancel was not applied: campaign ${store.campaignId} has a continuation to ${successor}; cancel the successor(s) instead`);
+				}
+				const current = await store.readControl();
+				await writeJsonAtomicDurable(controlPath, action === "cancel" ? { pause: current.pause, cancel: true }
+					: { pause: action === "pause", cancel: current.cancel }, undefined, campaignCommitFence());
+			});
 		},
 	};
 	return store;
@@ -2163,7 +2194,9 @@ function storeFor(dir: string, consent: GoalCampaignConsentRecord, shards: reado
 export async function createGoalCampaign(cwd: string, plan: GoalCampaignPlan, terms: GoalCampaignTerms, now: number,
 	previous?: GoalCampaignStore): Promise<GoalCampaignStore> {
 	// IZ-N1: a continuation is created under the earlier campaign's step lock, so it cannot step while it is retired.
-	return previous ? await withStepLock(previous, () => createLocked(cwd, plan, terms, now, previous)) : await createLocked(cwd, plan, terms, now);
+	if (!previous) return await createLocked(cwd, plan, terms, now);
+	return await withStepLock(previous, () => withContinuationCommit(previous, async () =>
+		await retryContinuation(previous, plan, terms, "ordinary") ?? await createLocked(cwd, plan, terms, now, previous)));
 }
 
 async function createLocked(...args: Parameters<typeof publishCampaign>): Promise<GoalCampaignStore> {
@@ -2245,19 +2278,20 @@ async function publishCampaign(cwd: string, plan: GoalCampaignPlan, terms: GoalC
 	const campaignId = `campaign-${plan.tableId}-${bindingSha256.slice(0, 12)}`;
 	const dir = campaignDir(cwd, campaignId);
 	const consent: GoalCampaignConsentRecord = { schema: "goal-campaign-consent-v1", campaignId, binding, bindingSha256, consentedAt: now,
-		planPath: plan.planPath, ...(previous ? { continues: previous.campaignId } : {}), ...(publication ? { continuationPublication: true as const } : {}) };
+		planPath: plan.planPath, ...(previous ? { continues: previous.campaignId } : {}), ...(previous ? { continuationPublication: true as const } : {}) };
 	const ledger: GoalCampaignLedger = { schema: "goal-campaign-ledger-v1", campaignId, bindingSha256, stopLineMicros: terms.stopLineMicros,
 		perRunCeiling: terms.perRunCeiling, expectedRunMs: plan.cost ? Math.round(plan.cost.expectedHours * 3_600_000 / plan.runs) : null,
 		state: "running", settledCostMicros: carried?.settledCostMicros ?? 0, updatedAt: now,
 		...(binding.concurrency !== undefined ? { concurrency: binding.concurrency } : {}),
 		...(binding.partition !== undefined ? { partition: binding.partition } : {}),
 		runs: plan.shards.map((shard) => initialContinuationCell(shard.index, carried?.runs[shard.index - 1])) };
-	if (publication && previous && source) {
+	if (previous && source) {
 		// An empty child directory is not consent or an active worker. Resolve unwritable paths before reserving the source.
 		await mkdir(dir, { recursive: true });
 		await assertNewContinuationId(cwd, campaignId, previous);
-		const intent: ContinuationIntent = { schema: "goal-campaign-continuation-v1", kind: publication.kind,
-			causeSeq: publication.cause.seq, causeSha256: sha(canonical(publication.cause)), consent, ledger,
+		const intent: ContinuationIntent = { schema: "goal-campaign-continuation-v1",
+			...(publication ? { kind: publication.kind, causeSeq: publication.cause.seq, causeSha256: sha(canonical(publication.cause)) }
+				: { kind: "ordinary" as const }), consent, ledger,
 			beforeSha256: ledgerDigest(source), retired: { ...source, state: "stopped", stopReason: "superseded", updatedAt: now },
 			rebounds: rebounds ?? [] };
 		await publishMatchingFile(continuationIntentPath(previous), intent, "continuation intent");
@@ -2268,33 +2302,23 @@ async function publishCampaign(cwd: string, plan: GoalCampaignPlan, terms: GoalC
 	await writeJsonAtomicDurable(join(dir, "ledger.json"), ledger);
 	const store = storeFor(dir, consent, plan.shards);
 	trustedLedger.set(store, canonical(ledger));
-	if (previous && carried) {
-		// IZ-N1: single active lineage. The earlier campaign is retired permanently: an exclusive marker in its folder, its
-		// ledger stopped as "superseded", and a journal entry (the second record, in case the marker is lost).
-		const marker = join(previous.dir, "retired.json");
-		if (!await writeJsonExclusive(marker, { schema: "goal-campaign-retired-v1", campaignId: previous.campaignId, successor: campaignId, retiredAt: now }))
-			refuse(`campaign ${previous.campaignId} was continued by another campaign at the same time`);
-		await syncFileAndDirectory(marker);
-		await previous.writeLedger({ ...carried, state: "stopped", stopReason: "superseded", updatedAt: now });
-		await appendJournal(previous, { type: "retire", campaignId: previous.campaignId, successor: campaignId }, now);
-		committedForkWorkers.add(store);
-	}
 	liveConsent.add(store); // the person chose Run on this consent in this process
 	return store;
 }
 
 type ContinuationKind = "LA" | "LD" | "KP" | "KB" | "KS";
-interface ContinuationIntent {
-	readonly schema: "goal-campaign-continuation-v1";
+type ContinuationIntent = ({ readonly kind: "ordinary" } | {
 	readonly kind: ContinuationKind;
 	readonly causeSeq: number;
 	readonly causeSha256: string;
+}) & {
+	readonly schema: "goal-campaign-continuation-v1";
 	readonly consent: GoalCampaignConsentRecord;
 	readonly ledger: GoalCampaignLedger;
 	readonly beforeSha256: string;
 	readonly retired: GoalCampaignLedger;
 	readonly rebounds: readonly GoalCampaignRebound[];
-}
+};
 const continuationDir = (dir: string) => join(dir, "continuations");
 const continuationIntentPath = (store: GoalCampaignStore) => join(continuationDir(journalDirOf(store)), `${store.campaignId}.json`);
 
@@ -2314,7 +2338,11 @@ async function readContinuationIntent(store: GoalCampaignStore): Promise<Continu
 	const raw = await readOptionalJson(continuationIntentPath(store));
 	if (raw === null) return null;
 	if (!isRecord(raw) || raw.schema !== "goal-campaign-continuation-v1" || !isRecord(raw.consent) || !isRecord(raw.ledger)
-		|| !isRecord(raw.retired) || !Array.isArray(raw.rebounds) || !count(raw.causeSeq)
+		|| !isRecord(raw.retired) || !Array.isArray(raw.rebounds)
+		|| typeof raw.beforeSha256 !== "string" || !HEX.test(raw.beforeSha256)
+		|| (raw.kind === "ordinary" ? (raw.rebounds.length !== 0 || raw.causeSeq !== undefined || raw.causeSha256 !== undefined)
+			: (!count(raw.causeSeq) || typeof raw.causeSha256 !== "string" || !HEX.test(raw.causeSha256)
+				|| (raw.kind !== "LA" && raw.kind !== "LD" && raw.kind !== "KP" && raw.kind !== "KB" && raw.kind !== "KS")))
 		|| raw.consent.continues !== store.campaignId || raw.consent.continuationPublication !== true
 		|| typeof raw.consent.campaignId !== "string" || !CAMPAIGN_ID.test(raw.consent.campaignId)
 		|| raw.consent.campaignId === store.campaignId || !isRecord(raw.consent.binding)
@@ -2350,8 +2378,10 @@ async function assertNewContinuationId(cwd: string, id: string, previous: GoalCa
 async function finishContinuation(previous: GoalCampaignStore, intent: ContinuationIntent, giveLiveConsent = false): Promise<GoalCampaignStore> {
 	const journalDir = journalDirOf(previous);
 	const journal = await readJournal(journalDir, previous.consent.binding.tableSha256);
+	if (!journal.ok) return refuse("the continuation journal is damaged");
+	if (intent.kind !== "ordinary") {
 	const cause = journal.entries[intent.causeSeq];
-	if (!journal.ok || !cause || sha(canonical(cause)) !== intent.causeSha256
+	if (!cause || sha(canonical(cause)) !== intent.causeSha256
 		|| cause.type !== (intent.kind === "LA" || intent.kind === "LD" ? "rules-amendment" : "table-stop-release")
 		|| (interruptedRelease(journal.entries, cause) && (intent.kind !== "KB" || intent.consent.binding.interruptedReleaseStopSeq !== cause.stopSeq
 			|| !v4(intent.consent.binding.infraRestart)))
@@ -2361,29 +2391,40 @@ async function finishContinuation(previous: GoalCampaignStore, intent: Continuat
 			|| !await checkPreStartVoid(previous, journal.entries, cause.campaignId, cause.preStart))))
 		return refuse("the winning continuation amendment or release changed");
 	await syncFileAndDirectory(journalEntryPath(journalDir, cause.seq));
+	}
 	await syncFileAndDirectory(continuationIntentPath(previous));
 	await syncFileAndDirectory(continuationDir(journalDir));
 	const { consent, ledger } = intent, id = consent.campaignId, dir = campaignDir(cwdOf(previous), id);
 	const child = storeFor(dir, consent, previous.shards);
-	const retirement = (e: GoalCampaignJournalEntry) => e.type === "retire" && e.campaignId === previous.campaignId;
+	const retirement = (e: GoalCampaignJournalEntry) => (e.type === "retire" || e.type === "fork") && e.campaignId === previous.campaignId;
 	const commit = journal.entries.find(retirement);
 	if (commit) {
-		if (commit.successor !== id || commit.publicationSha256 !== sha(canonical(intent))
+		if (commit.type !== "retire" || commit.successor !== id || commit.publicationSha256 !== sha(canonical(intent))
 			|| canonical(await readConsentRecord(dir, id)) !== canonical(consent)) return refuse("the continuation commit differs from its intent");
 		await syncFileAndDirectory(journalEntryPath(journalDir, commit.seq));
 		return child; // Never reset or trust an already advanced ledger from the intent.
 	}
+	if (intent.kind === "ordinary" && journal.entries.some(e => e.campaignId === id))
+		return refuse("ordinary continuation has journal activity before its retirement commit");
 	const publicationSha256 = sha(canonical(intent));
 	const source = await readRawLedger(previous), sourceSha = ledgerDigest(source), retiredSha = ledgerDigest(intent.retired);
 	if (sourceSha !== intent.beforeSha256 && sourceSha !== retiredSha) return refuse("the source ledger changed after continuation intent");
+	const marker = join(previous.dir, "retired.json");
+	const markerBody = { schema: "goal-campaign-retired-v1", campaignId: previous.campaignId, successor: id, retiredAt: consent.consentedAt };
+	if (intent.kind === "ordinary") {
+		const existing = await readOptionalJson(marker);
+		if (existing && canonical(existing) !== canonical(markerBody)) return refuse("ordinary continuation retirement evidence differs");
+		if ((sourceSha !== retiredSha && canonical(supersededLedger(source, consent.consentedAt)) !== canonical(intent.retired))
+			|| !await ordinaryRetirementEvidence(previous, child, source, ledger, journal.entries))
+			return refuse("ordinary continuation retirement evidence differs");
+	}
 	await publishMatchingFile(join(dir, "consent.json"), consent, "continuation consent");
 	await publishMatchingFile(join(dir, "ledger.json"), ledger, "continuation ledger");
 	await syncFileAndDirectory(dirname(dir));
-	const marker = join(previous.dir, "retired.json");
-	await publishMatchingFile(marker, { schema: "goal-campaign-retired-v1", campaignId: previous.campaignId, successor: id,
-		retiredAt: consent.consentedAt }, "continuation retirement");
+	if (intent.kind !== "ordinary") await publishMatchingFile(marker, markerBody, "continuation retirement");
 	if (sourceSha !== retiredSha) await previous.writeLedger(intent.retired);
 	else { await syncFileAndDirectory(join(previous.dir, "ledger.json")); trustedLedger.set(previous, canonical(intent.retired)); }
+	if (intent.kind === "ordinary") await publishMatchingFile(marker, markerBody, "continuation retirement");
 	// LD may publish several table costs. Competing claim CASes cannot admit from a partial re-bound.
 	if (intent.rebounds.length && previous.consent.binding.partition) {
 		const fence = await appendJournal(previous, { type: "publishing", campaignId: previous.campaignId, successor: id,
@@ -2402,24 +2443,33 @@ async function finishContinuation(previous: GoalCampaignStore, intent: Continuat
 			&& e.index === body.index && e.status === body.status && e.goalRunId === body.goalRunId && e.settledCostMicros === body.settledCostMicros));
 	}
 	await appendJournal(previous, { type: "retire", campaignId: previous.campaignId, successor: id, publicationSha256 },
-		consent.consentedAt, (entries) => entries.some(retirement));
+		consent.consentedAt, (entries) => {
+			const recorded = entries.find(retirement);
+			if (recorded && (recorded.type !== "retire" || recorded.successor !== id || recorded.publicationSha256 !== publicationSha256))
+				return refuse("the continuation commit differs from its intent");
+			if (!recorded && intent.kind === "ordinary" && entries.some(e => e.campaignId === id))
+				return refuse("ordinary continuation has journal activity before its retirement commit");
+			return !!recorded;
+		});
 	if (giveLiveConsent) { trustedLedger.set(child, canonical(ledger)); liveConsent.add(child); }
+	committedForkWorkers.add(child);
 	return child;
 }
 
-async function retryContinuation(previous: GoalCampaignStore, plan: GoalCampaignPlan, terms: GoalCampaignTerms, kind: ContinuationKind | "release"):
+async function retryContinuation(previous: GoalCampaignStore, plan: GoalCampaignPlan, terms: GoalCampaignTerms, kind: ContinuationIntent["kind"] | "release"):
 	Promise<GoalCampaignStore | null> {
 	const intent = await readContinuationIntent(previous);
 	if (!intent) return null;
+	if (kind === "ordinary" || !previous.consent.binding.partition) {
+		const journal = await readJournal(journalDirOf(previous), previous.consent.binding.tableSha256);
+		if (journal.entries.some((e) => e.type === "retire" && e.campaignId === previous.campaignId))
+			return refuse(`campaign ${previous.campaignId} was already continued by ${intent.consent.campaignId}; resume its successor instead`);
+	}
 	if (!(intent.kind === kind || (kind === "release" && (intent.kind === "KP" || intent.kind === "KB" || intent.kind === "KS")))
 		|| intent.consent.bindingSha256 !== goalCampaignBinding(plan, terms).bindingSha256 || intent.consent.planPath !== plan.planPath)
 		return refuse("retry continuation with the already consented binding and amendment");
-	if (!previous.consent.binding.partition) {
-		const journal = await readJournal(journalDirOf(previous), previous.consent.binding.tableSha256);
-		if (journal.entries.some((e) => e.type === "retire" && e.campaignId === previous.campaignId))
-			return refuse(`campaign ${previous.campaignId} was already continued; resume its successor instead`);
-	}
-	return await finishContinuation(previous, intent);
+	return kind === "ordinary" ? await finishContinuation(previous, intent)
+		: await withContinuationCommit(previous, () => finishContinuation(previous, intent));
 }
 
 /** CLI retry after an interrupted publication. Does not ask again or start the successor. */
@@ -2429,7 +2479,7 @@ export async function recoverGoalCampaignContinuation(store: GoalCampaignStore, 
 		const intent = await readContinuationIntent(store);
 		if (intent && stopLineMicros !== undefined && (intent.kind !== "LA" || intent.consent.binding.stopLineMicros !== stopLineMicros))
 			return refuse("retry continuation with the already consented stop line");
-		return intent ? await finishContinuation(store, intent) : null;
+		return intent ? await withContinuationCommit(store, () => finishContinuation(store, intent)) : null;
 	});
 }
 
@@ -2474,9 +2524,54 @@ async function readForkMarker(dir: string, campaignId: string): Promise<GoalCamp
 
 const committedForkWorkers = new WeakSet<GoalCampaignStore>();
 
+function supersededLedger(source: GoalCampaignLedger, at: number): GoalCampaignLedger {
+	return { ...source, state: "stopped", stopReason: "superseded", updatedAt: at };
+}
+
 function initialContinuationCell(index: number, old?: GoalCampaignRunEntry): GoalCampaignRunEntry {
 	return old && old.status !== "refused-drift" && (old.status !== "pending" || old.restarts !== undefined)
 		? { ...old } : { index, status: "pending" };
+}
+
+async function ordinaryRetirementEvidence(source: GoalCampaignStore, child: GoalCampaignStore, prior: GoalCampaignLedger,
+	initial: GoalCampaignLedger, entries: readonly GoalCampaignJournalEntry[]): Promise<boolean> {
+	const prev = source.consent.binding, b = child.consent.binding;
+	const { campaignId: id, consentedAt: at, bindingSha256 } = child.consent;
+	const plan = await readGoalCampaignPlan(child.consent.planPath);
+	if (!count(at) || prev.tableSha256 !== b.tableSha256 || prev.shardListSha256 !== b.shardListSha256
+		|| canonical(prev.partition ?? null) !== canonical(b.partition ?? null)
+		|| id !== `campaign-${plan.tableId}-${bindingSha256.slice(0, 12)}` || goalCampaignBinding(plan, b).bindingSha256 !== bindingSha256
+		|| !(prior.state === "paused" || (prior.state === "stopped" && (prior.stopReason === "drift"
+			|| (prior.stopReason === "superseded" && prior.updatedAt === at))))
+		|| prior.stopLineMicros !== prev.stopLineMicros || prior.perRunCeiling !== prev.perRunCeiling
+		|| canonical(prior.partition ?? null) !== canonical(prev.partition ?? null) || prior.runs.length !== plan.runs
+		|| prior.runs.some((r, i) => r.index !== i + 1 || ["starting", "running", "unknown", "infrastructure", "interrupted"].includes(r.status))
+		|| canonical(initial) !== canonical({ schema: "goal-campaign-ledger-v1", campaignId: id, bindingSha256,
+			stopLineMicros: b.stopLineMicros, perRunCeiling: b.perRunCeiling,
+			expectedRunMs: plan.cost ? Math.round(plan.cost.expectedHours * 3_600_000 / plan.runs) : null,
+			state: "running", settledCostMicros: prior.settledCostMicros, updatedAt: at,
+			concurrency: b.concurrency, partition: b.partition, runs: prior.runs.map(r => initialContinuationCell(r.index, r)) })) return false;
+	const chain = [source.consent, ...await consentChain(source)];
+	const lineage = lineageOf(source, chain);
+	if (journalDifference(prior, entries, lineage)) return false;
+	for (const run of prior.runs.filter(r => r.status === "paused")) {
+		const index = run.index, attempt = attemptOf(run);
+		const relevant = entries.filter(e => e.index === index && (e.type === "claim" || e.type === "release" || e.type === "run"));
+		const claim = relevant.filter(e => e.type === "claim" || e.type === "release").at(-1);
+		const terminal = relevant.at(-1);
+		const original = chain.find(c => c.campaignId === claim?.campaignId);
+		if (!goalCampaignOwns(b.partition, index) || !original || !claim || claim.type !== "claim" || (claim.attempt ?? attempt) !== attempt
+			|| terminal?.type !== "run" || terminal.status !== "paused" || terminal.goalRunId !== run.goalRunId
+			|| !lineage.has(terminal.campaignId) || (terminal.attempt ?? attempt) !== attempt || !count(run.startedAt)) return false;
+		const file = await readPrestartMetadata(claimPath(source, index, attempt));
+		if (!file || file.schema !== "goal-campaign-shard-claim-v1" || file.tableSha256 !== b.tableSha256 || file.index !== index
+			|| file.campaignId !== original.campaignId || (file.attempt ?? 0) !== attempt || file.admissionId !== claim.admissionId
+			|| !count(file.claimedAt) || file.claimedAt < run.startedAt || file.claimedAt > claim.at || terminal.seq <= claim.seq) return false;
+		const record = await readPrestartMetadata(join(campaignDir(cwdOf(child), original.campaignId), "runs", runConsentName(index, attempt)));
+		if (!record || record.schema !== "goal-campaign-run-consent-v1" || record.campaignId !== original.campaignId
+			|| record.campaignBindingSha256 !== original.bindingSha256 || record.index !== index || (record.attempt ?? 0) !== attempt) return false;
+	}
+	return true;
 }
 
 async function assertOrdinaryRetireCommitted(child: GoalCampaignStore, parent: string): Promise<void> {
@@ -2502,58 +2597,32 @@ async function assertOrdinaryRetireCommitted(child: GoalCampaignStore, parent: s
 	const prev = consent.binding;
 	if (prev.tableSha256 !== b.tableSha256 || prev.shardListSha256 !== b.shardListSha256
 		|| canonical(prev.partition ?? null) !== canonical(b.partition ?? null)) return denied();
-	await withStepLock(source, async () => {
+	await withStepLock(source, () => withContinuationCommit(source, async () => {
 		const journal = await readJournal(journalDir, b.tableSha256);
 		if (!journal.ok) return denied();
 		if (await checkCommit(journal.entries)) return;
+		if (journal.entries.some(e => e.campaignId === id)) return denied();
 		const at = child.consent.consentedAt, marker = join(dir, "retired.json");
 		if (!count(at) || canonical(await readOptionalJson(marker)) !== canonical({ schema: "goal-campaign-retired-v1",
 			campaignId: parent, successor: id, retiredAt: at }) || await readContinuationIntent(source)) return denied();
-		const plan = await readGoalCampaignPlan(child.consent.planPath);
-		if (id !== `campaign-${plan.tableId}-${child.consent.bindingSha256.slice(0, 12)}`
-			|| goalCampaignBinding(plan, b).bindingSha256 !== child.consent.bindingSha256
-			|| canonical(await readConsentRecord(child.dir, id)) !== canonical(child.consent)) return denied();
 		const retired = await readRawLedger(source), ledger = await readRawLedger(child);
-		if (retired.state !== "stopped" || retired.stopReason !== "superseded" || retired.updatedAt !== at
-			|| retired.stopLineMicros !== prev.stopLineMicros || retired.perRunCeiling !== prev.perRunCeiling
-			|| canonical(retired.partition ?? null) !== canonical(prev.partition ?? null)
-			|| retired.runs.some((r, i) => r.index !== i + 1 || ["starting", "running", "unknown", "infrastructure", "interrupted"].includes(r.status))
-			|| canonical(ledger) !== canonical({ schema: "goal-campaign-ledger-v1", campaignId: id,
-				bindingSha256: child.consent.bindingSha256, stopLineMicros: b.stopLineMicros, perRunCeiling: b.perRunCeiling,
-				expectedRunMs: plan.cost ? Math.round(plan.cost.expectedHours * 3_600_000 / plan.runs) : null,
-				state: "running", settledCostMicros: retired.settledCostMicros, updatedAt: at,
-				concurrency: b.concurrency, partition: b.partition, runs: retired.runs.map(r => initialContinuationCell(r.index, r)) })) return denied();
-		const chain = [consent, ...await consentChain(source)];
-		const lineage = lineageOf(source, chain);
-		if (journalDifference(retired, journal.entries, lineage)) return denied();
-		for (const run of retired.runs.filter(r => r.status === "paused")) {
-			const index = run.index, attempt = attemptOf(run);
-			const relevant = journal.entries.filter(e => e.index === index && (e.type === "claim" || e.type === "release" || e.type === "run"));
-			const claim = relevant.filter(e => e.type === "claim" || e.type === "release").at(-1);
-			const terminal = relevant.at(-1);
-			const original = chain.find(c => c.campaignId === claim?.campaignId);
-			if (!goalCampaignOwns(b.partition, index) || !original || !claim || claim.type !== "claim" || (claim.attempt ?? attempt) !== attempt
-				|| terminal?.type !== "run" || terminal.status !== "paused" || terminal.goalRunId !== run.goalRunId
-				|| !lineage.has(terminal.campaignId) || (terminal.attempt ?? attempt) !== attempt || !count(run.startedAt)) return denied();
-			const file = await readPrestartMetadata(claimPath(source, index, attempt));
-			if (!file || file.schema !== "goal-campaign-shard-claim-v1" || file.tableSha256 !== b.tableSha256 || file.index !== index
-				|| file.campaignId !== original.campaignId || (file.attempt ?? 0) !== attempt || file.admissionId !== claim.admissionId
-				|| !count(file.claimedAt) || file.claimedAt < run.startedAt || file.claimedAt > claim.at || terminal.seq <= claim.seq) return denied();
-			const record = await readPrestartMetadata(join(campaignDir(cwdOf(child), original.campaignId), "runs", runConsentName(index, attempt)));
-			if (!record || record.schema !== "goal-campaign-run-consent-v1" || record.campaignId !== original.campaignId
-				|| record.campaignBindingSha256 !== original.bindingSha256 || record.index !== index || (record.attempt ?? 0) !== attempt) return denied();
-		}
-		await syncFileAndDirectory(join(dir, "ledger.json"));
+		if (canonical(await readConsentRecord(child.dir, id)) !== canonical(child.consent)
+			|| !await ordinaryRetirementEvidence(source, child, retired, ledger, journal.entries)) return denied();
+		const alreadySuperseded = retired.state === "stopped" && retired.stopReason === "superseded";
 		await syncFileAndDirectory(marker);
 		await syncFileAndDirectory(join(child.dir, "consent.json"));
 		await syncFileAndDirectory(join(child.dir, "ledger.json"));
+		if (!alreadySuperseded) {
+			trustedLedger.set(source, canonical(retired));
+			await source.writeLedger(supersededLedger(retired, at));
+		} else await syncFileAndDirectory(join(dir, "ledger.json"));
 		await appendJournal(source, { type: "retire", campaignId: parent, successor: id }, at, entries => {
 			if (entries.some(e => e.campaignId === id)) return denied();
 			return commits(entries).length !== 0;
 		});
 		const recorded = await readJournal(journalDir, b.tableSha256);
 		if (!recorded.ok || !await checkCommit(recorded.entries)) return denied();
-	});
+	}));
 }
 
 async function assertPartitionForkCommitted(store: GoalCampaignStore): Promise<void> {
@@ -2565,13 +2634,18 @@ async function assertPartitionForkCommitted(store: GoalCampaignStore): Promise<v
 		const parent = store.consent.continues ?? refuse("continuation source missing");
 		const dir = campaignDir(cwdOf(store), parent);
 		const source = storeFor(dir, await readConsentRecord(dir, parent), store.shards);
+		const denied = () => refuse(`continuation from ${parent} has not committed; retry continue on its source`);
 		const intent = await readContinuationIntent(source);
+		if (!intent || canonical(intent.consent) !== canonical(store.consent)) return denied();
 		const journal = await readJournal(journalDirOf(store), store.consent.binding.tableSha256);
-		const commit = journal.entries.find((e) => e.type === "retire" && e.campaignId === parent && e.successor === store.campaignId);
-		if (!intent || !journal.ok || !commit || commit.publicationSha256 !== sha(canonical(intent))
-			|| canonical(intent.consent) !== canonical(store.consent))
-			return refuse(`continuation from ${parent} has not committed; retry continue on its source`);
-		await syncFileAndDirectory(journalEntryPath(journalDirOf(store), commit.seq));
+		if (!journal.ok) return denied();
+		const commit = journal.entries.find((e) => (e.type === "retire" || e.type === "fork") && e.campaignId === parent);
+		if (commit) {
+			if (commit.type !== "retire" || commit.successor !== store.campaignId || commit.publicationSha256 !== sha(canonical(intent))) return denied();
+			await syncFileAndDirectory(journalEntryPath(journalDirOf(store), commit.seq));
+		} else if (intent.kind === "ordinary") {
+			await withStepLock(source, () => withContinuationCommit(source, () => finishContinuation(source, intent)));
+		} else return denied();
 		committedForkWorkers.add(store);
 	}
 	if (!store.consent.partitionFork || committedForkWorkers.has(store)) return;
@@ -2690,7 +2764,7 @@ export async function formatGoalCampaignPartitionFork(store: GoalCampaignStore, 
 }
 
 async function publishMatchingFile(path: string, body: unknown, label = "partition fork"): Promise<void> {
-	if (!await writeJsonExclusive(path, body) && canonical(JSON.parse(await readFile(path, "utf8"))) !== canonical(body))
+	if (!await writeJsonExclusive(path, body, undefined, campaignCommitFence()) && canonical(JSON.parse(await readFile(path, "utf8"))) !== canonical(body))
 		return refuse(`existing ${label} file differs: ${path}`);
 	await syncFileAndDirectory(path);
 }
@@ -2705,6 +2779,7 @@ export async function forkGoalCampaign(store: GoalCampaignStore, workers: number
 			return marker.successors;
 		}
 		if (!ledger) return refuse("partition fork has no source ledger");
+		return await withContinuationCommit(store, async () => {
 		// Reserve the IDs on the table before worker files; this intent also fences the source if publication stops here.
 		await publishMatchingFile(tableForkIntentPath(journalDirOf(store)), marker);
 		await syncFileAndDirectory(journalDirOf(store));
@@ -2729,6 +2804,7 @@ export async function forkGoalCampaign(store: GoalCampaignStore, workers: number
 		await syncFileAndDirectory(entryDir);
 		await appendJournal(store, { type: "fork", campaignId: store.campaignId, fork: marker }, marker.retiredAt);
 		return marker.successors;
+		});
 	}));
 }
 
@@ -3513,8 +3589,9 @@ export async function continueGoalCampaignAfterTableStop(cwd: string, plan: Goal
 		if (retry) return retry;
 		const check = await tableStopReleaseCheck(previous, port);
 		if (!check.ok) return refuse(`table stop cannot be released: ${check.reason}`);
-		if (check.plan.preStart) return await continuePreStart(cwd, plan, terms, now, previous, check.plan, check.plan.preStart);
-		if (check.plan.unknownTrial) return await continueAsUnknownTrial(cwd, plan, terms, now, previous, check.plan, check.plan.unknownTrial, note);
+		const { preStart, unknownTrial } = check.plan;
+		if (preStart) return await withContinuationCommit(previous, () => continuePreStart(cwd, plan, terms, now, previous, check.plan, preStart));
+		if (unknownTrial) return await withContinuationCommit(previous, () => continueAsUnknownTrial(cwd, plan, terms, now, previous, check.plan, unknownTrial, note));
 		if (terms.reclassified !== undefined) return refuse("this table stop is not released as an unknown-trial cell");
 		const toRule = terms.infraRestart;
 		if (!v3plus(toRule)) return refuse("a table-stop release continues under infra-restart v3 or v4 only");
@@ -3534,7 +3611,8 @@ export async function continueGoalCampaignAfterTableStop(cwd: string, plan: Goal
 			|| canonical(binding.unknownBound ?? null) !== canonical(b.unknownBound ?? null) || binding.stopLineMicros !== b.stopLineMicros
 			|| binding.costSha256 !== b.costSha256 || binding.preStartRelease !== undefined || binding.restartReleaseStopSeq !== undefined))
 			return refuse("an interrupted release must bind this stop and keep the sealed v4 rules, estimate and stop line");
-		const publish = async () => {
+		const publish = (assertRecoveryOwner?: () => Promise<void>) => withContinuationCommit(previous, async () => {
+			await assertRecoveryOwner?.();
 			const release = check.plan, { index, priorRestarts } = release;
 			const successor = `campaign-${plan.tableId}-${bindingSha256.slice(0, 12)}`;
 			await assertNewContinuationId(cwd, successor, previous);
@@ -3558,7 +3636,7 @@ export async function continueGoalCampaignAfterTableStop(cwd: string, plan: Goal
 							|| ordinalAt(entries, entries.length) !== priorRestarts || goalCampaignTableViewOf(true, entries, 0).restarts >= cap)
 							return refuse("the table stop, restart quota or settlement/publication fence changed; retry the release");
 						return false;
-					});
+					}, assertRecoveryOwner);
 			}
 			const recorded = await readJournal(journalDirOf(previous), binding.tableSha256);
 			const entry = recorded.entries.find((e) => e.type === "table-stop-release" && e.stopSeq === release.stopSeq);
@@ -3571,7 +3649,7 @@ export async function continueGoalCampaignAfterTableStop(cwd: string, plan: Goal
 			return await createLocked(cwd, plan, terms, now, previous, { goalRunId: release.goalRunId, index, at: entry.at,
 				chargedMicros: rule.chargeMicros, notBefore: entry.notBefore, ...(interrupted ? { interruptedBeforePaid: true as const } : {}),
 				...(release.clearedTamperVerdict ? { clearedTamperVerdict: true as const } : {}) }, undefined, undefined, { kind: "KB", cause: entry });
-		};
+		});
 		if (!interrupted || check.plan.alreadyReleased) return await publish();
 		// Ordinary recovery holds this same lease through its launch. Recheck the
 		// original inside the lease: an ordinary successor might have won since the preview.
@@ -3580,8 +3658,7 @@ export async function continueGoalCampaignAfterTableStop(cwd: string, plan: Goal
 		try {
 			if (!beforePaidInterrupt(await observeRun(port, check.plan.goalRunId)))
 				return refuse("the interrupted run no longer proves a pre-paid restart; check its recovery inventory and try again");
-			await lease.assertOwner();
-			return await publish();
+			return await publish(lease.assertOwner);
 		} finally { await lease.release(); }
 	}));
 }
@@ -3808,6 +3885,7 @@ export async function continueGoalCampaignWithUnknownTrialAmendment(cwd: string,
 		if (binding.tableSha256 !== b.tableSha256 || binding.shardListSha256 !== b.shardListSha256)
 			return refuse("the unknown-trial amendment must continue the same table and shard list");
 		const { fromRule, toRule } = check.plan;
+		return await withContinuationCommit(previous, async () => {
 		let winner: GoalCampaignJournalEntry | undefined;
 		const written = await appendJournal(previous, { type: "rules-amendment", campaignId: previous.campaignId,
 			fromRuleSha256: goalCampaignRuleSha256(fromRule), toRuleSha256: goalCampaignRuleSha256(toRule), fromRule, toRule, note: note.slice(0, 500),
@@ -3825,6 +3903,7 @@ export async function continueGoalCampaignWithUnknownTrialAmendment(cwd: string,
 			return refuse(`the shared stop line differs from the table amendment, or K differs (journal entry ${winner.seq}: ${formatCostCap(sharedLine)})`);
 		return await createLocked(cwd, plan, terms, now, previous, undefined,
 			new Set(check.plan.orphans.filter((orphan) => orphan.own).map((orphan) => orphan.goalRunId)), undefined, { kind: "LA", cause: winner });
+		});
 	});
 }
 
@@ -3929,6 +4008,7 @@ export async function continueGoalCampaignWithBoundAmendment(cwd: string, plan: 
 			return refuse("the bound-rule amendment must continue the same table and shard list");
 		await assertNewContinuationId(cwd, `campaign-${plan.tableId}-${bindingSha256.slice(0, 12)}`, previous);
 		const toRuleSha256 = goalCampaignRuleSha256(GOAL_CAMPAIGN_UNKNOWN_BOUND_RULE_LD);
+		return await withContinuationCommit(previous, async () => {
 		let winner: GoalCampaignJournalEntry | undefined;
 		const written = await appendJournal(previous, { type: "rules-amendment", campaignId: previous.campaignId,
 			fromRuleSha256: goalCampaignRuleSha256(GOAL_CAMPAIGN_UNKNOWN_BOUND_RULE_KQ), toRuleSha256,
@@ -3942,6 +4022,7 @@ export async function continueGoalCampaignWithBoundAmendment(cwd: string, plan: 
 		winner = written ?? winner;
 		if (!winner || canonical(winner.rebounds ?? []) !== canonical(check.rebounds)) return refuse("the recorded bound amendment differs from the consent or the table stopped");
 		return await createLocked(cwd, plan, terms, now, previous, undefined, undefined, check.rebounds, { kind: "LD", cause: winner });
+		});
 	});
 }
 

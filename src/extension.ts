@@ -3252,6 +3252,7 @@ async function startWorkflowRunFromRequest(
 	launchSignal?: AbortSignal,
 	goalPolicyHost?: WorkflowGoalPolicyHost,
 	goalRecovery?: WorkflowGoalRecoveryPlan,
+	beforeGoalRecoveryPublication?: () => Promise<void>,
 ): Promise<{ run: Awaited<ReturnType<typeof runWorkflowSpec>>; text: string }> {
 	const workflow = request.workflow.trim();
 	const task = request.task.trim();
@@ -3318,7 +3319,7 @@ async function startWorkflowRunFromRequest(
 			...(autoLaunchBinding ? { autoLaunchBinding } : {}),
 			...(launchSignal ? { launchSignal } : {}),
 			...(goalPolicyHost ? { goalPolicyHost } : {}),
-			...(goalRecovery ? { goalRecovery } : {}),
+			...(goalRecovery ? { goalRecovery, beforeGoalRecoveryPublication } : {}),
 			...profileSelection,
 		}),
 	);
@@ -5591,14 +5592,15 @@ async function recoverWorkflowGoal(
 	operationSignal.throwIfAborted();
 	assertWorkflowActionAllowedForRole("goal");
 	if (!ctx.hasUI || ctx.mode !== "tui") throw new Error("Goal recovery requires the interactive Pi TUI.");
-	const host = workflowGoalPolicyHost(ctx, api, goalProduct, { signal: operationSignal });
-	if (!host) throw new Error("Goal recovery requires the live interactive Goal host");
 	const recovery = await import("./goal-workflow-recovery.js");
 	const commands = await import("./goal-workflow-commands.js");
 	const { run } = await commands.resolveOrdinaryWorkflowGoal(ctx.cwd, id);
-	const release = await recovery.claimWorkflowGoalRecovery(ctx.cwd, run.runId);
+	const claim = await recovery.claimWorkflowGoalRecovery(ctx.cwd, run.runId);
 	let recovered: string | undefined;
 	try {
+		const launchSignal = AbortSignal.any([operationSignal, claim.signal]);
+		const host = workflowGoalPolicyHost(ctx, api, goalProduct, { signal: launchSignal });
+		if (!host) throw new Error("Goal recovery requires the live interactive Goal host");
 		const launch = await recovery.planWorkflowGoalRecovery(ctx.cwd, run.runId,
 			(runId) => hasLiveWorkflowGoalAdmission(ctx.cwd, runId));
 		const uiSessionSignal = workflowUiSignalForCwd(ctx.cwd);
@@ -5611,7 +5613,7 @@ async function recoverWorkflowGoal(
 			},
 			ctx, api, uiSessionSignal,
 			launchCapture ?? workflowSlashLaunchCapture("run", "named-workflow", "off", launch.task, `goal recover ${run.runId}`),
-			undefined, operationSignal, host, launch.plan,
+			undefined, launchSignal, host, launch.plan, claim.assertCanPublish,
 		);
 		recovered = result.run.runId;
 		await recovery.completeWorkflowGoalRecovery(ctx.cwd, run.runId, recovered);
@@ -5631,7 +5633,7 @@ async function recoverWorkflowGoal(
 	} finally {
 		// The successor run (and the marker) now prevent a second recovery; the
 		// lease only guarded the consent window.
-		await release();
+		await claim.release();
 	}
 }
 

@@ -99,6 +99,16 @@ async function setupWorker(dir: string, mirror: string, run: Row, task: Row): Pr
 	return task.status === "completed" ? result.status === "completed" : result.status === "failed" && result.failureKind === "stale";
 }
 
+// Only positive, immutable lineage evidence can exempt a run from KI's table veto.
+// Missing, unreadable and mutable execution evidence cannot.
+export async function goalRunHasNonKILineage(cwd: string, runId: string): Promise<boolean> {
+	if (!id(runId)) return false;
+	const run = await metadata(join(workflowRunDir(cwd, runId), "run.json")).catch(() => null);
+	return !!run && run.schemaVersion === 1 && run.runId === runId && (
+		(row(run.goalRecovery) && id(run.goalRecovery.fromRunId) && run.goalRecovery.fromRunId !== runId)
+		|| id(run.parentRunId));
+}
+
 const rootId = "goal.$rootPlanner.main", policyId = "goal.main", resultId = "goal.result";
 export async function interruptedGoalSetupOnly(cwd: string, runId: string): Promise<boolean | "retry"> {
 	if (!id(runId)) return false;
