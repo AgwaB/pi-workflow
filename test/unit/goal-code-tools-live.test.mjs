@@ -21,7 +21,11 @@ import { collectGoalCodeToolsAnswer } from '../../.tmp/unit/goal-code-tools-scor
 import { createGoalRequestBudget } from '../../.tmp/unit/workflow-goal-workspace-tools.js';
 import { compileScienceCodeToolsShardPlanV2, compileScienceCodeToolsShardTableV2 } from '../../.tmp/unit/goal-execution-science-shard-table.js';
 import { parseGoalWorkflowSpec } from '../../.tmp/unit/goal-workflow-schema.js';
-import { createGoalCampaign, formatGoalCampaignConsent, goalCampaignCodeToolsQualified, readGoalCampaignPlan } from '../../.tmp/unit/goal-campaign.js';
+import { createGoalCampaign, formatGoalCampaignConsent, goalCampaignBindingNow, goalCampaignCodeToolsQualified, goalCampaignRunConfirm, goalCampaignShardRequest,
+  readGoalCampaignPlan } from '../../.tmp/unit/goal-campaign.js';
+import { observeGoalWorkspaceReferences } from '../../.tmp/unit/goal-workspace-host.js';
+import { goalInvocationRequest } from '../../.tmp/unit/goal-workflow-generated-template.js';
+import { collectWorkflowProfileStageSlots, workflowDefinitionFingerprint } from '../../.tmp/unit/execution-profile.js';
 import { formatGoalExecutionConsent } from '../../.tmp/unit/goal-consent-summary.js';
 
 const sha = b => createHash('sha256').update(b).digest('hex');
@@ -292,6 +296,27 @@ test('campaign admission: the real 07h pilot table is admitted only for the qual
   assert.match(formatGoalExecutionConsent({ definition }), /Code tools \(paid, qualified binding\)/);
   const store = await createGoalCampaign(root, plan, terms, Date.now());
   assert.equal(store.shards.length, 2);
+  // The per-shard confirm accepts the runtime's reference manifest only when it is exactly the pinned candidate tree.
+  {
+    const shard = plan.shards[0], doc = JSON.parse(readFileSync(join(root, shard.definitionPath), 'utf8')), sealed = parseGoalWorkflowSpec(doc);
+    const authority = sealed.goal.authority;
+    const referenceManifest = await observeGoalWorkspaceReferences({ originRoot: root, repository: 'nonGit', scope: [...authority.allowedPaths].sort(),
+      referencePaths: [...authority.referencePaths].sort(), protectedPaths: [], controlRoots: [] });
+    assert.equal(referenceManifest.files.length, 90);
+    const mapping = sealed.executionProfiles[sealed.defaultExecutionProfile], roles = new Map();
+    for (const slot of collectWorkflowProfileStageSlots(sealed)) roles.set(slot.profileRole, { role: slot.profileRole, ...mapping[slot.id], origin: { model: 'fixed', thinking: 'fixed' } });
+    const preview = refs => ({ executionFoundation: 'workflow-engine', request: goalInvocationRequest(sealed, goalCampaignShardRequest(plan.tableId, shard)), definition: sealed,
+      profile: { schemaVersion: 1, name: 'sci', source: 'builtin', templateFingerprint: workflowDefinitionFingerprint(sealed), environmentDigest: 'e'.repeat(64), roles: [...roles.values()] },
+      profileProposal: { schemaVersion: 1, captureRevision: 1, previousCaptureHash: null, rootProfileHash: 'f'.repeat(64), initialBase: { model: terms.pin }, exceptions: [] },
+      workflows: [], remainingDepth: 3, exclusions: ['deployment'], generationLimit: 3, ...(refs ? { referenceManifest: refs } : {}) });
+    const live = () => goalCampaignBindingNow(plan.planPath, terms), none = () => 'none';
+    const starting = async () => { const l = await store.readLedger(); l.runs[0].status = 'starting'; await store.writeLedger(l); };
+    await starting();
+    const tampered = { ...referenceManifest, files: referenceManifest.files.map((f, i) => i === 0 ? { ...f, sha256: '0'.repeat(64) } : f) };
+    const short = { ...referenceManifest, files: referenceManifest.files.slice(1) };
+    for (const [name, refs] of Object.entries({ tampered, short, absent: undefined })) assert.equal(await goalCampaignRunConfirm(store, shard, plan.tableId, live, Date.now, none)(preview(refs)), false, name);
+    assert.equal(await goalCampaignRunConfirm(store, shard, plan.tableId, live, Date.now, none)(preview(referenceManifest)), true);
+  }
   // Any other binding or qualification stays refused, both at admission and when a definition is parsed.
   const offlineShards = plan.shards.map(s => ({ ...s, codeTools: { ...s.codeTools, host: { ...s.codeTools.host, binding: CODE_TOOLS_OFFLINE_BINDING } } }));
   assert.equal(goalCampaignCodeToolsQualified(offlineShards), false);

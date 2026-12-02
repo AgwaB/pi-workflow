@@ -19,8 +19,9 @@ const checkout = realpathSync(fileURLToPath(new URL('../../', import.meta.url)))
 // Table 01 (~/goal-code-pilot-01) is a consumed record: its run 1 was claimed table-wide by a campaign that stopped before the
 // Goal started (pre-consent scope observation exceeded the Goal JSON bound; $0, no Goal run). A shard a campaign of a table
 // claimed is never started again, so the same approved pilot (2 trials) runs in a fresh table/workspace. Table 02
-// (~/goal-code-pilot-02) is likewise consumed: its run 1 stopped before the Goal started (execution route refused R; $0).
-export const PILOT_WORKSPACE = join(homedir(), 'goal-code-pilot-03');
+// (~/goal-code-pilot-02) is likewise consumed: its run 1 stopped before the Goal started (execution route refused R; $0), and so is
+// table 03 (~/goal-code-pilot-03: the campaign confirm refused the preview's reference manifest; $0).
+export const PILOT_WORKSPACE = join(homedir(), 'goal-code-pilot-04');
 const R = '/Users/toby/pi/pi-workflow-analyze/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1';
 const PINNED = Object.freeze({
   [`${R}/runtime/inputs/packet-B30.json`]: '6f3d2e535032962d98c7e8f2ba640b4150ceffb697d78e462105a339c8133b2d',
@@ -33,8 +34,8 @@ const canonical = v => Array.isArray(v) ? `[${v.map(canonical).join(',')}]` : v 
 const fail = message => { throw new Error(message); };
 
 // ---- Sealed table parameters (owner-approved pilot: 07h, sonnet-5-5 high, S0, 2 reps, B30)
-export const TABLE_ID = 'code-pilot-07h-03';
-export const APPROVAL_ID = 'code-pilot-07h-03:parent-approved-20261202';
+export const TABLE_ID = 'code-pilot-07h-04';
+export const APPROVAL_ID = 'code-pilot-07h-04:parent-approved-20261202';
 export const PROFILE = Object.freeze({ id: 'sonnet55-high', provider: 'anthropic', model: 'claude-sonnet-5-5', effort: 'high' });
 // Evidence-form bytes (hidden thinking replays are digests): 16 KiB prompt + 16 KiB framing + 30 x (10 KiB call + 6 KiB result) = 512 KiB.
 export const LIMITS = Object.freeze({ maxContextBytes: 524288, maxInitialContextBytes: 16384, maxContextTokens: 524288,

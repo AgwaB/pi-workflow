@@ -36,6 +36,7 @@ import { goalInvocationRequest } from "./goal-workflow-generated-template.js";
 import { collectWorkflowProfileStageSlots, workflowDefinitionFingerprint } from "./execution-profile.js";
 import { describeGoalProviderProvenance, resolveGoalProviderExtension } from "./goal-provider-extension.js";
 import { parseGoalWorkflowSpec } from "./goal-workflow-schema.js";
+import { parseGoalReferenceManifest } from "./goal-workspace.js";
 import { codeToolsPrice, codeToolsConsentLines, isCodeToolsLiveSpec, type GoalCodeToolsHostSpec } from "./goal-execution-code-tools-contract.js";
 
 /** Code-tools v2 admission: every shard must seal the ONE parent-qualified live binding (exact qualification
@@ -2001,7 +2002,31 @@ export function goalCampaignRunConfirm(store: GoalCampaignStore, shard: GoalCamp
 			if (workflowDefinitionFingerprint(shown) !== fingerprint) return false;
 			const limit = shown.goal.limits?.requests;
 			if (!count(limit, 1) || limit > store.consent.binding.perRunCeiling) return false;
-			if (!previewMatchesEnvelope(store, shard, preview as Record<string, unknown>, sealed, fingerprint, signInOf)) return false;
+			// Code-tools v2 only: the preview may carry a reference manifest, and it must be EXACTLY the sealed candidate tree
+			// (the definition's referencePaths), every digest/size equal to the consent-pinned candidate manifest. Anything else is no.
+			let envelopeView = preview as Record<string, unknown>;
+			if (Object.hasOwn(preview, "referenceManifest")) {
+				const tools = shard.codeTools;
+				if (!tools || !isCodeToolsLiveSpec(tools.host)) return false;
+				const references = parseGoalReferenceManifest((preview as Record<string, unknown>).referenceManifest);
+				const manifestBytes = await readFile(await insideReal(dirname(store.consent.planPath), tools.host.manifestPath));
+				if (sha(manifestBytes) !== tools.manifestSha256) return false;
+				const listed: unknown = JSON.parse(manifestBytes.toString("utf8"));
+				const files = isRecord(listed) && Array.isArray(listed.files) ? listed.files : [];
+				const pinned = new Map<string, { sha256: unknown; bytes: unknown }>();
+				for (const file of files) if (isRecord(file) && typeof file.path === "string")
+					pinned.set(`${tools.host.candidateRoot}/${file.path}`, { sha256: file.sha256, bytes: file.bytes });
+				const shown = references.files.map((file) => file.path).sort();
+				const declared = [...(sealed.goal.authority.referencePaths ?? [])].sort();
+				if (shown.length !== pinned.size || shown.length !== declared.length || shown.some((path, i) => path !== declared[i])) return false;
+				for (const file of references.files) {
+					const want = pinned.get(file.path);
+					if (!want || want.sha256 !== file.sha256 || want.bytes !== file.bytes) return false;
+				}
+				const { referenceManifest: _references, ...rest } = preview as Record<string, unknown>;
+				envelopeView = rest;
+			} else if (sealed.goal.authority.referencePaths?.length) return false;
+			if (!previewMatchesEnvelope(store, shard, envelopeView, sealed, fingerprint, signInOf)) return false;
 			if (await liveBindingSha256() !== store.consent.bindingSha256) return false;
 			const ledger = await store.readLedger(), control = await store.readControl();
 			const run = ledger.runs[shard.index - 1];
