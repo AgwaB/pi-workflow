@@ -31,7 +31,7 @@ import { lstat, mkdir, readFile, readdir, realpath, unlink } from "node:fs/promi
 import { dirname, join, resolve, sep } from "node:path";
 import { verifyScienceShardTable, type ScienceShardTable } from "./goal-execution-science-shard-table.js";
 import { GOAL_CONSENT_CANCEL, GOAL_CONSENT_CHANGE, GOAL_CONSENT_RUN, formatCostCap, wrapGoalConsentText } from "./goal-consent-summary.js";
-import { acquireGoalCampaignMutationLease, acquireRunFileLease, isWorkflowRunLeaseLive, readRunRecord, syncFileAndDirectory, workflowRunDir, writeJsonAtomicDurable, writeJsonExclusive } from "./store.js";
+import { acquireGoalCampaignMutationLease, acquireRunFileLease, isWorkflowRunLaunchMetadata, isWorkflowRunLeaseLive, readRunRecord, syncFileAndDirectory, workflowRunDir, writeJsonAtomicDurable, writeJsonExclusive } from "./store.js";
 import { goalInvocationRequest } from "./goal-workflow-generated-template.js";
 import { goalAdmissionPreviewRunId } from "./goal-admission-preview-identity.js";
 import { goalRunHasNonKILineage, interruptedGoalSetupOnly } from "./goal-campaign-interrupted-proof.js";
@@ -972,7 +972,7 @@ function journalDir(piDir: string, tableSha256: string): string {
 
 /** The whole journal, verified: contiguous sequence from 0, schema, table and hash chain. Missing journal = empty.
  * A failed read (including a missing listed entry) is retryable, not proof that the contents are damaged. */
-async function readJournal(dir: string, tableSha256: string): Promise<{ readonly ok: boolean; readonly entries: readonly GoalCampaignJournalEntry[] }> {
+async function readJournal(dir: string, tableSha256: string, ownershipScan = false): Promise<{ readonly ok: boolean; readonly entries: readonly GoalCampaignJournalEntry[] }> {
 	let names: string[];
 	try { names = (await readdir(join(dir, "entries"))).filter((name) => !name.startsWith(".")).sort(); }
 	catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return { ok: true, entries: [] }; throw error; }
@@ -981,7 +981,11 @@ async function readJournal(dir: string, tableSha256: string): Promise<{ readonly
 	for (let i = 0; i < names.length; i++) {
 		if (!JOURNAL_ENTRY.test(names[i]!) || Number(names[i]!.slice(0, 8)) !== i) return { ok: false, entries };
 		let entry: unknown;
-		const text = await readFile(join(dir, "entries", names[i]!), "utf8");
+		const text = await readFile(join(dir, "entries", names[i]!), "utf8").catch(error => {
+			if (ownershipScan) return null; // Still use exact IDs in the verified prefix as vetoes.
+			throw error;
+		});
+		if (text === null) return { ok: false, entries };
 		try { entry = JSON.parse(text); } catch { return { ok: false, entries }; }
 		if (!isRecord(entry) || entry.schema !== "goal-campaign-journal-v1" || entry.tableSha256 !== tableSha256 || entry.seq !== i
 			|| entry.prevSha256 !== prev || typeof entry.campaignId !== "string") return { ok: false, entries };
@@ -1030,54 +1034,66 @@ export async function assertNotGoalCampaignShard(cwd: string, runId: string): Pr
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
 		throw error;
 	});
-	const campaignDirs = await dirs(join(piDir, "workflow-campaigns"));
 	const journalEntries: GoalCampaignJournalEntry[] = [];
 	const owners = new Set<string>();
-	let damagedJournal = false;
-	for (const table of await dirs(join(piDir, "workflow-campaign-journal"))) {
+	let damagedInventory = false, damagedLegacy = false;
+	const damaged = () => { damagedInventory = true; return []; };
+	const campaignDirs = await dirs(join(piDir, "workflow-campaigns")).catch(damaged);
+	for (const table of await dirs(join(piDir, "workflow-campaign-journal")).catch(damaged)) {
 		const digest = table.name.slice(6);
 		if (!table.name.startsWith("table-") || !HEX.test(digest)) continue;
-		if (!table.isDirectory()) { damagedJournal = true; continue; }
-		const journal = await readJournal(journalDir(piDir, digest), digest);
-		damagedJournal ||= !journal.ok;
+		if (!table.isDirectory()) { damagedInventory = true; continue; }
+		const journal = await readJournal(journalDir(piDir, digest), digest, true).catch(() => ({ ok: false, entries: [] }));
+		damagedInventory ||= !journal.ok;
 		journalEntries.push(...journal.entries);
 		for (const entry of journal.entries) {
 			if (entry.goalRunId === runId && CAMPAIGN_ID.test(entry.campaignId)) owners.add(entry.campaignId);
 		}
 	}
-	const run = campaignDirs.length && !owners.size ? await readRunRecord(cwd, runId) : undefined;
+	const needsRun = !owners.size && (campaignDirs.length > 0 || damagedInventory);
+	const run = needsRun ? await readRunRecord(cwd, runId).catch(() => undefined) : undefined;
 	// Compare the recorded digest, not the contents of the explicit-only command artifact.
-	const launch = run?.launch?.command;
-	const legacyDigest = launch?.state === "captured" ? launch.sha256 : undefined;
+	const launch = run?.launch;
+	const legacyDigest = launch?.command?.state === "captured" ? launch.command.sha256 : undefined;
 	for (const dirent of campaignDirs) {
 		const id = dirent.name;
-		if (!CAMPAIGN_ID.test(id)) continue;
-		if (!dirent.isDirectory()) return refuse("the campaign inventory is unreadable");
-		if (owners.has(id)) continue;
+		if (!CAMPAIGN_ID.test(id) || owners.has(id)) continue;
+		if (!dirent.isDirectory()) { damagedInventory = true; continue; }
 		const dir = campaignDir(cwd, id);
-		for (const file of await dirs(join(dir, "runs"))) {
-			if (!/^[1-9][0-9]*(?:\.r[1-9][0-9]*)?\.consent\.json$/u.test(file.name)) continue;
-			const record = await readPrestartMetadata(join(dir, "runs", file.name));
-			if (!record || record.schema !== "goal-campaign-run-consent-v1" || record.campaignId !== id || !count(record.index, 1)) continue;
-			if (record.goalRunId === runId) { owners.add(id); break; }
-			if (record.goalRunId !== undefined || legacyDigest !== sha(`/workflow goal campaign ${id} run ${record.index}`)) continue;
-			const consent = await readConsentRecord(dir, id);
-			const attempt = record.attempt ?? 0;
-			if (!count(attempt) || record.campaignBindingSha256 !== consent.bindingSha256) continue;
-			const claim = await readPrestartMetadata(claimPath(storeFor(dir, consent, []), record.index, attempt));
-			if (claim?.schema === "goal-campaign-shard-claim-v1" && claim.campaignId === id && claim.index === record.index &&
-				claim.tableSha256 === consent.binding.tableSha256 && (claim.attempt ?? 0) === attempt &&
-				!journalEntries.some(entry => entry.campaignId === id && entry.index === record.index &&
-					(entry.attempt ?? 0) === attempt && entry.goalRunId && entry.goalRunId !== runId)) {
-				owners.add(id); break;
+		const matchesLaunch = (index: string | number) => legacyDigest === sha(`/workflow goal campaign ${id} run ${index}`);
+		for (const file of await dirs(join(dir, "runs")).catch(damaged)) {
+			const index = /^([1-9][0-9]*)(?:\.r[1-9][0-9]*)?\.consent\.json$/u.exec(file.name)?.[1];
+			if (index === undefined) continue;
+			const record = await readPrestartMetadata(join(dir, "runs", file.name)).catch(() => null);
+			if (!record || record.schema !== "goal-campaign-run-consent-v1" || record.campaignId !== id || !count(record.index, 1)) {
+				damagedInventory = true;
+				damagedLegacy ||= matchesLaunch(index);
+				continue;
 			}
+			if (record.goalRunId === runId) { owners.add(id); break; }
+			if (record.goalRunId !== undefined || !matchesLaunch(record.index)) continue;
+			try {
+				const consent = await readConsentRecord(dir, id);
+				const attempt = record.attempt ?? 0;
+				if (!count(attempt) || record.campaignBindingSha256 !== consent.bindingSha256) { damagedLegacy = true; continue; }
+				const claim = await readPrestartMetadata(claimPath(storeFor(dir, consent, []), record.index, attempt));
+				if (journalEntries.some(entry => entry.campaignId === id && entry.index === record.index &&
+					(entry.attempt ?? 0) === attempt && entry.goalRunId && entry.goalRunId !== runId)) continue;
+				if (claim?.schema === "goal-campaign-shard-claim-v1" && claim.campaignId === id && claim.index === record.index &&
+					claim.tableSha256 === consent.binding.tableSha256 && (claim.attempt ?? 0) === attempt) {
+					owners.add(id); break;
+				}
+				damagedLegacy = true;
+			} catch { damagedLegacy = true; }
 		}
 	}
 	if (!owners.size) {
-		// As with KI, positive ordinary recovery/child lineage can ignore unrelated
-		// damage. It does not override an exact match in the verified prefix or consent.
-		if (damagedJournal && !await goalRunHasNonKILineage(cwd, runId))
-			return refuse("a campaign journal is damaged; cannot rule out campaign ownership");
+		// Only positive ordinary launch/lineage evidence can ignore unrelated damage. A slash
+		// run's source alone is ambiguous; the Goal setup command has a distinct fixed digest.
+		const ordinaryLaunch = run?.schemaVersion === 1 && isWorkflowRunLaunchMetadata(launch) &&
+			(launch.source.kind !== "slash-command" || launch.source.action !== "run" || legacyDigest === sha("/workflow goal"));
+		if ((needsRun && !run) || damagedLegacy || (damagedInventory && !ordinaryLaunch && !await goalRunHasNonKILineage(cwd, runId)))
+			return refuse("campaign records are unreadable; cannot rule out campaign ownership");
 		return;
 	}
 	// A carried paused run may not yet have its own journal entry in the successor. Follow

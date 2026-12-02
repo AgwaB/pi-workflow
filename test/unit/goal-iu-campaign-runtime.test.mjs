@@ -453,3 +453,36 @@ test('R4-01: legacy consent without run ID is found through journal and then thr
   });
   assert.equal(dispatched, 1);
 });
+
+test('R5-02: damaged unrelated campaigns do not veto a known ordinary launch or hide an exact shard ID', { timeout: 20_000 }, async t => {
+  const f = await realStoppedCampaign(t);
+  const { resumeRun, runWorkflowSpec } = await import('../../.tmp/unit/engine.js');
+  const { readdirSync } = await import('node:fs');
+  const standalone = { ...f.host, confirm: async () => true };
+  f.setDynamicControllerHooksForTests({ async onSchedulerObservation({ phase, runId }) {
+    if (phase === 'pre-schedule') await f.stopRun(f.cwd, runId, standalone);
+    if (phase === 'dag-eligibility') assert.fail('fixture launch must stop before dispatch');
+  } });
+  const task = 'Independent Goal, same definition';
+  const launch = { schema: 'pi-workflow-run-launch-v1', source: { kind: 'slash-command', action: 'run' },
+    requestKind: 'named-workflow', routingMode: 'off', profile: { kind: 'base' },
+    task: { characters: task.length, lines: 1 }, command: { state: 'captured', text: '/workflow goal' } };
+  const ordinary = await runWorkflowSpec(f.spec, f.cwd, { task, launch, goalPolicyHost: standalone });
+  const ambiguous = await runWorkflowSpec(f.spec, f.cwd, { task, goalPolicyHost: standalone });
+  assert.equal(ordinary.status, 'interrupted'); assert.equal(ambiguous.status, 'interrupted');
+
+  const badRuns = join(f.store.dir, '..', 'campaign-aaa-000000000000', 'runs');
+  mkdirSync(badRuns, { recursive: true });
+  writeFileSync(join(badRuns, '1.consent.json'), '{');
+  const journal = join(f.cwd, '.pi', 'workflow-campaign-journal', `table-${f.store.consent.binding.tableSha256}`, 'entries');
+  // Remove journal ID evidence so the exact run consent must beat the earlier damaged consent.
+  writeFileSync(join(journal, readdirSync(journal).sort()[0]), '{');
+  const scheduled = [];
+  f.setDynamicControllerHooksForTests({ onSchedulerObservation({ phase, runId }) {
+    if (phase === 'dag-eligibility') { scheduled.push(runId); throw new Error('offline fixture stops before model dispatch'); }
+  } });
+  await assert.rejects(resumeRun(f.cwd, f.id, { goalPolicyHost: f.host }), /shard of campaign/);
+  await assert.rejects(resumeRun(f.cwd, ambiguous.runId, { goalPolicyHost: standalone }), /cannot rule out campaign ownership/);
+  await resumeRun(f.cwd, ordinary.runId, { goalPolicyHost: standalone });
+  assert.deepEqual(scheduled, [ordinary.runId]);
+});
