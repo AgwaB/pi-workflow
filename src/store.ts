@@ -2404,6 +2404,8 @@ export async function writeRunRecord(
 		if (previous.runId !== run.runId || previous.parentRunId !== run.parentRunId ||
 			previous.rootRunId !== run.rootRunId)
 			throw new Error("workflow ancestry is immutable after publication");
+		if (!isDeepStrictEqual(previous.goalRecovery, run.goalRecovery))
+			throw new Error("Goal recovery lineage is immutable after publication");
 		if (goalProfileCaptureInventory(previous) !== proposedProfiles)
 			throw new Error("Goal profile configuration changed; ordinary run writes cannot replace durable capture evidence");
 		await assertGoalProfileCustodySealed(previous, compiledDefinition);

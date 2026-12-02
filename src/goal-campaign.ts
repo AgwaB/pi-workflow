@@ -1773,23 +1773,27 @@ export async function stepGoalCampaign(store: GoalCampaignStore, port: GoalCampa
 // Control must remain writable during observation (which can wait on a run), but not during
 // continuation publication. Both operations use this same cross-process mutation lease.
 const campaignPublication = new AsyncLocalStorage<() => Promise<void>>();
+const campaignSourceMutation = new AsyncLocalStorage<{ store: GoalCampaignStore; assertOwner: () => Promise<void> }>();
 function campaignCommitFence(extra?: () => Promise<void>): (() => Promise<void>) | undefined {
 	const owner = campaignPublication.getStore();
 	return owner && extra ? async () => { await owner(); await extra(); } : owner ?? extra;
 }
 
-async function withCampaignControlLease<T>(store: GoalCampaignStore, work: () => Promise<T>): Promise<T> {
+async function withCampaignControlLease<T>(store: GoalCampaignStore, work: () => Promise<T>, sourceOwner?: () => Promise<void>): Promise<T> {
 	const lease = await acquireGoalCampaignMutationLease(cwdOf(store), store.campaignId, store.dir, 2_000, "campaign-publication");
 	if (!lease) return refuse(`campaign ${store.campaignId} is publishing or recording control; this request was not applied, retry`);
-	try { return await campaignPublication.run(lease.assertOwner, work); }
+	const fence = sourceOwner ? async () => { await sourceOwner(); await lease.assertOwner(); } : lease.assertOwner;
+	try { await fence(); return await campaignPublication.run(fence, work); }
 	finally { await lease.release(); }
 }
 
 async function withContinuationCommit<T>(store: GoalCampaignStore, work: () => Promise<T>): Promise<T> {
+	const mutation = campaignSourceMutation.getStore();
+	if (mutation?.store !== store) return refuse("continuation source mutation lease unavailable");
 	return await withCampaignControlLease(store, async () => {
 		if ((await store.readControl()).cancel) return refuse(`campaign ${store.campaignId} was cancelled; continuation was not applied`);
 		return await work();
-	});
+	}, mutation.assertOwner);
 }
 
 async function withStepLock<T>(store: GoalCampaignStore, fn: (releaseMutation: () => Promise<void>) => Promise<T>): Promise<T> {
@@ -1815,7 +1819,7 @@ async function withStepLock<T>(store: GoalCampaignStore, fn: (releaseMutation: (
 			const lease = await acquireGoalCampaignMutationLease(cwdOf(store), store.campaignId, store.dir);
 			if (!lease) return refuse(`campaign ${store.campaignId} is being changed by another Pi; retry when it is idle`);
 			unlock = lease.release;
-			return await fn(releaseMutation);
+			return await campaignSourceMutation.run({ store, assertOwner: lease.assertOwner }, () => fn(releaseMutation));
 		} finally { await releaseMutation(); }
 	} finally { release(); }
 }
@@ -2182,6 +2186,9 @@ function storeFor(dir: string, consent: GoalCampaignConsentRecord, shards: reado
 				if (action === "cancel") {
 					const successor = await goalCampaignSuccessor(store);
 					if (successor !== null) return refuse(`cancel was not applied: campaign ${store.campaignId} has a continuation to ${successor}; cancel the successor(s) instead`);
+					const journal = await readJournal(journalDirOf(store), consent.binding.tableSha256);
+					if (journal.entries.some(e => e.type === "table-stop-release" && e.campaignId === store.campaignId))
+						return refuse(`cancel was not applied: campaign ${store.campaignId} already recorded a restart release; finish its continuation and cancel the successor`);
 				}
 				const current = await store.readControl();
 				await writeJsonAtomicDurable(controlPath, action === "cancel" ? { pause: current.pause, cancel: true }
@@ -2382,17 +2389,17 @@ async function finishContinuation(previous: GoalCampaignStore, intent: Continuat
 	const journal = await readJournal(journalDir, previous.consent.binding.tableSha256);
 	if (!journal.ok) return refuse("the continuation journal is damaged");
 	if (intent.kind !== "ordinary") {
-	const cause = journal.entries[intent.causeSeq];
-	if (!cause || sha(canonical(cause)) !== intent.causeSha256
-		|| cause.type !== (intent.kind === "LA" || intent.kind === "LD" ? "rules-amendment" : "table-stop-release")
-		|| (interruptedRelease(journal.entries, cause) && (intent.kind !== "KB" || intent.consent.binding.interruptedReleaseStopSeq !== cause.stopSeq
-			|| !v4(intent.consent.binding.infraRestart)))
-		|| (intent.kind === "KB" && intent.consent.binding.restartReleaseStopSeq !== undefined
-			&& intent.consent.binding.restartReleaseStopSeq !== cause.stopSeq)
-		|| (intent.kind === "KS" && (!cause.preStart || canonical(intent.consent.binding.preStartRelease ?? null) !== canonical(cause.preStart)
-			|| !await checkPreStartVoid(previous, journal.entries, cause.campaignId, cause.preStart))))
-		return refuse("the winning continuation amendment or release changed");
-	await syncFileAndDirectory(journalEntryPath(journalDir, cause.seq));
+		const cause = journal.entries[intent.causeSeq];
+		if (!cause || sha(canonical(cause)) !== intent.causeSha256
+			|| cause.type !== (intent.kind === "LA" || intent.kind === "LD" ? "rules-amendment" : "table-stop-release")
+			|| (interruptedRelease(journal.entries, cause) && (intent.kind !== "KB" || intent.consent.binding.interruptedReleaseStopSeq !== cause.stopSeq
+				|| !v4(intent.consent.binding.infraRestart)))
+			|| (intent.kind === "KB" && intent.consent.binding.restartReleaseStopSeq !== undefined
+				&& intent.consent.binding.restartReleaseStopSeq !== cause.stopSeq)
+			|| (intent.kind === "KS" && (!cause.preStart || canonical(intent.consent.binding.preStartRelease ?? null) !== canonical(cause.preStart)
+				|| !await checkPreStartVoid(previous, journal.entries, cause.campaignId, cause.preStart))))
+			return refuse("the winning continuation amendment or release changed");
+		await syncFileAndDirectory(journalEntryPath(journalDir, cause.seq));
 	}
 	await syncFileAndDirectory(continuationIntentPath(previous));
 	await syncFileAndDirectory(continuationDir(journalDir));

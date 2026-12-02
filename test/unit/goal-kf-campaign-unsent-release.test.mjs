@@ -509,6 +509,11 @@ for (const stage of ['before release', 'before intent', 'publishing']) test(`int
   setRunLeaseTestHooksForTests({ onBeforeExclusiveLink(args) { if (args.file === file) throw Object.assign(new Error('fixture ENOSPC'), { code: 'ENOSPC' }); } });
   try { await assert.rejects(f.release(terms), { code: 'ENOSPC' }); } finally { setRunLeaseTestHooksForTests(); }
   assert.deepEqual((await f.view()).pendingPublications, stage === 'before release' ? [] : [1]);
+  if (stage === 'before intent') {
+    const source = await c.openGoalCampaign(f.cwd, f.w.store.campaignId);
+    await assert.rejects(source.requestControl('cancel'), /cancel was not applied:.*already recorded a restart release/);
+    assert.equal((await source.readControl()).cancel, false);
+  }
   if (stage === 'publishing') {
     f.w.store = await c.recoverGoalCampaignContinuation(await c.openGoalCampaign(f.cwd, f.w.store.campaignId)); f.w.terms = terms;
     await assert.rejects(c.stepGoalCampaign(f.w.store, f.p, () => f.now() + 300_000), /needs Run consent/);
