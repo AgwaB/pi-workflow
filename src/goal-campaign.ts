@@ -31,7 +31,7 @@ import { lstat, mkdir, readFile, readdir, realpath, unlink } from "node:fs/promi
 import { dirname, join, resolve, sep } from "node:path";
 import { verifyScienceShardTable, type ScienceShardTable } from "./goal-execution-science-shard-table.js";
 import { GOAL_CONSENT_CANCEL, GOAL_CONSENT_CHANGE, GOAL_CONSENT_RUN, formatCostCap, wrapGoalConsentText } from "./goal-consent-summary.js";
-import { acquireGoalCampaignMutationLease, acquireRunFileLease, isWorkflowRunLeaseLive, syncFileAndDirectory, workflowRunDir, writeJsonAtomicDurable, writeJsonExclusive } from "./store.js";
+import { acquireGoalCampaignMutationLease, acquireRunFileLease, isWorkflowRunLeaseLive, readRunRecord, syncFileAndDirectory, workflowRunDir, writeJsonAtomicDurable, writeJsonExclusive } from "./store.js";
 import { goalInvocationRequest } from "./goal-workflow-generated-template.js";
 import { goalRunHasNonKILineage, interruptedGoalSetupOnly } from "./goal-campaign-interrupted-proof.js";
 import { commitGoalRecoveryWinner, readGoalRecoveryWinner } from "./goal-recovery-winner.js";
@@ -280,6 +280,8 @@ export interface GoalCampaignRunPort {
 	wait(goalRunId: string): Promise<GoalCampaignRunOutcome>;
 	/** After restart: the run's outcome, a live run to be observed again, or null when unreadable. */
 	observe(goalRunId: string): Promise<GoalCampaignRunObservation>;
+	/** For a serial run reattached by observation, enforce the same cancellation/deadline as wait. */
+	checkObservedLiveRun?(goalRunId: string): Promise<GoalCampaignRunOutcome | undefined>;
 	/** KB: wait up to ms during an infra-restart backoff (throws GoalCampaignDetachedError when the session ends). */
 	idle?(ms: number): Promise<void>;
 	/** Existing same-ID resume; the host must route permission publication and task reset through the gate before scheduling. */
@@ -1008,6 +1010,88 @@ async function appendJournal(store: GoalCampaignStore, body: GoalCampaignJournal
 }
 
 const claimPath = (store: GoalCampaignStore, index: number, attempt: number) => join(journalDirOf(store), "shards", claimName(index, attempt));
+
+const campaignResumeGates = new WeakMap<object, { cwd: string; runId: string }>();
+export function isGoalCampaignResumeGate(cwd: string, runId: string, gate: object): boolean {
+	const bound = campaignResumeGates.get(gate);
+	return bound?.cwd === resolve(cwd) && bound.runId === runId;
+}
+
+export class GoalCampaignShardCommandError extends Error {}
+
+/** Negative authority only: these records can refuse a general Goal mutation, never authorize one.
+ * The per-run consent can name the exact ID even if launch did not return to the runner. Older
+ * consents lack that field; the journal/ledger and the captured launch + exclusive claim bridge it.
+ * Do not classify by Goal name, definition fingerprint, or shard request alone. */
+export async function assertNotGoalCampaignShard(cwd: string, runId: string): Promise<void> {
+	const piDir = join(resolve(cwd), ".pi");
+	const dirs = async (root: string) => await readdir(root, { withFileTypes: true }).catch(error => {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+		throw error;
+	});
+	const campaignDirs = await dirs(join(piDir, "workflow-campaigns"));
+	const journalEntries: GoalCampaignJournalEntry[] = [];
+	const owners = new Set<string>();
+	for (const table of await dirs(join(piDir, "workflow-campaign-journal"))) {
+		const digest = table.name.slice(6);
+		if (!table.name.startsWith("table-") || !HEX.test(digest)) continue;
+		if (!table.isDirectory()) return refuse("the campaign journal inventory is unreadable");
+		const journal = await readJournal(journalDir(piDir, digest), digest);
+		if (!journal.ok) return refuse("a campaign journal is damaged; cannot rule out campaign ownership");
+		journalEntries.push(...journal.entries);
+		for (const entry of journal.entries) {
+			if (entry.goalRunId === runId && CAMPAIGN_ID.test(entry.campaignId)) owners.add(entry.campaignId);
+		}
+	}
+	if (!campaignDirs.length && !owners.size) return;
+	const run = campaignDirs.length && !owners.size ? await readRunRecord(cwd, runId) : undefined;
+	// Compare the recorded digest, not the contents of the explicit-only command artifact.
+	const launch = run?.launch?.command;
+	const legacyDigest = launch?.state === "captured" ? launch.sha256 : undefined;
+	for (const dirent of campaignDirs) {
+		const id = dirent.name;
+		if (!CAMPAIGN_ID.test(id)) continue;
+		if (!dirent.isDirectory()) return refuse("the campaign inventory is unreadable");
+		if (owners.has(id)) continue;
+		const dir = campaignDir(cwd, id);
+		for (const file of await dirs(join(dir, "runs"))) {
+			if (!/^[1-9][0-9]*(?:\.r[1-9][0-9]*)?\.consent\.json$/u.test(file.name)) continue;
+			const record = await readPrestartMetadata(join(dir, "runs", file.name));
+			if (!record || record.schema !== "goal-campaign-run-consent-v1" || record.campaignId !== id || !count(record.index, 1)) continue;
+			if (record.goalRunId === runId) { owners.add(id); break; }
+			if (record.goalRunId !== undefined || legacyDigest !== sha(`/workflow goal campaign ${id} run ${record.index}`)) continue;
+			const consent = await readConsentRecord(dir, id);
+			const attempt = record.attempt ?? 0;
+			if (!count(attempt) || record.campaignBindingSha256 !== consent.bindingSha256) continue;
+			const claim = await readPrestartMetadata(claimPath(storeFor(dir, consent, []), record.index, attempt));
+			if (claim?.schema === "goal-campaign-shard-claim-v1" && claim.campaignId === id && claim.index === record.index &&
+				claim.tableSha256 === consent.binding.tableSha256 && (claim.attempt ?? 0) === attempt &&
+				!journalEntries.some(entry => entry.campaignId === id && entry.index === record.index &&
+					(entry.attempt ?? 0) === attempt && entry.goalRunId && entry.goalRunId !== runId)) {
+				owners.add(id); break;
+			}
+		}
+	}
+	if (!owners.size) return;
+	// A carried paused run may not yet have its own journal entry in the successor. Follow
+	// committed lineage only, and only when the successor ledger carries the exact same ID.
+	let owner = [...owners].at(-1)!;
+	for (const entry of journalEntries) {
+		if (!owners.has(entry.campaignId)) continue;
+		const successors = entry.type === "retire" && entry.successor ? [entry.successor]
+			: entry.type === "fork" && isForkMarker(entry.fork, entry.campaignId) ? entry.fork.successors : [];
+		for (const id of successors) {
+			const dir = campaignDir(cwd, id);
+			const consent = await readOptionalJson(join(dir, "consent.json"));
+			if (!consent) continue;
+			const successor = await readConsentRecord(dir, id);
+			if (successor.continues !== entry.campaignId || successor.binding.tableSha256 !== entry.tableSha256) continue;
+			const ledger = await readRawLedger(storeFor(dir, successor, []));
+			if (ledger.runs.some(row => row.goalRunId === runId)) { owners.add(id); owner = id; }
+		}
+	}
+	throw new GoalCampaignShardCommandError(`Goal ${runId} is a shard of campaign ${owner}; use /workflow goal campaign resume ${owner} or /workflow goal campaign continue ${owner}.`);
+}
 
 /** IZ-N1: a shard index is started at most once per table, by whichever campaign claims it first (exclusive create). */
 async function claimShard(store: GoalCampaignStore, index: number, now: number, attempt = 0, admissionId?: string): Promise<boolean> {
@@ -1924,7 +2008,7 @@ async function resumeCampaignRun(store: GoalCampaignStore, port: GoalCampaignRun
 	if (!run.goalRunId) return "unavailable";
 	let attempted = false, committed = false;
 	let blocked: "paused" | "cancelled" | undefined;
-	const result = await port.resumeInPlace(run.goalRunId, async (reset) => {
+	const commitReset = async (reset: () => Promise<void>) => {
 		if (attempted) return refuse("campaign resume permission was already checked");
 		attempted = true;
 		await withCampaignControlLease(store, async () => {
@@ -1941,10 +2025,15 @@ async function resumeCampaignRun(store: GoalCampaignStore, port: GoalCampaignRun
 			await reset();
 			committed = true;
 		}, mutation.assertOwner);
-	}).catch(error => {
-		if (attempted && !blocked) throw error;
-		return false;
-	});
+	};
+	campaignResumeGates.set(commitReset, { cwd: resolve(cwdOf(store)), runId: run.goalRunId });
+	const result = await (async () => {
+		try { return await port.resumeInPlace(run.goalRunId!, commitReset); }
+		catch (error) {
+			if (attempted && !blocked) throw error;
+			return false;
+		} finally { campaignResumeGates.delete(commitReset); }
+	})();
 	if (blocked) return blocked;
 	if (committed) return "resumed"; // The Goal may already have settled or been stopped by the time the host returns.
 	if (result || attempted) return refuse("Goal resume did not complete its campaign publication");
@@ -1990,8 +2079,11 @@ async function stepLocked(store: GoalCampaignStore, port: GoalCampaignRunPort, n
 	const run = "index" in decision ? ledger.runs[decision.index - 1]! : undefined;
 	if (decision.kind === "observe" && run) {
 		// Restart (or a lost wait): only the recorded Goal run may be observed; nothing is started again.
-		const outcome = run.goalRunId ? await observeRun(port, run.goalRunId) : null;
-		if (outcome?.status === "running") return { kind: "waiting", index: run.index, until: now() + 250, liveRun: true };
+		let outcome = run.goalRunId ? await observeRun(port, run.goalRunId) : null;
+		if (outcome?.status === "running") {
+			outcome = await port.checkObservedLiveRun?.(run.goalRunId!) ?? outcome;
+			if (outcome.status === "running") return { kind: "waiting", index: run.index, until: now() + 250, liveRun: true };
+		}
 		const latestControl = await store.readControl();
 		const intent = await beginSettlement(store, run, now());
 		delete run.admission;
@@ -3051,11 +3143,11 @@ const runRecordMac = (body: Record<string, unknown>): string => createHmac("sha2
  * one per shard index per campaign, never overwritten. Nothing outside this module can write it. IX-M2: the record is
  * chained to the campaign consent record digest and carries a per-process MAC (module-private key). */
 async function recordCampaignRunConsent(store: GoalCampaignStore, shard: GoalCampaignShard, definitionFingerprint: string,
-	request: string, previewSha256: string, now: number, attempt = 0): Promise<boolean> {
+	request: string, previewSha256: string, now: number, attempt = 0, goalRunId?: string): Promise<boolean> {
 	const body = { schema: "goal-campaign-run-consent-v1", provenance: "campaign-consent", campaignId: store.campaignId,
 		campaignBindingSha256: store.consent.bindingSha256, consentRecordSha256: sha(canonical(store.consent)), index: shard.index,
 		approvalId: shard.approvalId, definitionSha256: shard.definitionSha256, definitionFingerprint, requestSha256: sha(request),
-		previewSha256, confirmedAt: now, ...(attempt ? { attempt } : {}) };
+		previewSha256, confirmedAt: now, ...(attempt ? { attempt } : {}), ...(goalRunId ? { goalRunId } : {}) };
 	const file = join(store.dir, "runs", runConsentName(shard.index, attempt));
 	if (!await writeJsonExclusive(file, { ...body, mac: runRecordMac(body) }, undefined, campaignCommitFence())) return false;
 	await syncFileAndDirectory(file);
@@ -3122,9 +3214,9 @@ function previewMatchesEnvelope(store: GoalCampaignStore, shard: GoalCampaignSha
  */
 export function goalCampaignRunConfirm(store: GoalCampaignStore, shard: GoalCampaignShard, tableId: string,
 	liveBindingSha256: () => Promise<string>, now: () => number = Date.now,
-	signInOf: (models: readonly string[]) => string = goalCampaignSignIn): (preview: object) => Promise<boolean> {
+	signInOf: (models: readonly string[]) => string = goalCampaignSignIn): (preview: object, goalRunId?: string) => Promise<boolean> {
 	let used = false;
-	return async (preview: object): Promise<boolean> => {
+	return async (preview: object, goalRunId?: string): Promise<boolean> => {
 		if (used) return false;
 		used = true;
 		try {
@@ -3135,6 +3227,9 @@ export function goalCampaignRunConfirm(store: GoalCampaignStore, shard: GoalCamp
 			const bytes = await readFile(await insideReal(dirname(store.consent.planPath), shard.definitionPath));
 			if (sha(bytes) !== shard.definitionSha256) return false;
 			const sealed = parseGoalWorkflowSpec(JSON.parse(bytes.toString("utf8")));
+			// Campaigns have no human-review runner action. A human rejection can open a new planner.
+			if (sealed.goal.criteria.some(criterion => criterion.verifier.kind === "human")) return false;
+			if (goalRunId !== undefined && !SAFE_TASK_ID.test(goalRunId)) return false;
 			// IZ (parallel-iy-smoke ROOT-CAUSE): the runtime shows the request the Goal policy is invoked with,
 			// goalInvocationRequest(definition, task) (goal-workflow-runtime.ts goalPolicyRequest), where the task is the shard
 			// request the campaign submits. The expected value is derived through that same function from the SEALED definition.
@@ -3161,7 +3256,7 @@ export function goalCampaignRunConfirm(store: GoalCampaignStore, shard: GoalCamp
 					e.preStart?.index === shard.index && e.preStart.attempt === attempt)) return false;
 				const control = await store.readControl();
 				if (control.pause || control.cancel) return false;
-				return await recordCampaignRunConsent(store, shard, fingerprint, request, sha(canonical(JSON.parse(JSON.stringify(preview)))), now(), attempt);
+				return await recordCampaignRunConsent(store, shard, fingerprint, request, sha(canonical(JSON.parse(JSON.stringify(preview)))), now(), attempt, goalRunId);
 			}, mutation?.store === store ? mutation.assertOwner : undefined);
 		} catch {
 			return false;
@@ -3849,7 +3944,7 @@ async function continueAsUnknownTrial(cwd: string, plan: GoalCampaignPlan, terms
 /** LA (a8 runs 238/249 after the 10:55 reboot): whether a Goal run whose record still says running is ORPHANED: this Pi
  * process did not admit it, no supervisor holds it (no live lease: lock reclaimable, heartbeat stale or its pid gone) and
  * no task of it that is marked running has a live process. Such a run can never finish by itself. Conservative: any doubt
- * (a live or unreadable lease, a live task pid) is NOT orphaned. */
+ * (a local watcher, a live or unreadable lease, a live task pid) is NOT orphaned. */
 export async function goalCampaignRunOrphaned(cwd: string, runId: string, run: { readonly status?: unknown; readonly tasks?: unknown },
 	admittedInThisProcess: boolean): Promise<boolean> {
 	if (run.status !== "running" || admittedInThisProcess) return false;

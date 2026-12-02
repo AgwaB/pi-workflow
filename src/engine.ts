@@ -971,6 +971,7 @@ export async function beginWorkflowGoalHumanReview(
 	signal: AbortSignal,
 ): Promise<{ capability: object; snapshot: Readonly<object> }> {
 	signal.throwIfAborted();
+	await (await import("./goal-campaign.js")).assertNotGoalCampaignShard(cwd, runId);
 	const current = await currentWorkflowGoalHumanReview(cwd, runId, host);
 	const stop = createWorkflowStopSignal(cwd, runId);
 	try {
@@ -1091,6 +1092,7 @@ export async function beginWorkflowGoalProfileException(
 	signal: AbortSignal,
 ): Promise<{ capability: object; options: readonly WorkflowGoalProfileExceptionOption[] }> {
 	signal.throwIfAborted();
+	await (await import("./goal-campaign.js")).assertNotGoalCampaignShard(cwd, runId);
 	const current = await currentWorkflowGoalProfileException(cwd, runId, host);
 	signal.throwIfAborted();
 	const stop = createWorkflowStopSignal(cwd, runId);
@@ -1207,6 +1209,7 @@ export async function submitWorkflowGoalProfileException(
 	try {
 		signal.throwIfAborted();
 		state.stop.signal.throwIfAborted();
+		await (await import("./goal-campaign.js")).assertNotGoalCampaignShard(state.cwd, state.runId);
 		await currentWorkflowGoalProfileException(state.cwd, state.runId, state.host, state);
 		signal.throwIfAborted();
 		state.stop.signal.throwIfAborted();
@@ -1395,6 +1398,7 @@ export async function submitWorkflowGoalHumanReview(
 		try {
 			const reviewSignal = AbortSignal.any([signal, leaseSignal, stop.signal]);
 			reviewSignal.throwIfAborted();
+			await (await import("./goal-campaign.js")).assertNotGoalCampaignShard(cwd, runId);
 			const current = await currentWorkflowGoalHumanReview(cwd, runId, host);
 			reviewSignal.throwIfAborted();
 			assertScheduleLeaseActive(leaseSignal);
@@ -1827,6 +1831,8 @@ async function runLoadedWorkflowSpecInNativeHostScope(
 		: undefined;
 	if (launchCapture) assertValidWorkflowRunLaunchCapture(launchCapture);
 	const runId = options.runId ?? makeRunId();
+	if (options.goalRecovery)
+		await (await import("./goal-campaign.js")).assertNotGoalCampaignShard(cwd, options.goalRecovery.fromRunId);
 	const replayRecovery = options.runId && options.beforeGoalRecoveryPublication ? options.goalRecovery : undefined;
 	const ancestryRootRunId = childCapture?.rootRunId ?? options.parentRunId ?? runId;
 	options.launchSignal?.throwIfAborted();
@@ -2321,6 +2327,10 @@ async function waitForRunWithForegroundSupervisor(
 	);
 	onWaitProgress?.(run);
 
+	// Foreground wait is not observation-only: it calls the scheduler. Keep an
+	// existing campaign run under the campaign runner and its admitted watcher.
+	if (run.goalParticipation !== undefined && hasActiveSchedulerWork(run))
+		await (await import("./goal-campaign.js")).assertNotGoalCampaignShard(cwd, run.runId);
 	while (hasActiveSchedulerWork(run)) {
 		const timeoutMessage = await stillRunningAfterWaitMessage(run, timeout);
 		const scheduled = await awaitWithinWorkflowWaitBoundary(
@@ -4036,9 +4046,13 @@ export async function resumeRun(
 	runIdOrPrefix: string,
 	options: WorkflowScheduleOptions = {},
 	commitReset: (reset: () => Promise<void>) => Promise<void> = reset => reset(),
+	signal?: AbortSignal,
 ): Promise<ResumeRunSummary> {
 	const current = await readRunRecord(cwd, runIdOrPrefix);
 	await assertWorkflowRunNotVoided(cwd, current.runId);
+	const campaign = current.goalParticipation !== undefined ? await import("./goal-campaign.js") : undefined;
+	const campaignResume = campaign?.isGoalCampaignResumeGate(cwd, current.runId, commitReset) === true;
+	if (campaign && !campaignResume) await campaign.assertNotGoalCampaignShard(cwd, current.runId);
 	let childResumeAdmission: PreparedWorkflowGoalChildAdmission | undefined;
 	if (current.goalChild) {
 		if (!options.goalChildRecovery)
@@ -4142,7 +4156,9 @@ export async function resumeRun(
 		const resumePermissions = await assertOrdinaryGoalResume(run, activeCompiledFlow);
 		assertResumeLeaseActive(leaseSignal);
 		// Campaign admission wraps only the permission/reset transaction, not host validation or dispatch.
+		signal?.throwIfAborted();
 		await commitReset(async () => {
+		signal?.throwIfAborted();
 		if (!planned) {
 			await resumeLeaseMutation(cwd, run.runId, leaseSignal, async () => {
 				for (const publish of resumePermissions) publish();
@@ -4240,9 +4256,17 @@ export async function resumeRun(
 			`No failed, interrupted, skipped, or resumable blocked tasks to resume in ${current.runId}`,
 		);
 
-	const scheduled =
-		(await scheduleRun(cwd, current.runId, undefined, options)) ??
-		(await readRunRecord(cwd, current.runId));
+	// Reset is durable. For a campaign resume the original host-bound watcher owns the
+	// handoff even if the first scheduling pass throws before it takes the run lease.
+	if (campaignResume) watchRun(cwd, current.runId, options);
+	let scheduled: WorkflowRunRecord;
+	try {
+		scheduled = (await scheduleRun(cwd, current.runId, undefined, options)) ?? (await readRunRecord(cwd, current.runId));
+	} catch (error) {
+		if (!campaignResume) throw error;
+		await recordSupervisorError(cwd, current.runId, error).catch(() => undefined);
+		scheduled = await readRunRecord(cwd, current.runId).catch(() => updated);
+	}
 	if (shouldWatchRun(scheduled)) watchRun(cwd, scheduled.runId, options);
 	return { run: scheduled, resetTaskIds };
 }
@@ -4301,6 +4325,10 @@ export async function stopWorkflowWatchersForTests(cwds: readonly string[]): Pro
 		if (pending.length === 0) return stopped;
 		await Promise.all(pending);
 	}
+}
+
+export function hasWorkflowRunWatcher(cwd: string, runId: string): boolean {
+	return supervisorTimers.has(`${cwd}\0${runId}`);
 }
 
 export function watchRun(

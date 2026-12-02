@@ -90,7 +90,7 @@ export interface WorkflowGoalPolicyHost {
   readonly runtime: WorkflowGoalEngineRuntime;
   readonly currentRuntime: WorkflowRuntimeDefaults;
   readonly availableModels: readonly WorkflowModelInfo[];
-  readonly confirm: (preview: WorkflowEngineGoalPreview | WorkflowGoalProfileExceptionPreview) => Promise<boolean>;
+  readonly confirm: (preview: WorkflowEngineGoalPreview | WorkflowGoalProfileExceptionPreview, goalRunId?: string) => Promise<boolean>;
 }
 
 export interface WorkflowEngineGoalPreview {
@@ -9296,8 +9296,8 @@ async function prepareWorkflowGoalPolicyRouted(input: PolicyPreparation, routeCe
     let confirmed: boolean;
     if (definition.goal.authority.execution) {
       assertWorkflowGoalExecutionAdmissionQualifiedNow(definition, () => executionQualifiedNow("post"), retireExecutionRoute);
-      confirmed = await boundConfirm.call(initialHost, preview);
-    } else confirmed = await input.host.confirm(preview);
+      confirmed = await boundConfirm.call(initialHost, preview, input.parentRunId);
+    } else confirmed = await input.host.confirm(preview, input.parentRunId);
     await current();
     if (confirmed !== true) { retireExecutionRoute(); return null; }
     await recheck();

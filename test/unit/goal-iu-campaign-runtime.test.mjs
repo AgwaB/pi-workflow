@@ -12,7 +12,7 @@ import { parseGoalWorkflowSpec } from '../../.tmp/unit/goal-workflow-schema.js';
 import { collectWorkflowProfileStageSlots, workflowDefinitionFingerprint } from '../../.tmp/unit/execution-profile.js';
 import { goalInvocationRequest } from '../../.tmp/unit/goal-workflow-generated-template.js';
 import {
-  createGoalCampaign, goalCampaignBinding, goalCampaignRunConsented, goalCampaignBindingNow, goalCampaignOutcomeFromStatus, goalCampaignRunConfirm,
+  assertNotGoalCampaignShard, createGoalCampaign, goalCampaignBinding, GoalCampaignDetachedError, goalCampaignRunConsented, goalCampaignBindingNow, goalCampaignOutcomeFromStatus, goalCampaignRunConfirm,
   goalCampaignShardRequest, openGoalCampaign, readGoalCampaignPlan, runGoalCampaign,
 } from '../../.tmp/unit/goal-campaign.js';
 
@@ -33,7 +33,7 @@ const definitionFor = index => ({ schemaVersion: 1, name: `iu-shard-${index}`,
   authority: { allowedPaths: ['work/run.py', 'work/test.py'], protectedPaths: [], allowedEffects: ['read', 'candidate-write', 'verify'] },
   limits: { requests: 80, generations: 3 } } });
 
-function makePlan() {
+function makePlan(makeDefinition = definitionFor) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'iu-rt-plan-')));
   const table = compileScienceShardTableV1({ tableId: 'iu-rt', profiles, taskIds: ['code-a'], structures: ['S0'], repetitions: 2,
     seed: 11, perRunRequestCeiling: 80, orchestrationReserve: 16, outputTokensByProfile: { 'sonnet-low': 128000 },
@@ -42,7 +42,7 @@ function makePlan() {
   mkdirSync(join(dir, 'shards'));
   const shards = table.shards.map(s => {
     const name = `iu-rt-s${s.index}`, files = {};
-    for (const [k, ext, bytes] of [['goalDefinition', '.json', JSON.stringify(definitionFor(s.index))], ['nativePlan', '.PLAN.json', `plan${s.index}`],
+    for (const [k, ext, bytes] of [['goalDefinition', '.json', JSON.stringify(makeDefinition(s.index))], ['nativePlan', '.PLAN.json', `plan${s.index}`],
       ['oracleTest', '.test.py', `oracle${s.index}`]]) {
       const path = `shards/${name}${ext}`; writeFileSync(join(dir, path), bytes); files[k] = { path, sha256: sha(bytes) };
     }
@@ -254,4 +254,199 @@ test('IU-RT: /workflow goal campaign and a conversation request naming the plan 
     assert.equal(existsSync(join(made.dir, '.pi', 'workflow-campaigns')), false, 'nothing created on Cancel');
     assert.match(notices.join('\n'), /Campaign not started/);
   }
+});
+
+async function realStoppedCampaign(t) {
+  const [{ runWorkflowSpec, stopRun, stopWorkflowWatchersForTests, setDynamicControllerHooksForTests },
+    { installGoalHostSessionIssuer }, { createWorkflowGoalEngineRuntime }] = await Promise.all([
+    import('../../.tmp/unit/engine.js'), import('../../.tmp/unit/goal-host-session.js'),
+    import('../../.tmp/unit/goal-workflow-engine-runtime.js')]);
+  const made = makePlan(), plan = await readGoalCampaignPlan(made.path), dir = cwd();
+  const store = await createGoalCampaign(dir, plan, terms, 1);
+  const handlers = new Map(), issuer = installGoalHostSessionIssuer({ on(name, fn) { handlers.set(name, fn); } });
+  const sessionManager = { getSessionId: () => 'offline-r4', getSessionFile: () => join(dir, 's.jsonl'), getCwd: () => dir };
+  await handlers.get('session_start')({}, { cwd: dir, sessionManager });
+  t.after(async () => {
+    setDynamicControllerHooksForTests();
+    await stopWorkflowWatchersForTests([dir]);
+    await handlers.get('session_shutdown')?.({}, { cwd: dir, sessionManager });
+  });
+  const live = () => goalCampaignBindingNow(plan.planPath, terms);
+  const host = { executionFoundation: 'workflow-engine', runtime: createWorkflowGoalEngineRuntime(issuer),
+    currentRuntime: { model: terms.pin, thinking: 'medium' },
+    availableModels: [{ provider: 'anthropic', id: 'claude-sonnet-5-5', fullId: terms.pin, reasoning: true }],
+    confirm: async () => assert.fail('no ordinary consent') };
+  let id, startError, starts = 0, confirmations = 0;
+  const request = goalCampaignShardRequest(plan.tableId, plan.shards[0]);
+  const spec = join(made.dir, plan.shards[0].definitionPath);
+  const launch = { schema: 'pi-workflow-run-launch-v1', source: { kind: 'slash-command', action: 'run' },
+    requestKind: 'named-workflow', routingMode: 'off', profile: { kind: 'base' },
+    task: { characters: Array.from(request).length, lines: 1 },
+    command: { state: 'captured', text: `/workflow goal campaign ${store.campaignId} run 1` } };
+  const interrupted = () => ({ status: 'interrupted', requests: 0, settledCostMicros: 0 });
+  const port = {
+    currentBindingSha256: live,
+    async start(shard) {
+      ++starts;
+      assert.equal(shard.index, 1);
+      const confirm = goalCampaignRunConfirm(store, shard, plan.tableId, live);
+      host.confirm = async (preview, runId) => { ++confirmations; return await confirm(preview, runId); };
+      setDynamicControllerHooksForTests({ async onSchedulerObservation({ phase, runId }) {
+        if (phase === 'pre-schedule') await stopRun(dir, runId, host);
+        if (phase === 'dag-eligibility') assert.fail('initial run must be stopped before dispatch');
+      } });
+      const run = await runWorkflowSpec(spec, dir, { task: request, launch, goalPolicyHost: host })
+        .catch(error => { startError = error; throw error; });
+      assert.equal(run.status, 'interrupted');
+      return id = run.runId;
+    },
+    wait: async () => interrupted(), observe: async () => interrupted(), resumeInPlace: async () => false,
+  };
+  const result = await runGoalCampaign(store, port);
+  if (startError) throw startError;
+  assert.deepEqual(result, { kind: 'paused' });
+  setDynamicControllerHooksForTests();
+  return { cwd: dir, id, spec, store, port, host, sessionManager, stopRun, setDynamicControllerHooksForTests,
+    counts: () => [starts, confirmations], record: join(dir, '.pi', 'workflows', id, 'run.json') };
+}
+
+test('R4-01/03/04: cancelled real campaign Goal rejects both resume commands, continue, recover and judge without changes', { timeout: 20_000 }, async t => {
+  const f = await realStoppedCampaign(t);
+  const [{ default: extension, workflowGoalCampaignCommand }, { resumeRun }, { claimWorkflowGoalRecovery, planWorkflowGoalRecovery }] = await Promise.all([
+    import('../../.tmp/unit/extension.js'), import('../../.tmp/unit/engine.js'), import('../../.tmp/unit/goal-workflow-recovery.js')]);
+  const commands = new Map(), tools = new Map(), notices = [];
+  const api = { on() {}, registerCommand: (name, command) => commands.set(name, command),
+    registerTool: tool => tools.set(tool.name, tool), getThinkingLevel: () => 'medium' };
+  extension(api);
+  const ctx = { cwd: f.cwd, hasUI: true, mode: 'tui', model: { provider: 'anthropic', id: 'claude-sonnet-5-5' },
+    modelRegistry: { getAvailable: () => [] }, sessionManager: f.sessionManager,
+    ui: { notify: text => notices.push(text), setStatus() {}, setWidget() {}, select: () => assert.fail('no consent or judgment dialog') } };
+  await workflowGoalCampaignCommand(`cancel ${f.store.campaignId}`, ctx, api, { runtime: f.host.runtime });
+  assert.equal((await f.store.readControl()).cancel, true);
+  const before = readFileSync(f.record), expected = new RegExp(`/workflow goal campaign resume ${f.store.campaignId}`);
+  let schedules = 0;
+  f.setDynamicControllerHooksForTests({ onSchedulerObservation() { ++schedules; throw new Error('unexpected scheduler dispatch'); } });
+  const { readdirSync } = await import('node:fs');
+  const root = join(f.cwd, '.pi', 'workflows');
+  const ids = readdirSync(root);
+  for (const action of [`resume ${f.id}`, `goal resume ${f.id}`, `goal recover ${f.id}`, `goal judge ${f.id}`]) {
+    notices.length = 0;
+    await commands.get('workflow').handler(action, ctx);
+    assert.match(notices.join('\n'), expected, action);
+  }
+  const continued = await tools.get('workflow_goal_control').execute('offline', { action: 'continue', goal: f.id }, new AbortController().signal, null, ctx);
+  assert.match(continued.content[0].text, expected);
+  await assert.rejects(resumeRun(f.cwd, f.id.slice(0, -1), { goalPolicyHost: f.host }, reset => reset()), expected);
+  await assert.rejects(claimWorkflowGoalRecovery(f.cwd, f.id), expected);
+  await assert.rejects(planWorkflowGoalRecovery(f.cwd, f.id, () => false), expected);
+  assert.equal(schedules, 0);
+  assert.deepEqual(readFileSync(f.record), before);
+  assert.deepEqual(readdirSync(root), ids);
+  assert.deepEqual(f.counts(), [1, 1]);
+});
+
+test('R4-02: committed reset hands a thrown first schedule to the same admitted watcher', { timeout: 20_000 }, async t => {
+  const f = await realStoppedCampaign(t);
+  const { resumeRun, hasWorkflowRunWatcher } = await import('../../.tmp/unit/engine.js');
+  const { readRunRecord } = await import('../../.tmp/unit/store.js');
+  await f.store.requestControl('resume');
+  let failed = 0, eligible = 0, checks = 0;
+  const retry = Promise.withResolvers();
+  f.setDynamicControllerHooksForTests({ onSchedulerObservation({ phase, runId }) {
+    if (runId !== f.id) return;
+    if (phase === 'schedule-lease' && failed === 0) { ++failed; throw new Error('offline one-shot schedule failure'); }
+    if (phase === 'dag-eligibility' && eligible === 0) {
+      ++eligible; retry.resolve(); throw new Error('offline fixture stops before model dispatch');
+    }
+  } });
+  f.port.resumeInPlace = async (id, gate) => {
+    const { run, resetTaskIds } = await resumeRun(f.cwd, id, { goalPolicyHost: f.host }, gate);
+    assert.equal(run.runId, f.id); assert.ok(resetTaskIds.includes('task-1')); assert.equal(failed, 1);
+    assert.equal(hasWorkflowRunWatcher(f.cwd, id), true);
+    return true;
+  };
+  f.port.wait = async () => { throw new GoalCampaignDetachedError(); };
+  assert.deepEqual(await runGoalCampaign(f.store, f.port), { kind: 'paused' });
+  assert.equal((await f.store.readLedger()).runs[0].goalRunId, f.id);
+  f.port.observe = async id => (await readRunRecord(f.cwd, id)).status === 'running' ? { status: 'running' }
+    : { status: 'unknown', requests: 0, settledCostMicros: 0 };
+  f.port.checkObservedLiveRun = async id => {
+    assert.equal(id, f.id); ++checks;
+    await retry.promise;
+    await f.stopRun(f.cwd, id, f.host);
+    return { status: 'unknown', requests: 0, settledCostMicros: 0 };
+  };
+  assert.deepEqual(await runGoalCampaign(f.store, f.port), { kind: 'stopped', reason: 'unknown' });
+  assert.equal(checks, 1); assert.equal(eligible, 1);
+  assert.equal((await readRunRecord(f.cwd, f.id)).status, 'interrupted');
+  assert.deepEqual(f.counts(), [1, 1]);
+});
+
+test('R4-04: campaign per-shard consent refuses a human criterion before publication', async () => {
+  const human = index => { const spec = definitionFor(index);
+    spec.goal.criteria = [{ id: 'person', verifier: { kind: 'human', producerId: 'human-acceptance-v1', target: 'artifact',
+      subject: { resultSlot: 'result', artifact: 'control' }, config: { condition: { statement: 'Check the fixture result.' } } } }];
+    return spec;
+  };
+  const plan = await readGoalCampaignPlan(makePlan(human).path), store = await createGoalCampaign(cwd(), plan, terms, 1);
+  const { port, calls } = fakeRuntime(store, plan, () => assert.fail('human shard cannot dispatch'));
+  await runGoalCampaign(store, port);
+  assert.deepEqual(calls.confirmed, [false]);
+  assert.equal(existsSync(join(store.dir, 'runs', '1.consent.json')), false);
+});
+
+test('R4-01: exact new run-consent ID is a veto even before the runner can publish its Goal ID', async () => {
+  const plan = await readGoalCampaignPlan(makePlan().path), store = await createGoalCampaign(cwd(), plan, terms, 1);
+  const ledger = await store.readLedger(); ledger.runs[0].status = 'starting'; await store.writeLedger(ledger);
+  const shard = plan.shards[0], def = parseGoalWorkflowSpec(definitionFor(1));
+  const confirm = goalCampaignRunConfirm(store, shard, plan.tableId, () => goalCampaignBindingNow(plan.planPath, terms));
+  const id = 'workflow_r4_not_yet_linked';
+  // Stand in for the ordinary engine record; nothing in the ledger/journal names this ID yet.
+  const runDir = join(store.dir, '../../workflows', id); mkdirSync(runDir, { recursive: true });
+  writeFileSync(join(runDir, 'run.json'), JSON.stringify({ schemaVersion: 1, runId: id, tasks: [] }));
+  assert.equal(await confirm(envelope(def, runtimeRequest(def, plan.tableId, shard)), id), true);
+  assert.equal((await store.readLedger()).runs[0].goalRunId, undefined);
+  await assert.rejects(assertNotGoalCampaignShard(join(store.dir, '../../..'), id), new RegExp(`shard of campaign ${store.campaignId}`));
+});
+
+test('R4-01: legacy consent without run ID is found through journal and then through pre-publication claim', async t => {
+  const f = await realStoppedCampaign(t);
+  const engine = await import('../../.tmp/unit/engine.js');
+  const { readdirSync, unlinkSync } = await import('node:fs');
+  const consentFile = join(f.store.dir, 'runs', '1.consent.json');
+  const consent = JSON.parse(readFileSync(consentFile, 'utf8'));
+  assert.equal(consent.goalRunId, f.id);
+  delete consent.goalRunId;
+  writeFileSync(consentFile, JSON.stringify(consent));
+  const expected = new RegExp(`shard of campaign ${f.store.campaignId}`);
+  await assert.rejects(assertNotGoalCampaignShard(f.cwd, f.id), expected);
+  const entries = join(f.cwd, '.pi', 'workflow-campaign-journal', `table-${f.store.consent.binding.tableSha256}`, 'entries');
+  // Keep the contiguous claim prefix only; simulate loss of the ID publication before the runner could record it.
+  const files = readdirSync(entries).sort();
+  const firstId = files.findIndex(file => JSON.parse(readFileSync(join(entries, file), 'utf8')).goalRunId === f.id);
+  assert.ok(firstId > 0);
+  for (const file of files.slice(firstId)) unlinkSync(join(entries, file));
+  await assert.rejects(assertNotGoalCampaignShard(f.cwd, f.id), expected);
+
+  // Same sealed definition and raw task are not identity. A separately admitted run is not a shard.
+  const { readCompiledWorkflow } = await import('../../.tmp/unit/store.js');
+  const compiled = await readCompiledWorkflow(f.cwd, f.id);
+  const standalone = { ...f.host, confirm: async () => true };
+  f.setDynamicControllerHooksForTests({ async onSchedulerObservation({ phase, runId }) {
+    if (phase === 'pre-schedule') await f.stopRun(f.cwd, runId, standalone);
+  } });
+  const ordinary = await engine.runWorkflowSpec(f.spec, f.cwd, { task: compiled.task, goalPolicyHost: standalone });
+  assert.equal(ordinary.status, 'interrupted');
+  await assertNotGoalCampaignShard(f.cwd, ordinary.runId);
+  let dispatched = 0;
+  f.setDynamicControllerHooksForTests({ onSchedulerObservation({ phase, runId }) {
+    if (phase === 'dag-eligibility' && runId === ordinary.runId) {
+      ++dispatched; throw new Error('offline independent resume reached dispatch boundary');
+    }
+  } });
+  // Errors past entry to the scheduler may be reconciled into status. Admission to that boundary is what matters.
+  await engine.resumeRun(f.cwd, ordinary.runId, { goalPolicyHost: standalone }).catch(error => {
+    assert.match(String(error), /offline independent resume/);
+  });
+  assert.equal(dispatched, 1);
 });

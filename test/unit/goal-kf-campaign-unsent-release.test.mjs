@@ -18,7 +18,23 @@ const { parseGoalWorkflowSpec } = await import(U + 'goal-workflow-schema.js');
 const { collectWorkflowProfileStageSlots, workflowDefinitionFingerprint } = await import(U + 'execution-profile.js');
 const { goalInvocationRequest } = await import(U + 'goal-workflow-generated-template.js');
 const { goalResumeBlocker } = await import(U + 'goal-workflow-commands.js');
-const { setRunLeaseTestHooksForTests } = await import(U + 'store.js');
+const { acquireRunFileLease, setRunLeaseTestHooksForTests } = await import(U + 'store.js');
+
+// Simulate an old Pi whose ordinary recovery predates the campaign-shard veto.
+// Keep exercising the shared on-disk lease and winner CAS, not a production bypass.
+const legacyClaimSource = `async (unit, cwd, id) => {
+  const { acquireRunFileLease } = await import(unit + 'store.js');
+  const { commitGoalRecoveryWinner } = await import(unit + 'goal-recovery-winner.js');
+  const { assertGoalCampaignInterruptionNotReleased } = await import(unit + 'goal-campaign.js');
+  const lease = await acquireRunFileLease(cwd, id, 'goal-recovery', 0);
+  if (!lease) throw new Error('legacy fixture: recovery lease busy');
+  return { ...lease, assertCanPublish: async successorRunId => {
+    await lease.assertOwner();
+    await assertGoalCampaignInterruptionNotReleased(cwd, id);
+    if (successorRunId) await commitGoalRecoveryWinner(cwd, id, { kind: 'ordinary', successorRunId }, lease.assertOwner);
+  } };
+}`;
+const legacyClaim = new Function(`return (${legacyClaimSource});`)();
 const sha = b => createHash('sha256').update(b).digest('hex');
 import { rmSync } from 'node:fs';
 const SLOTS = ['goal.$planner', 'goal.$worker', 'goal.$verifier', 'goal.$synthesis', 'goal.$judge'];
@@ -333,7 +349,9 @@ test('KI-R3-02: ordinary recovery and KI share the original lease; published KI 
   const f = await staleResult(t);
   const { claimWorkflowGoalRecovery, planWorkflowGoalRecovery } = await import(U + 'goal-workflow-recovery.js');
   const terms = f.nextTerms(await f.check());
-  const ordinary = await claimWorkflowGoalRecovery(f.cwd, f.id);
+  await assert.rejects(claimWorkflowGoalRecovery(f.cwd, f.id), /is a shard of campaign/);
+  const ordinary = await acquireRunFileLease(f.cwd, f.id, 'goal-recovery', 0);
+  assert.ok(ordinary, 'model an older Pi holding the original recovery lease');
   try { await assert.rejects(f.release(terms), /ordinary Goal recovery is in progress/); }
   finally { await ordinary.release(); }
   assert.equal(f.journal().some(e => e.type === 'table-stop-release'), false);
@@ -513,13 +531,12 @@ test('R2-03: actual CLI cancels a release with no intent and does not prompt for
 
 for (const kiStale of [true, false]) test(`R2-04: ${kiStale ? 'KI' : 'ordinary'} loses after its final winner-link check`, { timeout: 15000 }, async t => {
   const f = await staleResult(t, { n: 1 });
-  const { claimWorkflowGoalRecovery } = await import(U + 'goal-workflow-recovery.js');
   const { runWorkflowSpec, setDynamicControllerHooksForTests } = await import(U + 'engine.js');
   const terms = f.nextTerms(await f.check());
   const spec = join(f.cwd, 'offline.json');
   writeFileSync(spec, JSON.stringify({ schemaVersion: 1, name: 'offline', artifactGraph: { stages: [{ id: 'main', type: 'single', prompt: 'Never call a model' }] } }));
   const ordinary = async () => {
-    const claim = await claimWorkflowGoalRecovery(f.cwd, f.id);
+    const claim = await legacyClaim(U, f.cwd, f.id);
     try {
       return await runWorkflowSpec(spec, f.cwd, { task: 'offline', launchSignal: claim.signal,
         beforeGoalRecoveryPublication: claim.assertCanPublish });
@@ -588,12 +605,12 @@ test('REV-03: reclaimed ordinary recovery cannot publish run.json after KI wins'
   // heartbeat stopped at the test hook without interrupting any other process.
   const script = `
     const [unit, cwd, id, spec] = process.argv.slice(1);
-    const { claimWorkflowGoalRecovery } = await import(unit + 'goal-workflow-recovery.js');
+    const legacyClaim = (${legacyClaimSource});
     const { runWorkflowSpec, setDynamicControllerHooksForTests } = await import(unit + 'engine.js');
     const { setRunLeaseTestHooksForTests } = await import(unit + 'store.js');
     globalThis.fetch = () => { throw new Error('network forbidden'); };
     const continueLaunch = new Promise(r => process.once('message', r));
-    const claim = await claimWorkflowGoalRecovery(cwd, id);
+    const claim = await legacyClaim(unit, cwd, id);
     let held = false;
     setDynamicControllerHooksForTests({ onSchedulerObservation() { throw new Error('unexpected scheduler dispatch'); } });
     setRunLeaseTestHooksForTests({ onBeforeHeartbeat({ name, initial }) {

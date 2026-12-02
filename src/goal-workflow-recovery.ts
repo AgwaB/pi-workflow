@@ -146,7 +146,9 @@ export async function claimWorkflowGoalRecovery(cwd: string, runId: string): Pro
 		const assertCanPublish = async (successorRunId?: string) => {
 			await lease.assertOwner();
 			await assertWorkflowRunNotVoided(cwd, runId);
-			await (await import("./goal-campaign.js")).assertGoalCampaignInterruptionNotReleased(cwd, runId);
+			const campaign = await import("./goal-campaign.js");
+			await campaign.assertGoalCampaignInterruptionNotReleased(cwd, runId);
+			await campaign.assertNotGoalCampaignShard(cwd, runId);
 			if (await sourceIdentity() !== original) throw new Error(`Goal recovery source ${runId} changed; review recovery again`);
 			const winner = await readGoalRecoveryWinner(cwd, runId);
 			if (winner?.kind === "ordinary" && winner.successorRunId !== reservedRunId)
@@ -430,7 +432,9 @@ export async function planWorkflowGoalRecovery(cwd: string, runIdOrPrefix: strin
 	isLive: (runId: string) => boolean): Promise<WorkflowGoalRecoveryLaunch> {
 	const run = await readRunRecord(cwd, runIdOrPrefix);
 	await assertWorkflowRunNotVoided(cwd, run.runId);
-	await (await import("./goal-campaign.js")).assertGoalCampaignInterruptionNotReleased(cwd, run.runId);
+	const campaign = await import("./goal-campaign.js");
+	await campaign.assertGoalCampaignInterruptionNotReleased(cwd, run.runId);
+	await campaign.assertNotGoalCampaignShard(cwd, run.runId);
 	if (run.parentRunId || run.goalChild)
 		throw new Error("Goal recovery applies to a root Goal run; recover its root run instead");
 	if (!run.goalParticipation) throw new Error(`Run ${run.runId} is not an ordinary Goal run`);

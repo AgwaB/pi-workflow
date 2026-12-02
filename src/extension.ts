@@ -45,6 +45,7 @@ import {
 	refreshRun,
 	resumeRun,
 	hasLiveWorkflowGoalAdmission,
+	hasWorkflowRunWatcher,
 	pauseWorkflowGoalGracefully,
 	resumeSupervisors,
 	beginWorkflowGoalHumanReview,
@@ -869,6 +870,7 @@ function registerGoalConversationTools(
 						return toolText(`The user chose to keep the Goal ${label} running.`, { runId: target.runId });
 					return toolText(await controlWorkflowGoal(pause ? "pause" : "cancel", target, ctx, pi, goalProduct, operationSignal), { runId: target.runId });
 				}
+				await (await import("./goal-campaign.js")).assertNotGoalCampaignShard(ctx.cwd, target.runId);
 				const commands = await import("./goal-workflow-commands.js");
 				const blocker = hasLiveWorkflowGoalAdmission(ctx.cwd, target.runId)
 					? await commands.goalResumeBlocker(ctx.cwd, target).catch(() => "its state could not be checked")
@@ -4420,7 +4422,7 @@ interface GoalConsentOptions {
 	/** Pending tool consent is revoked when its call or originating session is cancelled. */
 	signal?: AbortSignal;
 	/** IU: a campaign shard's one-use confirm (goal-campaign.ts goalCampaignRunConfirm); never set outside a campaign run. */
-	campaignConfirm?: (preview: object) => Promise<boolean>;
+	campaignConfirm?: (preview: object, goalRunId?: string) => Promise<boolean>;
 }
 
 let goalConsentPreviewObserver: ((preview: object) => void) | undefined;
@@ -5149,9 +5151,9 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 	};
 	const outcomeOf = async (runId: string) => {
 		const { run, tasks } = await commands.resolveOrdinaryWorkflowGoal(ctx.cwd, runId, true);
-		// LA (a8 runs 238/249, reboot): a run still marked running that this process did not admit, with no live supervisor and
-		// no live task process, can never finish: UNKNOWN (orphaned), bounded below (KQ ledger bound) -> unknown-trial under K.
-		if (run.status === "running") return await campaign.goalCampaignRunOrphaned(ctx.cwd, runId, run, goalCampaignRunIds.has(`${ctx.cwd}\0${runId}`))
+		// A historical launch ID is not liveness. Only a currently installed watcher, live
+		// supervisor lease or live task can keep an otherwise orphaned run in flight.
+		if (run.status === "running") return await campaign.goalCampaignRunOrphaned(ctx.cwd, runId, run, hasWorkflowRunWatcher(ctx.cwd, runId))
 			? { status: "unknown" as const, requests: null, settledCostMicros: null, orphaned: true as const } : { status: "running" as const };
 		// JV-C5: a blocked (host-work UNKNOWN) run is still UNKNOWN, but its cost is bounded: known orchestration + known paid
 		// frames + the worst case of its unknown frames (goal-paid-unknown evidence). Unreadable -> null (unknown cost, stops).
@@ -5207,13 +5209,30 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 	const runnerController = new AbortController();
 	const runSignal = AbortSignal.any([signal, runnerController.signal]);
 	// JD (F2): a run still marked running long after the plan's worst time per run (a stuck supervisor) is cancelled and is
-	// UNKNOWN to the campaign, instead of waiting forever. Three times the worst estimate, at least one hour; none without an estimate.
+	// UNKNOWN to the campaign, instead of waiting forever. Three times the worst estimate, at least one hour.
 	const deadlineMs = await (async () => {
 		try {
 			const plan = await campaign.readGoalCampaignPlan(store.consent.planPath);
-			return plan.cost && plan.runs > 0 ? Math.max(3_600_000, Math.ceil(3 * plan.cost.worstHours * 3_600_000 / plan.runs)) : null;
-		} catch { return null; }
+			return plan.cost && plan.runs > 0 ? Math.max(3_600_000, Math.ceil(3 * plan.cost.worstHours * 3_600_000 / plan.runs)) : 3_600_000;
+		} catch { return 3_600_000; }
 	})();
+	const liveWaits = new Map<string, { since: number; cancelAttempted: boolean }>();
+	const checkLiveRun = async (record: WorkflowRunRecord) => {
+		const runId = record.runId;
+		let wait = liveWaits.get(runId);
+		if (!wait) { wait = { since: Date.now(), cancelAttempted: false }; liveWaits.set(runId, wait); }
+		if (!wait.cancelAttempted && (await store.readControl()).cancel) {
+			wait.cancelAttempted = true;
+			await controlWorkflowGoal("cancel", record, ctx, api, goalProduct, runSignal).catch(() => {
+				emit(ctx, `Campaign cancellation recorded, but stop for Goal ${runId} is unconfirmed; check Goal status.`, "warning");
+			});
+		} else if (Date.now() - wait.since > deadlineMs) {
+			emit(ctx, `Campaign ${store.campaignId}: run ${runId} is still running after ${Math.round(deadlineMs / 60_000)} min; ` +
+				"Pi cancels it and the campaign stops as UNKNOWN.", "warning");
+			await controlWorkflowGoal("cancel", record, ctx, api, goalProduct, runSignal).catch(() => undefined);
+			return { status: "unknown" as const, requests: null, settledCostMicros: null };
+		}
+	};
 	const port: import("./goal-campaign.js").GoalCampaignRunPort = {
 		currentBindingSha256: live,
 		async start(shard) {
@@ -5253,8 +5272,6 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 			// completion tracking does (watchWorkflowFeedback: refreshRun until the run is no longer running). It never schedules:
 			// a scheduling pass without the Goal host (waitForRun) blocks every pending Goal task as goal_host_resume_required.
 			let readFailures = 0;
-			let cancelAttempted = false;
-			const startedAt = Date.now();
 			const pause = async () => {
 				try { await waitForWorkflowFeedbackRetry(workflowFeedbackPollMs, runSignal); }
 				catch (error) { if (runSignal.aborted) throw new campaign.GoalCampaignDetachedError(); throw error; }
@@ -5270,25 +5287,19 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 					await pause();
 					continue;
 				}
-				if (record.status !== "running") {
-					const outcome = await boundedOutcomeOf(runId);
-					if (outcome?.status !== "running") return outcome ?? { status: "unknown", requests: null, settledCostMicros: null };
-				} else if (!cancelAttempted && (await store.readControl()).cancel) {
-					cancelAttempted = true;
-					await controlWorkflowGoal("cancel", record, ctx, api, goalProduct, runSignal).catch(() => {
-						emit(ctx, `Campaign cancellation recorded, but stop for Goal ${runId} is unconfirmed; check Goal status.`, "warning");
-					});
-				} else if (deadlineMs !== null && Date.now() - startedAt > deadlineMs) {
-					emit(ctx, `Campaign ${store.campaignId}: run ${runId} is still running after ${Math.round(deadlineMs / 60_000)} min ` +
-						"(3x the plan's worst time per run); Pi cancels it and the campaign stops as UNKNOWN.", "warning");
-					await controlWorkflowGoal("cancel", record, ctx, api, goalProduct, runSignal).catch(() => undefined);
-					return { status: "unknown", requests: null, settledCostMicros: null };
-				}
+				const outcome = await boundedOutcomeOf(runId);
+				if (outcome?.status !== "running") return outcome ?? { status: "unknown", requests: null, settledCostMicros: null };
+				const deadline = await checkLiveRun(record);
+				if (deadline) return deadline;
 				await pause();
 			}
 		},
 		// A confirmed live run keeps its existing claim; only an orphaned or unreadable run follows UNKNOWN handling.
 		observe: boundedOutcomeOf,
+		async checkObservedLiveRun(runId) {
+			const record = await readRunRecord(ctx.cwd, runId);
+			if (record.status === "running") return await checkLiveRun(record);
+		},
 		// KB (v3): an infra-restart backoff waits here; the Pi session ending detaches the campaign (held paused, wait kept).
 		async idle(ms) {
 			try { await waitForWorkflowFeedbackRetry(ms, runSignal); }
@@ -5489,10 +5500,7 @@ async function controlWorkflowGoal(
 		operationSignal.throwIfAborted();
 		if (action === "resume") {
 			updated = (await resumeRun(ctx.cwd, run.runId, { dynamicUi: dynamicUiFromContext(ctx), goalPolicyHost: host },
-				reset => {
-					operationSignal.throwIfAborted();
-					return commitReset ? commitReset(reset) : reset();
-				})).run;
+				commitReset, operationSignal)).run;
 		} else {
 			// pause stops after the model requests in flight finish (their usage
 			// stays known, so the run can resume); cancel stops at once.
@@ -5512,7 +5520,7 @@ async function controlWorkflowGoal(
 			finally { pausing?.release(); }
 		}
 	} catch (error) {
-		if (action !== "resume") throw error;
+		if (action !== "resume" || error instanceof (await import("./goal-campaign.js")).GoalCampaignShardCommandError) throw error;
 		// A stopped run that cannot resume is continued as a new run.
 		const stopped = await readRunRecord(ctx.cwd, run.runId).catch(() => undefined);
 		const message = error instanceof Error ? error.message : String(error);
