@@ -40,7 +40,7 @@ bash tools/pilot/goal-pi-codetools.sh
 /workflow goal campaign SHARD-PLAN.json --stop-line 30
 ```
 
-동의 화면에서 확인할 것(`~/goal-code-pilot-01/CONSENT-PREVIEW.md`와 같은 내용 + 실제 pin/sign-in):
+Pi 세션의 현재 모델이 캠페인 `pin`(launch facts)으로 봉인되므로 캠페인 동안 `/model`을 바꾸지 않는다(바꾸면 다음 run 확인이 drift로 거절된다). 동의 화면에서 확인할 것(`~/goal-code-pilot-01/CONSENT-PREVIEW.md`와 같은 내용 + 실제 pin/sign-in):
 - 제목 `Run this code-tools campaign (paid, qualified binding)`, `Table code-pilot-07h-01; 2 serial trials; 80 Root requests per trial`.
 - `Estimated worst case $197.677524 … up to $98.838762 per run`, Stop line `$30.00`.
 - `code-python-07h / S0 / anthropic/claude-sonnet-5-5 (high), deadline 3600000 ms`, `solver 30/31`, 턴당 600초, 슬롯당 25초.
