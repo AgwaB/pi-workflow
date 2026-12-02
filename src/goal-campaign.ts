@@ -433,7 +433,10 @@ async function readGoalCampaignCodeToolsPlan(path: string, root: string, raw: Re
 		const manifest = parseCodeToolsManifest(manifestFile.bytes, task.candidateManifestSha256);
 		const nativePlan = parseGoalCampaignNativePlan(goalWorkflowInput(native.bytes.toString("utf8")));
 		qualifyCodeToolsNativePlan(nativePlan, authority, compiled, manifest);
-		if (nativePlan.declaration.campaign.inputPaths.some(p => !definition.goal.authority.allowedPaths.includes(p)))
+		// Inputs may be W (allowedPaths) or read-only R (referencePaths), as the execution plan's W/R scope check allows.
+		// The large candidate tree must be R: writable scope is observed byte-for-byte and is bounded by the Goal JSON limit.
+		const admittedInputs = new Set([...definition.goal.authority.allowedPaths, ...(definition.goal.authority.referencePaths ?? [])]);
+		if (nativePlan.declaration.campaign.inputPaths.some(p => !admittedInputs.has(p)))
 			return refuse("code-tools native input outside admitted scope");
 		const price = codeToolsPrice(compiled, compiled.structure, host);
 		tableWorstMicros += price.runWorstMicros; maxRunWorstMicros = Math.max(maxRunWorstMicros, price.runWorstMicros);

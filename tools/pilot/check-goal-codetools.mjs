@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { CODE_TOOLS_QUALIFIED_ANTHROPIC, verifyCodeToolsQualificationDocument } from '../../.tmp/unit/goal-execution-code-tools-contract.js';
 import { computeGoalProviderExtensionPin } from '../../.tmp/unit/goal-provider-extension.js';
 import { INITIAL_SDK_CONFIG_PATH, INITIAL_SDK_NODE, INITIAL_SDK_PACKAGE, initialSdkLaneConfigured } from '../../.tmp/unit/goal-initial-sdk-source.js';
+import { observeGoalWorkspaceOrigin, observeGoalWorkspaceReferences } from '../../.tmp/unit/goal-workspace-host.js';
 
 const root = realpathSync(fileURLToPath(new URL('../../', import.meta.url)));
 const workspace = process.argv[2];
@@ -39,6 +40,20 @@ try {
   add(initialSdkLaneConfigured() && launch.ctHost && launch.ctCli && realpathSync(process.execPath) === realpathSync(INITIAL_SDK_NODE),
     'CT Pi host (unbundled dist/cli.js) and child cli (dist/bundle/cli.js) from the initial SDK config; same Node', INITIAL_SDK_PACKAGE);
 } catch (e) { add(false, 'CT Pi host', e?.message); }
+if (workspace) try {
+  // The same read-only pre-consent scope observation the Goal runtime performs for every shard (W bytes + R digests).
+  const plan = JSON.parse(readFileSync(join(workspace, 'SHARD-PLAN.json'), 'utf8'));
+  const controlRoots = existsSync(join(workspace, '.pi')) ? [join(workspace, '.pi')] : [];
+  const repository = existsSync(join(workspace, '.git')) ? 'git' : 'nonGit';
+  for (const shard of plan.shards) {
+    const authority = JSON.parse(readFileSync(join(workspace, shard.goalDefinition.path), 'utf8')).goal.authority;
+    const request = { originRoot: workspace, repository, scope: [...authority.allowedPaths].sort(),
+      referencePaths: [...(authority.referencePaths ?? [])].sort(), protectedPaths: [...authority.protectedPaths].sort(), controlRoots };
+    await observeGoalWorkspaceOrigin(request);
+    await observeGoalWorkspaceReferences(request);
+  }
+  add(true, 'pre-consent Goal scope observation passes for every shard (W/R as the runtime observes them)', `${plan.shards.length} shards`);
+} catch (e) { add(false, 'pre-consent Goal scope observation', e?.message); }
 try {
   const s = lstatSync(join(process.env.HOME, '.docker/run/docker.sock'));
   add(s.isSocket() && existsSync('/opt/homebrew/bin/docker'), 'local Docker CLI and socket present (pinned image checked by the rehearsal)');

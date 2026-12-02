@@ -159,7 +159,9 @@ export function buildPilot() {
         criteria: [{ id: 'shard-integrity', verifier: { kind: 'deterministic', producerId: 'command-exit-v1', target: 'candidate',
           subject: { resultSlot: 'result', artifact: 'control' }, config: { argv: ['/usr/bin/python3', testPath], timeoutMs: 60000 } } }],
         limits: { requests: PER_RUN_CEILING, generations: 3 },
-        authority: { allowedPaths: inputPaths, protectedPaths: [],
+        // W = the kit files plus packet/schema/manifest (the policy requires these admitted as W); R = the 90-file candidate tree
+        // (read-only references). Writable scope is observed byte-for-byte before consent and is bounded by the Goal JSON limit (256 KiB).
+        authority: { allowedPaths: inputPaths.slice(0, 6), referencePaths: inputPaths.slice(6), protectedPaths: [],
           allowedEffects: ['read', 'candidate-write', 'verify', 'workflow-create', 'execute-offline', 'request-benchmark'],
           execution: { profile: 'campaign-python-v1', imageId: CODE_TOOLS_IMAGE_ID, planPath, runnerPath: 'work/run.py', offlineTestPath: testPath,
             paidApproval: 'required', limits: LIMITS_AUTHORITY, requestPlan } } } };

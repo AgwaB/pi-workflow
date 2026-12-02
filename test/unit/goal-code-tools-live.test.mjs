@@ -322,9 +322,12 @@ test('real 07h pilot shard: live runner custody -> scoring bridge collection (fa
     { requestLimit: 80, requestsUsed: 0, generationsUsed: 0, generationLimit: 3, goalHeadroomRequests: 16, plannedGenerations: 1 });
   assert.equal(plan.planSha256, shard.planSha256);
   assert.equal(Buffer.byteLength(plan.frames[0].prompt.text), plan.frames[0].prompt.bytes);
-  const inputs = definition.goal.authority.allowedPaths;
+  const writes = definition.goal.authority.allowedPaths, reads = definition.goal.authority.referencePaths ?? [], inputs = [...writes, ...reads];
+  assert.deepEqual(writes.map(p => p.split('/')[0]), ['work', 'work', 'work', '07h', '07h', '07h']);
+  assert.equal(writes.some(p => p.startsWith('07h/candidate/')), false);
+  assert.equal(reads.filter(p => p.startsWith('07h/candidate/')).length, 90);
   const capture = await captureGoalExecutionInputs({ root: join(ws, 'capture'), owner: {}, ownerId: 'pilot-run', epoch: 0, operationId: 'paid-op',
-    expectedCandidateHash: 'b'.repeat(64), profileHash: 'c'.repeat(64), writePaths: inputs, readPaths: [],
+    expectedCandidateHash: 'b'.repeat(64), profileHash: 'c'.repeat(64), writePaths: writes, readPaths: reads,
     files: inputs.map(path => ({ path, bytes: readFileSync(join(ws, path)), mode: 0o644 })), assertSourceCurrent: () => {}, maxBytes: 8 * 1024 * 1024,
     requestPlan: plan, codeToolsHost: { definitionHash: goalHash(definition), imageId: CODE_TOOLS_IMAGE_ID, spec: decl.host } });
   const runDir = join(ws, '.pi', 'workflows', 'pilot-run'); await mkdir(runDir, { recursive: true, mode: 0o700 }); await chmod(runDir, 0o700);
