@@ -5029,7 +5029,7 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 		}
 		const starting = approvedStarting.length ? ` Already approved shard(s) ${approvedStarting.join(", ")} had no Goal run ID at the time of the request; they may still start or dispatch${sub === "cancel" ? " before the runner can stop them" : ""}.` : "";
 		const pending = unconfirmed.length ? ` Could not confirm stop for ${unconfirmed.join(", ")}; check Goal status.` : "";
-		emit(ctx, sub === "pause" ? `Campaign ${store.campaignId} pauses: no further run approvals${going.length ? `; ${going.length} run(s) in flight can finish` : ""}.${starting}`
+		emit(ctx, sub === "pause" ? `Campaign ${store.campaignId} pauses: ${approvedStarting.length ? "no further run approvals" : "no next run starts"}${going.length ? `; ${going.length} run${going.length === 1 ? "" : "s"} going finish${going.length === 1 ? "es" : ""} first (each limited by its own request ceiling)` : ""}.${starting}`
 			: `Cancellation recorded for campaign ${store.campaignId}; no further run approvals.${releaseHeld ? " The recorded restart release stays on hold; no successor can start from it." : ""}${starting}${pending}`,
 			unconfirmed.length || approvedStarting.length ? "warning" : "info");
 		return;

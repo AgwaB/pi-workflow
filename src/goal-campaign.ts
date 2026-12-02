@@ -2207,7 +2207,9 @@ function storeFor(dir: string, consent: GoalCampaignConsentRecord, shards: reado
 					// original release (and its table-wide hold), but veto publication.
 					releaseHeld = !!release;
 				}
-				const ledger = await store.readLedger();
+				// The runner can be between its ledger rename and updating its in-memory
+				// digest. This snapshot is for reporting, not execution authority.
+				const ledger = await readRawLedger(store);
 				const going = ledger.runs.flatMap(run => run.status === "running" && run.goalRunId ? [run.goalRunId] : []);
 				const approvedStarting: number[] = [];
 				for (const run of ledger.runs) {

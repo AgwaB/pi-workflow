@@ -463,7 +463,7 @@ for (const kiStale of [true, false]) test(`R2-04: ${kiStale ? 'KI' : 'ordinary'}
     } finally { await claim.release(); }
   };
   const paused = Promise.withResolvers(), proceed = Promise.withResolvers();
-  const winnerFile = join(f.dir, 'goal-recovery-winner.json');
+  const winnerFile = join(f.cwd, '.pi', 'workflow-goal-recovery-winners', `${f.id}.json`);
   const workflows = join(f.cwd, '.pi', 'workflows');
   let dispatches = 0, first = true;
   setDynamicControllerHooksForTests({ onSchedulerObservation({ phase }) {

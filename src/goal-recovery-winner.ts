@@ -1,11 +1,16 @@
-import { join } from "node:path";
-import { readJson, syncFileAndDirectory, workflowRunDir, writeJsonExclusive } from "./store.js";
+import { dirname, join, resolve } from "node:path";
+import { readJson, syncFileAndDirectory, writeJsonExclusive } from "./store.js";
 
 export type GoalRecoveryWinner =
 	| { readonly kind: "ordinary"; readonly successorRunId: string }
 	| { readonly kind: "campaign"; readonly campaignId: string; readonly stopSeq: number };
 
-const winnerPath = (cwd: string, runId: string) => join(workflowRunDir(cwd, runId), "goal-recovery-winner.json");
+function winnerPath(cwd: string, runId: string): string {
+	if (!/^[a-zA-Z0-9_-]+$/u.test(runId)) throw new Error("Invalid Goal recovery source ID");
+	// Keep arbitration artifacts (including staging temps) out of the original's
+	// strictly enumerated execution evidence and of the workflow run inventory.
+	return join(resolve(cwd), ".pi", "workflow-goal-recovery-winners", `${runId}.json`);
+}
 
 export async function readGoalRecoveryWinner(cwd: string, runId: string): Promise<GoalRecoveryWinner | undefined> {
 	const saved = await readJson<Record<string, unknown> | null>(winnerPath(cwd, runId));
@@ -32,4 +37,5 @@ export async function commitGoalRecoveryWinner(cwd: string, runId: string, choos
 		// The owning campaign can replay an interrupted publication of the same release.
 	}
 	await syncFileAndDirectory(path);
+	await syncFileAndDirectory(dirname(path));
 }

@@ -59,7 +59,9 @@ test("IH-3 consent layout: plain sections in order, facts once, technical detail
   assert.equal(view.match(/smoke-gk/g).length, 1, "title once");
   // IJ: real planned count (CP smoke = 2) with the ceiling; the line wraps at width 160, so compare flattened
   assert.ok(main.replace(/\s+/g, " ").includes("Models • work: anthropic/claude-opus-5-5, thinking medium • paid trials (smoke test, not scientific): " +
-    "anthropic/claude-haiku-5-5, thinking low; up to 2048 output tokens each; 2 planned (up to 15 if the model needs more) Limits"), main);
+    "anthropic/claude-haiku-5-5, thinking low; up to 2048 output tokens each; 2 planned (up to 15 if the model needs more)"), main);
+  // The host may add a sign-in identity/status line in Models; Limits still
+  // follows Models, but its adjacency to the paid-trial bullet is not fixed.
   assert.match(main, /^  Limits\n    • up to 15 model requests in total \(the model sees how many remain\)\n    • up to 3 tries\n    • estimated paid-trial cost at most \$31\.86 \(worst case: every allowed request at full size; an estimate, not a cap\)\n    • no overall cost limit for the work model$/m);
   assert.match(main, /^  Safety\n    • runs in a pinned container with no network, no host shell and no credentials; only copied inputs\n    • your files stay unchanged \(results in a copy\)$/m);
   assert.match(main, /Once started it keeps working without asking again, paid trials included, until the checks pass or a limit is reached\. Anything outside what is listed here\s+is refused, not asked\. Pause or cancel any time\./);
