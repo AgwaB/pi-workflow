@@ -1180,7 +1180,12 @@ export async function assertGoalCampaignInterruptionNotReleased(cwd: string, run
 		if (!journal.ok) return refuse("a campaign journal is damaged; cannot rule out an interrupted restart");
 		const release = journal.entries.find(e => e.goalRunId === runId && interruptedRelease(journal.entries, e));
 		if (!release) continue;
-		const commit = journal.entries.find(e => e.type === "retire" && e.seq > release.seq && e.campaignId === release.campaignId && e.publicationSha256);
+		const sourceDir = campaignDir(cwd, release.campaignId);
+		const source = storeFor(sourceDir, await readConsentRecord(sourceDir, release.campaignId), []);
+		const intent = await readContinuationIntent(source);
+		const commit = intent?.kind === "KB" && intent.causeSeq === release.seq && intent.causeSha256 === sha(canonical(release))
+			? journal.entries.find(e => e.type === "retire" && e.seq > release.seq && e.campaignId === release.campaignId
+				&& e.successor === intent.consent.campaignId && e.publicationSha256 === sha(canonical(intent))) : undefined;
 		if (commit?.successor) {
 			await syncFileAndDirectory(journalEntryPath(join(root, table.name), commit.seq));
 			return refuse(`Goal run ${runId} was released for a campaign restart; resume campaign successor ${commit.successor} with /workflow goal campaign resume ${commit.successor}`);
@@ -3530,42 +3535,42 @@ export async function continueGoalCampaignAfterTableStop(cwd: string, plan: Goal
 			|| binding.costSha256 !== b.costSha256 || binding.preStartRelease !== undefined || binding.restartReleaseStopSeq !== undefined))
 			return refuse("an interrupted release must bind this stop and keep the sealed v4 rules, estimate and stop line");
 		const publish = async () => {
-		const successor = `campaign-${plan.tableId}-${bindingSha256.slice(0, 12)}`;
-		await assertNewContinuationId(cwd, successor, previous);
-		const rule = binding.infraRestart!, cap = interrupted ? interruptedRestartCap(rule) : rule.perCampaign;
-		if (check.plan.priorRestarts >= rule.perShard) return refuse(`run ${check.plan.index} already had ${check.plan.priorRestarts} restarts; the new rule allows ${rule.perShard}`);
-		const view = goalCampaignTableViewOf(true, (await readJournal(journalDirOf(previous), binding.tableSha256)).entries, 0);
-		if (view.restarts >= cap && !check.plan.alreadyReleased) return refuse("the table's restart cap is used up");
-		if (!check.plan.alreadyReleased) {
-			if (binding.partition && !await reserveTableSlot(previous, "restart", cap, check.plan.goalRunId))
-				return refuse("the table's restart cap is used up");
-			const from = previous.consent.binding.infraRestart ?? null;
-			const amendment = await recordReleaseAmendment(previous, check.plan.stopSeq, from, rule, note, now);
-			await appendJournal(previous, { type: "table-stop-release", campaignId: check.plan.stopCampaignId, index: check.plan.index,
-				goalRunId: check.plan.goalRunId, settledCostMicros: rule.chargeMicros, notBefore: now + (rule.backoffMs?.[check.plan.priorRestarts] ?? 0),
-				stopSeq: check.plan.stopSeq, amendmentSeq: amendment.seq, amendmentSha256: sha(canonical(amendment)) }, now,
-				(entries) => {
-					if (entries.some(e => e.type === "table-stop-release" && e.stopSeq === check.plan.stopSeq)) return true;
-					const active = tableStops(entries, !!binding.partition, !!interrupted).active;
-					if (pendingSettlements(entries).length || pendingPublications(entries).length || active.length !== 1
-						|| !active.some(s => s.seq === check.plan.stopSeq || s.stopSeq === check.plan.stopSeq)
-						|| goalCampaignTableViewOf(true, entries, 0).restarts >= cap)
-						return refuse("the table stop, restart quota or settlement/publication fence changed; retry the release");
-					return false;
-				});
-		}
-		const recorded = await readJournal(journalDirOf(previous), binding.tableSha256);
-		const entry = recorded.entries.find((e) => e.type === "table-stop-release" && e.stopSeq === check.plan.stopSeq);
-		const amendment = entry && recorded.entries[entry.amendmentSeq!];
-		if (!recorded.ok || !entry || reclassifies(entry) || (interrupted && !interruptedRelease(recorded.entries, entry))
-			|| entry.goalRunId !== check.plan.goalRunId || entry.settledCostMicros !== rule.chargeMicros
-			|| !amendment || entry.amendmentSha256 !== sha(canonical(amendment)) || canonical(amendment.toRule) !== canonical(rule)
-			|| entry.notBefore !== entry.at + (rule.backoffMs?.[check.plan.priorRestarts] ?? 0))
-			return refuse("the recorded table-stop release differs from the consent");
-		const releaseAt = entry.at;
-		return await createLocked(cwd, plan, terms, now, previous, { goalRunId: check.plan.goalRunId, index: check.plan.index, at: releaseAt,
-			chargedMicros: rule.chargeMicros, notBefore: entry.notBefore, ...(interrupted ? { interruptedBeforePaid: true as const } : {}),
-			...(check.plan.clearedTamperVerdict ? { clearedTamperVerdict: true as const } : {}) }, undefined, undefined, { kind: "KB", cause: entry });
+			const release = check.plan, { index, priorRestarts } = release;
+			const successor = `campaign-${plan.tableId}-${bindingSha256.slice(0, 12)}`;
+			await assertNewContinuationId(cwd, successor, previous);
+			const rule = binding.infraRestart!, cap = interrupted ? interruptedRestartCap(rule) : rule.perCampaign;
+			if (priorRestarts >= rule.perShard) return refuse(`run ${index} already had ${priorRestarts} restarts; the new rule allows ${rule.perShard}`);
+			const view = goalCampaignTableViewOf(true, (await readJournal(journalDirOf(previous), binding.tableSha256)).entries, 0);
+			if (view.restarts >= cap && !release.alreadyReleased) return refuse("the table's restart cap is used up");
+			const ordinalAt = (entries: readonly GoalCampaignJournalEntry[], before: number) => restartHistory(entries, index, before).length;
+			if (!release.alreadyReleased) {
+				if (binding.partition && !await reserveTableSlot(previous, "restart", cap, release.goalRunId))
+					return refuse("the table's restart cap is used up");
+				const amendment = await recordReleaseAmendment(previous, release.stopSeq, b.infraRestart ?? null, rule, note, now);
+				await appendJournal(previous, { type: "table-stop-release", campaignId: release.stopCampaignId, index,
+					goalRunId: release.goalRunId, settledCostMicros: rule.chargeMicros, notBefore: now + (rule.backoffMs?.[priorRestarts] ?? 0),
+					stopSeq: release.stopSeq, amendmentSeq: amendment.seq, amendmentSha256: sha(canonical(amendment)) }, now,
+					(entries) => {
+						if (entries.some(e => e.type === "table-stop-release" && e.stopSeq === release.stopSeq)) return true;
+						const active = tableStops(entries, !!binding.partition, !!interrupted).active;
+						if (pendingSettlements(entries).length || pendingPublications(entries).length || active.length !== 1
+							|| !active.some(s => s.seq === release.stopSeq || s.stopSeq === release.stopSeq)
+							|| ordinalAt(entries, entries.length) !== priorRestarts || goalCampaignTableViewOf(true, entries, 0).restarts >= cap)
+							return refuse("the table stop, restart quota or settlement/publication fence changed; retry the release");
+						return false;
+					});
+			}
+			const recorded = await readJournal(journalDirOf(previous), binding.tableSha256);
+			const entry = recorded.entries.find((e) => e.type === "table-stop-release" && e.stopSeq === release.stopSeq);
+			const amendment = entry && recorded.entries[entry.amendmentSeq!];
+			if (!recorded.ok || !entry || reclassifies(entry) || (interrupted && !interruptedRelease(recorded.entries, entry))
+				|| entry.goalRunId !== release.goalRunId || entry.settledCostMicros !== rule.chargeMicros
+				|| !amendment || entry.amendmentSha256 !== sha(canonical(amendment)) || canonical(amendment.toRule) !== canonical(rule)
+				|| ordinalAt(recorded.entries, entry.seq) !== priorRestarts || entry.notBefore !== entry.at + (rule.backoffMs?.[priorRestarts] ?? 0))
+				return refuse("the recorded table-stop release differs from the consent");
+			return await createLocked(cwd, plan, terms, now, previous, { goalRunId: release.goalRunId, index, at: entry.at,
+				chargedMicros: rule.chargeMicros, notBefore: entry.notBefore, ...(interrupted ? { interruptedBeforePaid: true as const } : {}),
+				...(release.clearedTamperVerdict ? { clearedTamperVerdict: true as const } : {}) }, undefined, undefined, { kind: "KB", cause: entry });
 		};
 		if (!interrupted || check.plan.alreadyReleased) return await publish();
 		// Ordinary recovery holds this same lease through its launch. Recheck the
