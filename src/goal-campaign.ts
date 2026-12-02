@@ -33,6 +33,7 @@ import { verifyScienceShardTable, type ScienceShardTable } from "./goal-executio
 import { GOAL_CONSENT_CANCEL, GOAL_CONSENT_CHANGE, GOAL_CONSENT_RUN, formatCostCap, wrapGoalConsentText } from "./goal-consent-summary.js";
 import { acquireGoalCampaignMutationLease, acquireRunFileLease, isWorkflowRunLeaseLive, readRunRecord, syncFileAndDirectory, workflowRunDir, writeJsonAtomicDurable, writeJsonExclusive } from "./store.js";
 import { goalInvocationRequest } from "./goal-workflow-generated-template.js";
+import { goalAdmissionPreviewRunId } from "./goal-admission-preview-identity.js";
 import { goalRunHasNonKILineage, interruptedGoalSetupOnly } from "./goal-campaign-interrupted-proof.js";
 import { commitGoalRecoveryWinner, readGoalRecoveryWinner } from "./goal-recovery-winner.js";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -1032,18 +1033,18 @@ export async function assertNotGoalCampaignShard(cwd: string, runId: string): Pr
 	const campaignDirs = await dirs(join(piDir, "workflow-campaigns"));
 	const journalEntries: GoalCampaignJournalEntry[] = [];
 	const owners = new Set<string>();
+	let damagedJournal = false;
 	for (const table of await dirs(join(piDir, "workflow-campaign-journal"))) {
 		const digest = table.name.slice(6);
 		if (!table.name.startsWith("table-") || !HEX.test(digest)) continue;
-		if (!table.isDirectory()) return refuse("the campaign journal inventory is unreadable");
+		if (!table.isDirectory()) { damagedJournal = true; continue; }
 		const journal = await readJournal(journalDir(piDir, digest), digest);
-		if (!journal.ok) return refuse("a campaign journal is damaged; cannot rule out campaign ownership");
+		damagedJournal ||= !journal.ok;
 		journalEntries.push(...journal.entries);
 		for (const entry of journal.entries) {
 			if (entry.goalRunId === runId && CAMPAIGN_ID.test(entry.campaignId)) owners.add(entry.campaignId);
 		}
 	}
-	if (!campaignDirs.length && !owners.size) return;
 	const run = campaignDirs.length && !owners.size ? await readRunRecord(cwd, runId) : undefined;
 	// Compare the recorded digest, not the contents of the explicit-only command artifact.
 	const launch = run?.launch?.command;
@@ -1072,7 +1073,13 @@ export async function assertNotGoalCampaignShard(cwd: string, runId: string): Pr
 			}
 		}
 	}
-	if (!owners.size) return;
+	if (!owners.size) {
+		// As with KI, positive ordinary recovery/child lineage can ignore unrelated
+		// damage. It does not override an exact match in the verified prefix or consent.
+		if (damagedJournal && !await goalRunHasNonKILineage(cwd, runId))
+			return refuse("a campaign journal is damaged; cannot rule out campaign ownership");
+		return;
+	}
 	// A carried paused run may not yet have its own journal entry in the successor. Follow
 	// committed lineage only, and only when the successor ledger carries the exact same ID.
 	let owner = [...owners].at(-1)!;
@@ -3214,9 +3221,9 @@ function previewMatchesEnvelope(store: GoalCampaignStore, shard: GoalCampaignSha
  */
 export function goalCampaignRunConfirm(store: GoalCampaignStore, shard: GoalCampaignShard, tableId: string,
 	liveBindingSha256: () => Promise<string>, now: () => number = Date.now,
-	signInOf: (models: readonly string[]) => string = goalCampaignSignIn): (preview: object, goalRunId?: string) => Promise<boolean> {
+	signInOf: (models: readonly string[]) => string = goalCampaignSignIn): (preview: object) => Promise<boolean> {
 	let used = false;
-	return async (preview: object, goalRunId?: string): Promise<boolean> => {
+	return async (preview: object): Promise<boolean> => {
 		if (used) return false;
 		used = true;
 		try {
@@ -3224,6 +3231,7 @@ export function goalCampaignRunConfirm(store: GoalCampaignStore, shard: GoalCamp
 			await assertPartitionForkCommitted(store);
 			const view = preview as { request?: unknown; definition?: unknown };
 			if (!isRecord(preview)) return false;
+			const goalRunId = goalAdmissionPreviewRunId(preview);
 			const bytes = await readFile(await insideReal(dirname(store.consent.planPath), shard.definitionPath));
 			if (sha(bytes) !== shard.definitionSha256) return false;
 			const sealed = parseGoalWorkflowSpec(JSON.parse(bytes.toString("utf8")));

@@ -11,6 +11,7 @@ import { compileScienceShardTableV1 } from '../../.tmp/unit/goal-execution-scien
 import { parseGoalWorkflowSpec } from '../../.tmp/unit/goal-workflow-schema.js';
 import { collectWorkflowProfileStageSlots, workflowDefinitionFingerprint } from '../../.tmp/unit/execution-profile.js';
 import { goalInvocationRequest } from '../../.tmp/unit/goal-workflow-generated-template.js';
+import { bindGoalAdmissionPreviewRunId } from '../../.tmp/unit/goal-admission-preview-identity.js';
 import {
   assertNotGoalCampaignShard, createGoalCampaign, goalCampaignBinding, GoalCampaignDetachedError, goalCampaignRunConsented, goalCampaignBindingNow, goalCampaignOutcomeFromStatus, goalCampaignRunConfirm,
   goalCampaignShardRequest, openGoalCampaign, readGoalCampaignPlan, runGoalCampaign,
@@ -290,7 +291,7 @@ async function realStoppedCampaign(t) {
       ++starts;
       assert.equal(shard.index, 1);
       const confirm = goalCampaignRunConfirm(store, shard, plan.tableId, live);
-      host.confirm = async (preview, runId) => { ++confirmations; return await confirm(preview, runId); };
+      host.confirm = async preview => { ++confirmations; return await confirm(preview); };
       setDynamicControllerHooksForTests({ async onSchedulerObservation({ phase, runId }) {
         if (phase === 'pre-schedule') await stopRun(dir, runId, host);
         if (phase === 'dag-eligibility') assert.fail('initial run must be stopped before dispatch');
@@ -404,7 +405,9 @@ test('R4-01: exact new run-consent ID is a veto even before the runner can publi
   // Stand in for the ordinary engine record; nothing in the ledger/journal names this ID yet.
   const runDir = join(store.dir, '../../workflows', id); mkdirSync(runDir, { recursive: true });
   writeFileSync(join(runDir, 'run.json'), JSON.stringify({ schemaVersion: 1, runId: id, tasks: [] }));
-  assert.equal(await confirm(envelope(def, runtimeRequest(def, plan.tableId, shard)), id), true);
+  const preview = envelope(def, runtimeRequest(def, plan.tableId, shard));
+  bindGoalAdmissionPreviewRunId(preview, id);
+  assert.equal(await confirm(preview), true);
   assert.equal((await store.readLedger()).runs[0].goalRunId, undefined);
   await assert.rejects(assertNotGoalCampaignShard(join(store.dir, '../../..'), id), new RegExp(`shard of campaign ${store.campaignId}`));
 });

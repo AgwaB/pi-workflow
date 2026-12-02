@@ -4422,7 +4422,7 @@ interface GoalConsentOptions {
 	/** Pending tool consent is revoked when its call or originating session is cancelled. */
 	signal?: AbortSignal;
 	/** IU: a campaign shard's one-use confirm (goal-campaign.ts goalCampaignRunConfirm); never set outside a campaign run. */
-	campaignConfirm?: (preview: object, goalRunId?: string) => Promise<boolean>;
+	campaignConfirm?: (preview: object) => Promise<boolean>;
 }
 
 let goalConsentPreviewObserver: ((preview: object) => void) | undefined;

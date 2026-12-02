@@ -69,6 +69,7 @@ import type { CompiledTask, CompiledWorkflow, WorkflowCapturedExecutionProfile }
 import type { WorkflowModelInfo, WorkflowRuntimeDefaults } from "./workflow-runtime.js";
 import type { GoalProfileRuntimePatch, GoalProfileScope, WorkflowGoalProfileConfiguration } from "./goal-types.js";
 import type { WorkflowProfileRole } from "./types.js";
+import { bindGoalAdmissionPreviewRunId } from "./goal-admission-preview-identity.js";
 
 /** A criterion judged by a user-authored, sandboxed command's exit code. */
 export function isGoalCommandCriterion(criterion: GoalWorkflowSpec["goal"]["criteria"][number]): boolean {
@@ -90,7 +91,7 @@ export interface WorkflowGoalPolicyHost {
   readonly runtime: WorkflowGoalEngineRuntime;
   readonly currentRuntime: WorkflowRuntimeDefaults;
   readonly availableModels: readonly WorkflowModelInfo[];
-  readonly confirm: (preview: WorkflowEngineGoalPreview | WorkflowGoalProfileExceptionPreview, goalRunId?: string) => Promise<boolean>;
+  readonly confirm: (preview: WorkflowEngineGoalPreview | WorkflowGoalProfileExceptionPreview) => Promise<boolean>;
 }
 
 export interface WorkflowEngineGoalPreview {
@@ -9277,6 +9278,7 @@ async function prepareWorkflowGoalPolicyRouted(input: PolicyPreparation, routeCe
       generationLimit: goalGenerationLimit(definition),
       ...(recovery ? { recovery: goalRecoveryPreview(recovery, requestCap ?? null, goalGenerationLimit(definition)) } : {}),
     });
+    bindGoalAdmissionPreviewRunId(preview, input.parentRunId);
     const recheck = async () => {
       for (const check of sourceChecks) await check();
       await current();
@@ -9296,8 +9298,8 @@ async function prepareWorkflowGoalPolicyRouted(input: PolicyPreparation, routeCe
     let confirmed: boolean;
     if (definition.goal.authority.execution) {
       assertWorkflowGoalExecutionAdmissionQualifiedNow(definition, () => executionQualifiedNow("post"), retireExecutionRoute);
-      confirmed = await boundConfirm.call(initialHost, preview, input.parentRunId);
-    } else confirmed = await input.host.confirm(preview, input.parentRunId);
+      confirmed = await boundConfirm.call(initialHost, preview);
+    } else confirmed = await input.host.confirm(preview);
     await current();
     if (confirmed !== true) { retireExecutionRoute(); return null; }
     await recheck();
