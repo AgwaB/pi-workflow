@@ -1,0 +1,124 @@
+{
+  "summary": "BLOCKED. 원 지적 10건의 재현 조건은 교정됐다. 특히 일반 승계의 마지막 retire append만 실패한 경우에는 자식 실행 전에 retire를 한 번만 보완하며, 정상적으로 유지되는 recovery lease 아래에서는 KI와 일반 복구가 같은 원본을 중복 실행하지 않는다. 다만 KI의 최종 재검사 중 원본 캠페인에 접수된 cancel이 후속자에게 전달되지 않아, 취소 완료 안내 뒤 새 유료 run이 시작될 수 있다. 배포 전 이 경계를 막아야 한다. 별도로 일반 승계가 retire append보다 한 쓰기 앞에서 중단되면 부모와 자식 모두 진행할 수 없다.",
+  "changedFiles": [],
+  "verification": {
+    "status": "지정 소스와 고정 입력을 읽기 전용으로 정적 검토했다. 명령·테스트·장애 주입은 실행하지 않았다.",
+    "evidence": [
+      "저장소의 .git/HEAD와 refs/heads/master에서 HEAD 8834a24를 확인했다. 986줄 diff, 원 지적 5개 문서, 변경된 생산자·판독기·회귀 테스트를 대조했다.",
+      "R7-01은 일반 승계의 쓰기 순서, source mutation lease, retire append의 재시도 조건, child의 verify·resume·step 경로를 추적했다. 추가 테스트는 같은 자식을 두 번 열어 retire 1건, 동일 Goal의 재개 1회, 정산 1회를 단언한다.",
+      "KI는 실제 extension의 ordinary recover가 claim부터 launch와 완료 표식까지 lease를 잡는지, KI가 같은 원본의 lease 안에서 다시 관측��는지, release와 retire 사이에 중단돼도 ordinary recover를 거절하는지 대조했다. 캠페인 cancel은 이 lease와 별개 경로임도 확인했다.",
+      "parent-tests.txt 기준으로 격리 build는 exit 0, 관련 테스트는 495건 중 488 pass / 0 fail / 7 skip이다. 완료 실측의 봉인 scorer capture-check는 identityAndRecords OK, recoveryPending 0, ledger reconciled로 보고됐다. 이는 해당 캡처의 호환성 근거이며 모든 승계 중단점의 검사는 아니다.",
+      "전체 테스트의 4722 pass / 2 fail 및 두 실패가 기준선에서도 재현된다는 내용은 제공 보고다. 독립 실행 결과로 취급하지 않았다."
+    ]
+  },
+  "blockers": [
+    "REV-01 (major, spend-risk): KI release 전 원본에 성공적으로 기록된 cancel을 후속자가 무시하고 새 유료 run을 시작할 수 있다."
+  ],
+  "limitations": [
+    "SHA256SUMS는 읽었으나 해시는 독립 재계산하지 않았다. 실측 작업 폴더에는 접근하지 않았다.",
+    "아래 시나리오는 소스의 쓰기 순서와 진입점에 근거한다. 완료된 실측에서 해당 결함이 발생했다는 판정이 아니다.",
+    "정상 journal 형식을 일괄 거부하는 변경은 찾지 못했다. 이미 구버전에서 retire 없이 자식이 진행했거나 고아 디렉터리에 출처 불명의 임시 파일이 남은 경우까지 자동 복구된다는 뜻은 아니다."
+  ],
+  "details": {
+    "verdict": "BLOCKED",
+    "resolved": [
+      {
+        "id": "R3-05",
+        "resolved": true,
+        "note": "KB/KF의 계획, release append 재시도, 기록 재사용, reopen이 같은 shard의 infra-failed와 비-K release를 restartHistory로 센다. KS 다음 KF를 두 번째 backoff인 300초로 기록하고 독립 reopen하는 회귀가 있다."
+      },
+      {
+        "id": "R7-01",
+        "resolved": true,
+        "note": "원 반례처럼 부모의 superseded 원장까지 있고 retire만 없으면, 부모 표식·자식 초기 원장·paused run의 claim과 consent를 대조한 후 부모 잠금 아래 retire를 보완한다. 경쟁 복구는 journal을 다시 읽으며 자식 활동이 먼저 있으면 거절한다. 한 단계 앞선 중단은 REV-02다."
+      },
+      {
+        "id": "KI-R3-01",
+        "resolved": true,
+        "note": "무관한 workflow_* 디렉터리가 생성됐지만 run.json이 아직 없으면 proof가 false가 아닌 retry다. 이월한 KI restart의 검증·resume·step은 이를 tampered로 영속화하지 않는다. 실제 recovery successor를 찾으면 여전히 거절한다."
+      },
+      {
+        "id": "KI-R3-02",
+        "resolved": true,
+        "note": "정상 lease 및 프로세스 종료 후 재시도에서는 양방향이 막힌다. ordinary가 먼저면 KI가 lease 또는 successor 증명에서 거절되고, KI release가 먼저면 retire 전에도 ordinary claim·plan이 거절된다. 살아 있던 lease 소유권 자체가 회수되는 별도 경계는 REV-03이다."
+      },
+      {
+        "id": "KI-R4-01",
+        "resolved": true,
+        "note": "주석은 SDK가 관측한 PID가 남을 수 있다고만 설명한다. PID 부재를 허용하는 회귀가 있고, live handle·launch token·terminal mirror 검사는 완화되지 않았다."
+      },
+      {
+        "id": "KS-INVENTORY-NAMESPACE",
+        "resolved": true,
+        "note": "router와 판독기가 동일한 예약 이름을 쓰며, symlink와 물리 경로를 검사한 뒤 정확히 auto-router-runs만 제외한다. 별도 미게시 workflow 디렉터리는 여전히 증명을 막는다."
+      },
+      {
+        "id": "KS-VOID-TEMP",
+        "resolved": true,
+        "note": "새 marker의 staging은 고아 run 밖 workflows 루트에서 하고, 두 lease의 소유권을 확인한 뒤 exclusive link한다. 링크 전후 프로세스 종료 회귀가 있으며 고아 내부의 미확인 sidecar는 허용하지 않는다."
+      },
+      {
+        "id": "KS-RETRY-TARGET",
+        "resolved": true,
+        "note": "ID 없는 원본 UNKNOWN도 campaign·index·attempt·stopSeq·선행 void로 자기 release A를 찾는다. 이후 형제의 stop B가 생긴 회귀에서 A만 게시하고 자식의 새 시작은 B가 차단한다."
+      },
+      {
+        "id": "A1-OWNER-PROVENANCE",
+        "resolved": true,
+        "note": "같은 PID인데 active 집합에 없다는 사실만으로 회수하지 않는다. 즉시 로컬 회수에는 해제 실패 때 저장한 경로와 발급 토큰의 일치가 필요하며, 미등록 구형·신형 토큰 모두에 대한 회귀가 있다."
+      },
+      {
+        "id": "KS-CONSENT-NEXT-RUN",
+        "resolved": true,
+        "note": "Run을 선택하면 캠페인이 즉시 계속되고 다른 shard가 먼저 시작될 수 있다고 명시한다. 회귀는 문구뿐 아니라 backoff 동안 실제 step이 선택하는 다음 index도 검사한다."
+      }
+    ],
+    "findings": [
+      {
+        "id": "REV-01",
+        "severity": "major",
+        "consequence": "spend-risk",
+        "fileLine": "src/goal-campaign.ts:2153-2157, 3221-3248, 3541-3587; src/extension.ts:5016-5032, 5370-5378",
+        "scenario": "KI 승인 후 owner가 원본 recovery lease 안에서 마지막 observe를 수행하는 동안, 다른 Pi에서 아직 퇴역하지 않은 원본 캠페인에 cancel을 보낸다. requestControl은 mutation lease를 기다리지 않고 cancel을 기록하고 CLI는 취소 완료를 알린다. interruptedReleaseCheck의 cancel 판독은 이미 끝났다. 그 뒤 publish의 release CAS는 stop·quota·settlement는 다시 보지만 control은 보지 않는다.",
+        "impact": "추가 장애나 두 번째 Run 승인 없이 release와 retire가 커밋된다. 새 자식은 running 및 live consent 상태이고 부모의 cancel을 상속하지 않는다. 다른 pending shard가 있으면 backoff 중에도 그 유료 run을 시작할 수 있다. 이미 승인돼 진행 중이던 run을 마무리하는 경우와 다르다.",
+        "minimalFix": "cancel과 승계에 공통 순서 결정을 두어 release 전에 접수한 취소는 release를 막고, 승계가 먼저 확정된 경우에는 취소를 successor에 적용하거나 원본 취소가 적용되지 않았음을 명시하라. observe 직후 control을 한 번 더 읽는 것만으로는 읽기와 commit 사이의 경쟁이 남는다.",
+        "regressionTest": "실제 KI 승인 경로의 lease 내부 마지막 observe를 멈추고, 독립 store에서 원본 cancel 완료를 기다린 다음 observe를 풀어라. cancel이 먼저인 경우 release·새 start가 모두 0이어야 한다. 반대 순서에서도 원본만 취소하고 성공으로 안내한 뒤 자식이 계속 시작하지 않는지 확인하라."
+      },
+      {
+        "id": "REV-02",
+        "severity": "major",
+        "consequence": "halt-only",
+        "fileLine": "src/goal-campaign.ts:889-895, 2268-2280, 2426-2434, 2505-2525",
+        "scenario": "일반 v1 승계가 자식 consent·ledger와 부모 retired.json을 쓴 직후, 부모 ledger를 superseded로 바꾸는 rename이 한 번 실패한다. 부모는 표식 때문에 영구 퇴역한 것으로 읽히고 stopWith도 원장을 바꾸지 않는다. 자식의 새 보완 경로는 부모가 이미 stopped/superseded이고 updatedAt도 consentedAt과 같아야만 동작한다.",
+        "impact": "공간을 확보하고 재시도해도 부모는 자식을 가리키고 자식은 retirement evidence differs로 거절된다. 일반 v1에는 재생할 continuation intent가 없다. R7 테스트가 실패시키는 마지막 journal link보다 정확히 한 쓰기 앞에서, 정상 기록만으로 그 worker가 멈춘다.",
+        "minimalFix": "새 일반 승계에도 부모 변경 전 digest와 정확한 자식 초기 상태를 담은 내구적 intent를 두고 부모 원장 변경부터 멱등 재생하라. 기존 v1을 보완할 때도 표식 하나로 퇴역시키지 말고 부모의 허용된 이전 상태·claim·자식 초기 상태를 잠금 아래 대조하라.",
+        "regressionTest": "R7 fixture에서 retire append 대신 부모 superseded ledger rename을 실패시켜라. 재시작 후 같은 승계만 완결되고 retire 1건이 모든 자식 활동보다 앞서며 같은 run을 한 번만 정산하는지, 다른 successor·변경된 원장으로는 복구되지 않는지 확인하라."
+      },
+      {
+        "id": "REV-03",
+        "severity": "minor",
+        "consequence": "spend-risk",
+        "fileLine": "src/goal-workflow-recovery.ts:123-133; src/extension.ts:5599-5618; src/store.ts:60-62, 1476-1484, 1883-1898; src/goal-campaign.ts:3577-3587",
+        "scenario": "ordinary recover가 계획 검사를 마쳤으나 successor 게시 전 프로세스가 장기간 정지한다. 다른 프로세스에서는 lock 생성 후 7일 초과이고 heartbeat도 30초 넘게 오래되면 살아 있는 PID의 lease도 회수할 수 있다. KI가 회수해 release한 뒤 첫 프로세스가 돌아와도, ordinary claim이 호출자에게 준 것은 release 함수뿐이다. launchSignal에는 그 lease의 signal이나 소유권 검사가 없다.",
+        "impact": "오래된 ordinary 승인과 KI 승인이 모두 진행될 수 있다. 통상적인 동시 승인이나 죽은 프로세스의 재시작만으로는 발생하지 않으며, 장기간 정지했던 원래 프로세스가 다시 진행해야 해서 minor다.",
+        "minimalFix": "ordinary launch에 recovery lease의 abort 신호를 연결하고 successor 최초 게시 전에 원본 lease 소유권과 KI veto를 확인하라. KI 쪽도 장시간 publish의 입구뿐 아니라 release 게시 경계에서 소유권을 확인하라.",
+        "regressionTest": "가짜 시간과 두 프로세스로 ordinary 계획 완료 후 최초 게시 전 lease를 회수하고 KI를 커밋하라. 이전 ordinary 작업을 재개해도 새 workflow와 유료 요청이 생기지 않아야 한다."
+      },
+      {
+        "id": "REV-04",
+        "severity": "minor",
+        "consequence": "halt-only",
+        "fileLine": "src/goal-campaign.ts:1169-1184; src/goal-workflow-recovery.ts:123-132, 358-365; src/goal-campaign-interrupted-proof.ts:107-111",
+        "scenario": "새 ordinary recovery 검사는 프로젝트의 모든 table journal을 읽으며, 무관한 표 한 개의 체인이 손상돼도 현재 Goal의 recovery를 거절한다. 예를 들어 현재 원본 자체에 goalRecovery가 있으면 KI 대상이 될 수 없지만, 이 경우에도 전체 스캔이 먼저 실행된다.",
+        "impact": "손상된 표가 안전하게 멈추는 데 그치지 않고, 같은 프로젝트의 별도 정상 Goal도 복구할 수 없게 된다. 표 밖의 비용을 잘못 허용하는 문제는 아니다.",
+        "minimalFix": "KI 대상이 될 수 없음을 원본의 불변 기록으로 증명할 수 있는 경우에는 전체 스캔을 생략하라. KI 가능성이 있는 원본에서는 판독 불능을 계속 거절해야 한다.",
+        "regressionTest": "무관한 손상 표와, 그 자체가 recovery successor인 별도의 복구 가능 Goal을 준비하라. 후자는 복구 가능하고 실제 KI 가능 원본은 불명확한 기록에서 계속 거절되는지 확인하라."
+      }
+    ],
+    "notReviewed": [
+      "실측 작업 폴더의 원본 파일, 개별 시행·답·provider 청구",
+      "테스트 재실행, 배포, 실제 세 Pi를 사용한 장애 주입",
+      "외부 채점기 산식과 전체 엔진의 변경 범위 밖 경로에 대한 전수 감사"
+    ]
+  }
+}
