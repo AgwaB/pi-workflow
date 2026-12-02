@@ -316,7 +316,19 @@ export async function runGoalCommandVerifier(input: {
 				const hash = createHash("sha256");
 				let bytes = 0,
 					cursor: string | undefined;
-				for (;;) {
+				if (input.workspace.readReferenceBytes) {
+					// Whole-artifact host read (the paged reader re-observes the origin per 4 KiB page); custody is
+					// re-asserted once after every reference is copied, below.
+					input.signal?.throwIfAborted();
+					checkPreparation?.();
+					const content = await input.workspace.readReferenceBytes(reference.path);
+					checkPreparation?.();
+					hash.update(content);
+					bytes = content.length;
+					if (bytes > reference.bytes)
+						throw new Error("Goal command reference copy exceeds consent-bound bytes");
+					await destination.writeFile(content);
+				} else for (;;) {
 					input.signal?.throwIfAborted();
 					checkPreparation?.();
 					const page = await input.workspace.readReferencePage!(reference.path, cursor);
@@ -346,6 +358,11 @@ export async function runGoalCommandVerifier(input: {
 			protectedCopies.push(target);
 		}
 		// Recheck source/mode drift and private artifact custody before launching.
+		if (references.length && input.workspace.readReferenceBytes) {
+			if (!input.workspace.assertReferencesCurrent)
+				throw new Error("Goal command reference original custody observer unavailable");
+			await input.workspace.assertReferencesCurrent();
+		}
 		if (
 			goalHash(await input.workspace.inspectCandidate()) !== goalHash(candidate)
 		)

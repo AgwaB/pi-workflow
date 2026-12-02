@@ -13,7 +13,7 @@ import { CODE_TOOLS_ANTHROPIC_BINDING, CODE_TOOLS_HELPER_SHA256, CODE_TOOLS_IMAG
   CODE_TOOLS_TOOL_SHA256, codeToolsProvenanceQualified, isCodeToolsLiveSpec, parseGoalCodeToolsHostSpec,
   verifyCodeToolsQualificationDocument } from '../../.tmp/unit/goal-execution-code-tools-contract.js';
 import { codeToolsInputManifestSha256 } from '../../.tmp/unit/goal-execution-code-tools-docker.js';
-import { liveCodeToolsCodec } from '../../.tmp/unit/goal-execution-code-tools-codec.js';
+import { liveCodeToolsCodec, liveSerialize } from '../../.tmp/unit/goal-execution-code-tools-codec.js';
 import { CODE_TOOLS_LIVE_ENVELOPE, assertCodeToolsLaneProfileQualified, assertCodeToolsObservationQualified, bindLiveCodeToolsEvidenceScope,
   codeToolsLiveDisclosure, codeToolsLivePayload, readCodeToolsLiveCustody, runWorkflowGoalCodeToolsLive } from '../../.tmp/unit/goal-execution-code-tools-live.js';
 import { readOfflineCodeToolsPointer } from '../../.tmp/unit/goal-execution-code-tools-settlement.js';
@@ -71,6 +71,17 @@ test('qualification document, host spec and provenance gates admit only the one 
   assertCodeToolsLaneProfileQualified(lane, { profile, limits });
   assert.throws(() => assertCodeToolsLaneProfileQualified({ ...lane, bindings: [...lane.bindings, lane.bindings[0]] }, { profile, limits }), /BINDING_MISMATCH/);
   assert.throws(() => assertCodeToolsLaneProfileQualified({ ...lane, schema: 'goal-native-sdk-profile-v3' }, { profile, limits }), /BINDING_MISMATCH/);
+});
+
+test('tools-off context: the final notice mirrors the 07h-claude-v1 budget-exhausted message (pilot empty-text regression)', () => {
+  const plan = { profile: { model: 'm', effort: 'high' }, limits: { maxOutputTokens: 10 }, frames: [{ toolSlots: 2 }] };
+  const result = n => ({ role: 'toolResult', toolCallId: `t${n}`, toolName: 'sandbox_exec', timestamp: 2 * n + 1, isError: false, content: [] });
+  const messages = [{ role: 'user', content: 'p', timestamp: 1 }, { role: 'assistant', timestamp: 2 }, result(1), { role: 'assistant', timestamp: 4 }, result(2)];
+  assert.deepEqual(JSON.parse(liveSerialize(plan, messages, false)).messages.at(-1), { role: 'user', timestamp: 6,
+    content: 'Command budget exhausted (2 commands for this actor). No further commands will run; write your final answer now.' });
+  assert.equal(JSON.parse(liveSerialize(plan, messages, true)).messages.length, 5);
+  assert.match(JSON.parse(liveSerialize(plan, messages.slice(0, 3), false)).messages.at(-1).content, /^The sandbox is closed after 1 commands\./);
+  assert.equal(JSON.parse(liveSerialize(plan, messages.slice(0, 1), false)).messages.length, 1);
 });
 
 test('payload hook: exact model/effort/max_tokens, paired tool ids and the single sandbox_exec surface', () => {

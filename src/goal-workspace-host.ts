@@ -176,6 +176,9 @@ export interface GoalWorkspaceHostHandle {
 	readSourcePage(path: string, cursor?: string): Promise<GoalSourcePage>;
 	/** Original-host verifier reads of captured R only; not a model/actor tool entry. */
 	readReferencePage?(path: string, cursor?: string): Promise<GoalSourcePage>;
+	/** Original-host verifier read of ONE whole captured R artifact (digest/length checked); the caller re-asserts
+	 * reference custody once after its copy (assertReferencesCurrent). Not a model/actor tool entry. */
+	readReferenceBytes?(path: string): Promise<Buffer>;
 	writeCandidate(
 		path: string,
 		expectedDigest: string,
@@ -1268,6 +1271,34 @@ export async function prepareGoalWorkspaceHost(
 			if (!configuration.referencePaths.includes(path))
 				throw new Error("Goal host reference path outside admitted scope");
 			return enqueueSerialized(() => readSourcePageNow(path, cursor));
+		},
+		// The paged reader re-observes the whole origin per 4 KiB page, which makes a verifier copy of a large R tree
+		// take many minutes (90 files/1.6 MB: >15 min). This reads the same retained artifact once, as the execution
+		// capture does; the verifier then checks the consent-bound digest and re-asserts custody once.
+		async readReferenceBytes(path: string): Promise<Buffer> {
+			assertLiveHandle(handle);
+			if (!configuration.referencePaths.includes(path))
+				throw new Error("Goal host reference path outside admitted scope");
+			return enqueueSerialized(async () => {
+				const value = referenceSources.get(path);
+				if (!value) throw new Error("Goal host reference unavailable");
+				if (value.kind === "file") return Buffer.from(value.hex, "hex");
+				const retained = sourceArtifacts.get(value.locator);
+				if (!retained || sourceFingerprint(retained) !== sourceFingerprint(value))
+					throw new Error("Goal source catalog identity changed");
+				const page = await readCommittedArtifactPage({
+					path: join(artifactRoot, retained.locator),
+					containmentRoot: committedArtifactRoot,
+					expectedSha256: retained.sha256,
+					expectedLength: retained.bytes,
+					offset: 0,
+					maximumBytes: Math.max(1, retained.bytes),
+					label: `Goal reference ${path}`,
+				});
+				if (!page.eof || page.bytes.length !== retained.bytes)
+					throw new Error("Goal host reference incomplete");
+				return Buffer.from(page.bytes);
+			});
 		},
 		async inspectCandidate(): Promise<GoalWorkspaceCandidate> {
 			assertLiveHandle(handle);

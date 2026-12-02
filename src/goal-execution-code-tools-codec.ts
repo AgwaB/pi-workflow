@@ -173,12 +173,26 @@ export function offlineCodeToolsCodec(plan: ScienceCodeToolsPlan): GoalCodeTools
 // ---- Live pinned-Anthropic wire (evidence form). Hidden thinking is replayed exactly but stored only by digest.
 export const CODE_TOOLS_LIVE_SYSTEM = 'Complete the supplied task and return the requested JSON.';
 export const CODE_TOOLS_LIVE_CONTEXT_FORMAT_SHA256 = codeToolsSha256(JSON.stringify(['goal-code-tools-anthropic-context-v1',
-  CODE_TOOLS_TOOL_SHA256, CODE_TOOLS_LIVE_SYSTEM, 'thinking-digest-placeholder-v1', 'pi-ai-context-v1']));
+  CODE_TOOLS_TOOL_SHA256, CODE_TOOLS_LIVE_SYSTEM, 'thinking-digest-placeholder-v1', 'pi-ai-context-v1', 'final-notice-v1']));
 export type HiddenThinking = Map<string, Readonly<Record<string, unknown>>>;
 const MAX_THINKING = 1024 * 1024;
+/** The tools-off turn after the last tool result tells the model, as the 07h-claude-v1 sandbox did when the budget ran
+ * out, that no further command will run and the final answer is due now (pilot run: without it Sonnet high ended the
+ * final turn with thinking only). Deterministic: derived from the history alone, so checkContext re-derives it. */
+export function codeToolsFinalNotice(plan: Pick<ScienceCodeToolsPlan, 'frames'>, messages: readonly unknown[]) {
+  const last = messages.at(-1) as { role?: unknown; timestamp?: unknown } | undefined;
+  if (last?.role !== 'toolResult' || typeof last.timestamp !== 'number') return null;
+  const used = messages.filter(m => (m as { role?: unknown } | null)?.role === 'toolResult').length;
+  const text = plan.frames.some(f => f.toolSlots === used)
+    ? `Command budget exhausted (${used} commands for this actor). No further commands will run; write your final answer now.`
+    : `The sandbox is closed after ${used} commands. No further commands will run; write your final answer now.`;
+  return { role: 'user', content: text, timestamp: last.timestamp + 1 };
+}
 export function liveSerialize(plan: ScienceCodeToolsPlan, messages: readonly unknown[], enabled: boolean) {
+  const notice = enabled ? null : codeToolsFinalNotice(plan, messages);
   return JSON.stringify({ model: plan.profile.model, maxTokens: plan.limits.maxOutputTokens, reasoning: plan.profile.effort,
-    toolChoice: enabled ? 'auto' : 'none', systemPrompt: CODE_TOOLS_LIVE_SYSTEM, ...(enabled ? { tools: [CODE_TOOLS_TOOL] } : {}), messages });
+    toolChoice: enabled ? 'auto' : 'none', systemPrompt: CODE_TOOLS_LIVE_SYSTEM, ...(enabled ? { tools: [CODE_TOOLS_TOOL] } : {}),
+    messages: notice ? [...messages, notice] : messages });
 }
 const own = (v: unknown, k: string): unknown => {
   if (!v || typeof v !== 'object') return undefined;
