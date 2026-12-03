@@ -54,7 +54,7 @@ import { arr, digest, goalHash, id, obj, parse, str } from "./goal-json.js";
 import { captureGoalExecutionInputs, type CapturedExecutionInputs } from "./goal-execution-capture.js";
 import { offlineCodeToolsProfileHash, parseCodeToolsManifest, qualifyCodeToolsDefinition, sealWorkflowGoalCodeToolsPlan } from "./goal-execution-code-tools-host.js";
 import { isCodeToolsLiveSpec } from "./goal-execution-code-tools-contract.js";
-import { assertCodeToolsCampaignAuthority } from "./goal-code-tools-campaign-authority.js";
+import { assertCodeToolsCampaignAuthority, assertCodeToolsInputPin } from "./goal-code-tools-campaign-authority.js";
 import { compileScienceRequestPlanV1, type ScienceCodeToolsPlan, type ScienceRequestPlan, type ScienceRefusal, type ScienceStructure } from "./goal-execution-science-request-plan.js";
 import type { GoalExecutionRequestPlanDeclaration } from "./goal-execution-policy.js";
 import { createTaskRunRecord, deriveRunStatus, fromProjectPath, queueRunLeaseAfterRelease, readCompiledWorkflow, readJson, readRunRecord, readWorkflowStopIntent, taskDir, toProjectPath, workflowRunDir, type RunLeaseAfterReleaseWait } from "./store.js";
@@ -62,7 +62,7 @@ import { hashDynamicRequest, readDynamicEvents } from "./dynamic-events.js";
 import { createWorkflowStopSignal, throwIfWorkflowStopRequested } from "./workflow-stop.js";
 import { workflowTaskAttemptIdentity, workflowTaskSessionId } from "./launch-session.js";
 import { attemptEndedOnItsOwnWhileStopping, attemptObservedFailing } from "./observed-attempt-ends.js";
-import { goalWorkspacePathCheck, goalReadablePaths, type GoalReferenceManifest,
+import { goalWorkspacePathCheck, goalReadablePaths, goalFileContentIdentity, type GoalReferenceManifest,
   type GoalWorkspacePath } from "./goal-workspace.js";
 import { buildForeachGeneratedTasks, nextTaskRecordIndex } from "./engine-run-graph.js";
 import type { WorkflowRunRecord, WorkflowTaskRunRecord } from "./types.js";
@@ -4922,8 +4922,19 @@ async function observeGoalScopeBeforeConsent(cwd: string, definition: GoalWorkfl
     const request = { originRoot: cwd, repository,
       scope: [...authority.allowedPaths].sort(), referencePaths: [...(authority.referencePaths ?? [])].sort(),
       protectedPaths: [...authority.protectedPaths].sort(), controlRoots };
-    await observeGoalWorkspaceOrigin(request);
-    return await observeGoalWorkspaceReferences(request);
+    const origin = await observeGoalWorkspaceOrigin(request);
+    const references = await observeGoalWorkspaceReferences(request);
+    if (authority.execution?.requestPlan && 'kind' in authority.execution.requestPlan) {
+      const bound = route && qualifiedExecutionRoutes.get(route);
+      if (!bound) throw new Error('GOAL_CODE_TOOLS_CAMPAIGN_AUTHORITY_REQUIRED');
+      const { inputs } = assertCodeToolsCampaignAuthority(bound.confirm, goalHash(definition), cwd);
+      for (const pin of [inputs.nativePlan, inputs.oracle, ...inputs.oracleData]) {
+        const observed = origin.files.find(file => file.path === pin.path);
+        const digest = observed ? goalFileContentIdentity(observed.worktree)?.sha256 : references?.files.find(file => file.path === pin.path)?.sha256;
+        if (digest !== pin.sha256) throw new Error('GOAL_CODE_TOOLS_APPROVED_INPUT_DRIFT');
+      }
+    }
+    return references;
   } catch (error) {
     throw new Error(`Goal scope cannot be observed before consent: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -8622,6 +8633,8 @@ export async function readWorkflowGoalExecutionPlan(handle: PreparedWorkflowGoal
   const observed = await workspace.captureExecutionInputs([context.execution.planPath], candidateHash,
     context.execution.limits.inputBytes);
   assertWorkflowGoalHostLifetimeCurrent(handle);
+  if (context.execution.requestPlan && 'kind' in context.execution.requestPlan)
+    assertCodeToolsInputPin(workflowGoalHostCodeToolsCampaignAuthority(handle).inputs.nativePlan, context.execution.planPath, observed.files[0].bytes);
   return Object.freeze({ candidateHash, bytes: observed.files[0].bytes });
 }
 

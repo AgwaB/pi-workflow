@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { chmod, cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
@@ -517,13 +518,17 @@ async function run07hFakeLane(t, { main, prepare, campaign, runner, scorer, conf
   const { buildPilot, consentPreview } = prepare ?? await import('../../tools/pilot/prepare-goal-codetools.mjs');
   const { collectPilotAnswer, scoreRaw07h } = scorer ?? await import('../../tools/release/score-code-tools-07h.mjs');
   await mkdir(localTmp, { recursive: true });
-  const ws = await realpath(await mkdtemp(join(localTmp, 'code-pilot-run-')));
+  const ws = main ? join(isolated, 'goal-code-main-01') : await realpath(await mkdtemp(join(localTmp, 'code-pilot-run-')));
   t.after(async () => {
     const unlock = async dir => { await chmod(dir, 0o700); for (const e of await readdir(dir, { withFileTypes: true })) if (e.isDirectory()) await unlock(join(dir, e.name)); };
     await unlock(ws); await rm(ws, { recursive: true, force: true });
   });
   const { files, cost } = buildPilot(config);
-  for (const [rel, bytes] of files) { await mkdir(dirname(join(ws, rel)), { recursive: true }); await writeFile(join(ws, rel), bytes, { mode: 0o644 }); }
+  const cli = mode => JSON.parse(execFileSync(process.execPath, [join(isolated, 'tools/pilot/prepare-goal-codetools.mjs'), mode, ws], {
+    env: { HOME: isolated, PATH: '/usr/bin:/bin', TMPDIR: process.env.TMPDIR ?? '/private/tmp' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000,
+  }));
+  if (main) assert.equal(cli('--create').shards, 18);
+  else for (const [rel, bytes] of files) { await mkdir(dirname(join(ws, rel)), { recursive: true }); await writeFile(join(ws, rel), bytes, { mode: 0o644 }); }
   const reviewed = await (campaign?.readGoalCampaignPlan ?? readGoalCampaignPlan)(join(ws, 'SHARD-PLAN.json'));
   assert.deepEqual(reviewed.structures, main ? ['S0', 'M0'] : ['S0', 'M0', 'FR', 'CP']);
   if (main) {
@@ -541,6 +546,7 @@ async function run07hFakeLane(t, { main, prepare, campaign, runner, scorer, conf
     const preview = await consentPreview(ws);
     await writeFile(join(isolated, 'docs/approvals', 'code-main-07h-01.json'), preview.approval);
     assert.equal(campaign.assertGoalCampaignCodeToolsApproval(reviewed, ws), sha(preview.approval));
+    assert.equal(cli('--verify').approval, 'matched');
     await campaign.createGoalCampaign(ws, reviewed, preview.terms, Date.now());
     assert.equal((await consentPreview(ws, true)).text, preview.text);
     for (const text of [/Owner approval record SHA-256/, /claude-opus-5-5 \(medium\)/, /65536 UTF-8 bytes/, /20480 stdout bytes/, /4096 stderr bytes/,

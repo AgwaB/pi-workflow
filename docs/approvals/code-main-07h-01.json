@@ -1,0 +1,14 @@
+{
+  "schema": "code-tools-campaign-approval-pending-v1",
+  "tableId": "code-main-07h-01",
+  "workspace": "/Users/toby/goal-code-main-01",
+  "tableSha256": null,
+  "shardListSha256": null,
+  "structures": ["S0", "M0"],
+  "models": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+  "efforts": ["high"],
+  "repetitions": 3,
+  "runs": 18,
+  "perRunCeiling": 80,
+  "approvedBy": "owner 2026-12-03 (A안 18회, 예상 $30~50, 중지선 $60)"
+}
