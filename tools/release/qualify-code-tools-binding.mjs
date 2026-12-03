@@ -187,5 +187,11 @@ async function main(args) {
 }
 if (process.argv[1] && resolve(process.argv[1]) === self) {
   try { await main(process.argv.slice(2)); }
-  catch { console.error('Code-tools probe refused (check model allowlist, flags, pin, sandbox and Docker). Never retry a paid invocation without checking its disposition.'); process.exitCode = 1; }
+  catch (error) {
+    // Only pre-dispatch argument/refusal codes can make the stronger no-calls claim.
+    const preflight = ['arguments', 'model-required', 'CODE_TOOLS_PROBE_MODEL_NOT_ALLOWLISTED', 'qualification-directory', 'qualification-already-exists'].includes(error?.message);
+    console.error(preflight ? 'Code-tools probe refused (no provider calls; check model allowlist, flags and document path).'
+      : 'Code-tools probe refused (check pin, sandbox and Docker). Never retry a paid invocation without checking its disposition.');
+    process.exitCode = 1;
+  }
 }
