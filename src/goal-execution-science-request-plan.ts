@@ -386,7 +386,9 @@ export function isScienceCodeToolsProtocol(v: unknown): v is ScienceCodeToolsPro
   const p = v as ScienceCodeToolsProtocol | undefined;
   return p?.kind === SCIENCE_CODE_TOOLS_KIND && p.resultRule === SCIENCE_CODE_TOOLS_RESULT_RULE
     && p.retentionRule === SCIENCE_CODE_TOOLS_RETENTION_RULE && exactKeys(p.limits, Object.keys(CODE_LIMIT_CAPS))
-    && (Object.keys(CODE_LIMIT_CAPS) as (keyof ScienceCodeToolsLimits)[]).every(k => isCount(p.limits[k], 1) && p.limits[k] <= CODE_LIMIT_CAPS[k]);
+    && (Object.keys(CODE_LIMIT_CAPS) as (keyof ScienceCodeToolsLimits)[]).every(k => isCount(p.limits[k], 1) && p.limits[k] <= CODE_LIMIT_CAPS[k])
+    && (p.limits.maxToolResultBytes === SCIENCE_CODE_TOOLS_INLINE_RESULT_BYTES
+      || (p.limits.maxToolResultBytes <= 100_000 && p.limits.maxContextBytes <= 512 * 1024 && p.limits.maxContextTokens <= 512 * 1024));
 }
 export function scienceCodeToolsContextFits(limits: ScienceCodeToolsLimits, toolSlots: number): boolean {
   // Legacy plans reserve every maximum simultaneously. Inline plans reserve every result plus one maximum-size

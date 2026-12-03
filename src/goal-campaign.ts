@@ -1519,14 +1519,20 @@ async function stepLocked(store: GoalCampaignStore, port: GoalCampaignRunPort, n
 	if (ledger.state === "running" || ledger.state === "paused") {
 		try { live = await port.currentBindingSha256(); } catch { live = null; }
 	}
-	const decision = decideGoalCampaignStep(ledger, live, control, now());
+	// A reboot/cancel can leave a v2 starting/running row; account for it before stopping, never start it again.
+	const cancelledOpen = store.consent.binding.codeTools && ledger.state === 'running' && control.cancel
+		? ledger.runs.find(r => r.status === 'starting' || r.status === 'running') : undefined;
+	const decision = cancelledOpen ? { kind: 'observe', index: cancelledOpen.index } as const : decideGoalCampaignStep(ledger, live, control, now());
 	// KB (v3): nothing startable yet (a restarted trial waits for its backoff): the ledger is unchanged; the runner waits.
 	if (decision.kind === "waiting") return decision;
 	const run = "index" in decision ? ledger.runs[decision.index - 1]! : undefined;
 	if (decision.kind === "observe" && run) {
 		// Restart (or a lost wait): only the recorded Goal run may be observed; nothing is started again.
 		let outcome: GoalCampaignRunOutcome | null = null;
-		if (run.status === "running" && run.goalRunId) { try { outcome = await port.observe(run.goalRunId); } catch { outcome = null; } }
+		if (run.status === "running" && run.goalRunId) {
+			if (cancelledOpen) await port.cancel?.(run.goalRunId).catch(() => undefined);
+			try { outcome = await port.observe(run.goalRunId); } catch { outcome = null; }
+		}
 		if (infraRestartable(store.consent.binding, ledger, run, outcome, control.cancel, await tableRestarts(store))) {
 			await recordInfraFailed(store, ledger, run, now, outcome);
 			return { kind: "ran", index: run.index, status: "infra-failed" };
