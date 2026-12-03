@@ -1,7 +1,7 @@
 // Host-only V2 runner. No SDK, credentials or provider transport is installed here.
-import { CODE_TOOLS_OFFLINE_BINDING, CODE_TOOLS_SLOT_MS, assertCodeToolsLiveSpec, codeToolsPrice, codeToolsTurnMs,
+import { CODE_TOOLS_OFFLINE_BINDING, assertCodeToolsLiveSpec, codeToolsInline, codeToolsPrice, codeToolsSlotMs, codeToolsTurnMs,
   type GoalCodeToolsHostSpec } from './goal-execution-code-tools-contract.js';
-import { byteLength, classify, data, exact, liveNormalize, liveSerialize, nat, permitted, rolePrompt, serialize, timestamp, toolReply,
+import { byteLength, classify, data, exact, codeToolsInputEstimate, liveExpand, liveNormalize, liveSerialize, nat, permitted, rolePrompt, serialize, timestamp, toolReply,
   type Classified, type Disclosure, type HiddenThinking, type LiveEnvelope } from './goal-execution-code-tools-codec.js';
 import { codeToolsPlanBudgetCurrent } from './goal-execution-code-tools-host.js';
 import { runSealedCodeTool, type CodeToolsDockerRole, type CodeToolsExecResult, type CodeToolsCleanup } from './goal-execution-code-tools-docker.js';
@@ -168,7 +168,8 @@ export async function runWorkflowGoalPaidCodeToolFrames(input: CodeToolsRunnerIn
         if (!await check()) return false;
         const toolsEnabled = turn < frame.toolSlots && !closed;
         const wire = wireOf(history, toolsEnabled), reserve = l.framingReserveBytes;
-        if (byteLength(wire) + reserve > l.maxContextBytes || byteLength(wire) + reserve > l.maxContextTokens)
+        const inputSize = codeToolsInline(l) ? codeToolsInputEstimate(live ? liveExpand(wire, live.hidden) : JSON.parse(wire)) : byteLength(wire);
+        if (byteLength(wire) + reserve > l.maxContextBytes || inputSize + reserve > l.maxContextTokens)
           return stop('format-failure', 'context-limit', { kind: 'format-failure', cause: 'context-cap' });
         if (!permitted(input.disclose, 'context', Buffer.from(wire))) return local('context-quarantined', 'quarantined');
         if (requests >= plan.totals.maxModelTurns || initial.used + requests + 1 + plan.budgetCheck.headroom > initial.limit)
@@ -256,7 +257,7 @@ export async function runWorkflowGoalPaidCodeToolFrames(input: CodeToolsRunnerIn
         }
         const before = performance.now();
         const result: CodeToolsExecResult = classified.command === undefined ? { kind: 'rejected', reason: 'invalid-command' }
-          : await runSealedCodeTool(sandbox, classified.command, timedSignal(input.signal, input.deadline, CODE_TOOLS_SLOT_MS));
+          : await runSealedCodeTool(sandbox, classified.command, timedSignal(input.signal, input.deadline, codeToolsSlotMs(l)));
         const elapsedMs = Math.max(0, Math.ceil(performance.now() - before));
         if (result.kind === 'failed' || result.kind === 'uncertain') {
           append({ kind: 'tool-end', ...slot, disposition: result.kind, cause: result.reason });

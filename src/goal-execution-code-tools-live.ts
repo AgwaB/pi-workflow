@@ -5,18 +5,18 @@ import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, readFileSync, rea
 import { dirname, join } from 'node:path';
 import { goalExecutionCapturedSnapshot, goalExecutionDockerInputs, readGoalExecutionCapturedFile,
   type CapturedExecutionInputs } from './goal-execution-capture.js';
-import { CODE_TOOLS_COMMAND_SECONDS, CODE_TOOLS_CONTROL_MS, CODE_TOOLS_QUALIFIED_ANTHROPIC, assertCodeToolsLiveSpec, codeToolsProvenanceQualified,
+import { codeToolsCommandSeconds, CODE_TOOLS_CONTROL_MS, CODE_TOOLS_QUALIFIED_ANTHROPIC, assertCodeToolsLiveSpec, codeToolsInline, codeToolsProvenanceQualified,
   codeToolsSha256, isCodeToolsLiveSpec,
   type GoalCodeToolsHostSpec } from './goal-execution-code-tools-contract.js';
 import { createCodeToolsDockerBroker, materializeCodeToolsInput, type CodeToolsDockerOptions } from './goal-execution-code-tools-docker.js';
-import { CODE_TOOLS_LIVE_CONTEXT_FORMAT_SHA256, exact, liveExpand, permitted, type Disclosure, type LiveEnvelope } from './goal-execution-code-tools-codec.js';
+import { CODE_TOOLS_LIVE_CONTEXT_FORMAT_SHA256, CODE_TOOLS_INLINE_CONTEXT_FORMAT_SHA256, byteLength, codeToolsInputEstimate, codeToolsLiveContextFormat, exact, liveExpand, permitted, type Disclosure, type LiveEnvelope } from './goal-execution-code-tools-codec.js';
 import { refineProbeToolSurface } from './goal-execution-code-tools-anthropic.js';
 import { createLiveCodeToolsBinding, runReleasedWorkflowGoalCodeTools, type CodeToolsSummary, type FixtureWireResult,
   type WireRequest } from './goal-execution-code-tools-frames.js';
 import { createOfflineCodeToolsSettlement, type CodeToolsRoot } from './goal-execution-code-tools-settlement.js';
 import { createGoalPaidToolEvidence, goalPaidToolScope, GOAL_PAID_TOOL_RETENTION, type GoalPaidToolCustody,
   type GoalPaidToolScope } from './goal-paid-tool-evidence.js';
-import type { ScienceCodeToolsPlan } from './goal-execution-science-request-plan.js';
+import { SCIENCE_CODE_TOOLS_SONNET_WINDOW, type ScienceCodeToolsPlan } from './goal-execution-science-request-plan.js';
 import { codeToolsPlanBudgetCurrent, codeToolsVerifyCaptureManifest, parseCodeToolsManifest, qualifyCodeToolsNativePlan } from './goal-execution-code-tools-host.js';
 import { parseGoalCampaignNativePlan } from './goal-execution-native-options.js';
 import type { GoalExecutionAuthority } from './goal-execution-policy.js';
@@ -60,7 +60,15 @@ export function codeToolsLivePayload(body: unknown, plan: Pick<ScienceCodeToolsP
     }
   }
   if (goalJson(uses) !== goalJson(results) || new Set(uses).size !== uses.length) return fail('PAYLOAD_PAIRS');
-  return refineProbeToolSurface(body, toolsEnabled);
+  const payload = refineProbeToolSurface(body, toolsEnabled);
+  if (codeToolsInline(plan.limits)) assertLiveCodeToolsInput(payload, plan.limits);
+  return payload;
+}
+
+function assertLiveCodeToolsInput(context: unknown, l: ScienceCodeToolsPlan['limits']) {
+  if (l.maxContextTokens + l.maxOutputTokens > SCIENCE_CODE_TOOLS_SONNET_WINDOW
+    || byteLength(JSON.stringify(context)) + l.framingReserveBytes > l.maxContextBytes
+    || codeToolsInputEstimate(context) + l.framingReserveBytes > l.maxContextTokens) fail('CONTEXT_CAP');
 }
 
 export type CodeToolsLaneCall = (input: { readonly id: string; readonly context: unknown; readonly signal: AbortSignal;
@@ -78,9 +86,10 @@ export function codeToolsLiveModel(plan: Pick<ScienceCodeToolsPlan, 'profile' | 
     if (codeToolsSha256(request.wire) !== request.contextSha256) return fail('CONTEXT_DIGEST');
     const enabled = (JSON.parse(request.wire) as { toolChoice?: unknown }).toolChoice === 'auto';
     const context = liveExpand(request.wire, hidden);
+    if (codeToolsInline(plan.limits)) assertLiveCodeToolsInput(context, plan.limits);
     let bodies = 0;
     const out = await lane({ id: request.id, context, signal: request.signal,
-      onPayload: body => { bodies++; return codeToolsLivePayload(body, plan, enabled); } });
+      onPayload: body => { request.signal.throwIfAborted(); const checked = codeToolsLivePayload(body, plan, enabled); bodies++; return checked; } });
     const u = out.record?.usage;
     if (out.status !== 'completed' || bodies < 1 || !u) return { ...key, status: 'unknown' };
     return { ...key, status: 'known', usage: { input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite }, message: out.message };
@@ -108,7 +117,7 @@ export function assertCodeToolsLaneProfileQualified(profile: unknown, plan: Pick
 }
 
 export function bindLiveCodeToolsEvidenceScope(plan: ScienceCodeToolsPlan, custody: Omit<GoalPaidToolCustody, 'contextFormatSha256'>): GoalPaidToolScope {
-  return goalPaidToolScope(plan, { ...custody, contextFormatSha256: CODE_TOOLS_LIVE_CONTEXT_FORMAT_SHA256 });
+  return goalPaidToolScope(plan, { ...custody, contextFormatSha256: codeToolsLiveContextFormat(plan) });
 }
 
 function privateDir(path: string) {
@@ -134,7 +143,7 @@ export function readCodeToolsLiveCustody(root: string): CodeToolsLiveCustodyReco
   const path = join(root, 'custody.json'), s = lstatSync(path);
   if (!s.isFile() || s.nlink !== 1 || (s.mode & 0o7777) !== 0o600 || s.size > 32_768) fail('CUSTODY_RECORD');
   const record = JSON.parse(readFileSync(path, 'utf8')) as CodeToolsLiveCustodyRecord;
-  if (record.schema !== CODE_TOOLS_LIVE_CUSTODY_SCHEMA || record.contextFormatSha256 !== CODE_TOOLS_LIVE_CONTEXT_FORMAT_SHA256
+  if (record.schema !== CODE_TOOLS_LIVE_CUSTODY_SCHEMA || ![CODE_TOOLS_LIVE_CONTEXT_FORMAT_SHA256, CODE_TOOLS_INLINE_CONTEXT_FORMAT_SHA256].includes(record.contextFormatSha256)
     || record.qualificationSha256 !== CODE_TOOLS_QUALIFIED_ANTHROPIC.sha256) fail('CUSTODY_RECORD');
   return record;
 }
@@ -147,6 +156,7 @@ export interface CodeToolsLiveInput {
   readonly custodyRoot: string;
   readonly rootBudget: CodeToolsRoot; readonly viewedUsed: number; readonly deadline: number; readonly signal: AbortSignal;
   mayStart(): void | Promise<void>;
+  cleanupUnconfirmed?(): Promise<void>;
   readonly lane: CodeToolsLaneCall;
   readonly docker: Omit<CodeToolsDockerOptions, 'commandSeconds' | 'controlTimeoutMs' | 'stateRoot'>;
   readonly disclose?: Disclosure;
@@ -201,10 +211,10 @@ export async function runWorkflowGoalCodeToolsLive(input: CodeToolsLiveInput): P
       policySha256: CODE_TOOLS_LIVE_RETENTION_POLICY_SHA256, maxStoreBytes: spec.retention.maxBytes } } as const;
   const scope = bindLiveCodeToolsEvidenceScope(plan, custody);
   const record: CodeToolsLiveCustodyRecord = { schema: CODE_TOOLS_LIVE_CUSTODY_SCHEMA, custody, planSha256: plan.planSha256, shard: plan.shard,
-    contextFormatSha256: CODE_TOOLS_LIVE_CONTEXT_FORMAT_SHA256, qualificationSha256: spec.qualification!.sha256 };
+    contextFormatSha256: codeToolsLiveContextFormat(plan), qualificationSha256: spec.qualification!.sha256 };
   writeExclusive(join(input.custodyRoot, 'custody.json'), Buffer.from(JSON.stringify(record, null, 1) + '\n'));
   const staged = await materializeCodeToolsInput(stateRoot, manifest, plan.task.candidateManifestSha256, files);
-  const broker = await createCodeToolsDockerBroker({ ...input.docker, stateRoot, commandSeconds: CODE_TOOLS_COMMAND_SECONDS, controlTimeoutMs: CODE_TOOLS_CONTROL_MS });
+  const broker = await createCodeToolsDockerBroker({ ...input.docker, stateRoot, commandSeconds: codeToolsCommandSeconds(plan.limits), controlTimeoutMs: CODE_TOOLS_CONTROL_MS });
   await live();
   if (!(await broker.supportCheckCodeTools()).ok) fail('DOCKER_SUPPORT');
   const ledger = await createOfflineCodeToolsSettlement(attemptPath, scope, input.rootBudget);
@@ -218,7 +228,10 @@ export async function runWorkflowGoalCodeToolsLive(input: CodeToolsLiveInput): P
       openRole: frame => broker.openRole({ trialId: plan.trialId, actor: frame.role, toolSlots: frame.toolSlots,
         input: staged, manifestSha256: plan.task.candidateManifestSha256 }) });
   } finally { evidence.close(); }
-  if (summary.cleanupUnconfirmed) failedEndpoints.add(input.docker.endpoint);
+  if (summary.cleanupUnconfirmed) {
+    failedEndpoints.add(input.docker.endpoint);
+    await input.cleanupUnconfirmed?.();
+  }
   return summary;
 }
 function privateParent(path: string) {

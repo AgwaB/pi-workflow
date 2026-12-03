@@ -2,11 +2,11 @@ import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, opendirSync, readSync,
   realpathSync, renameSync, writeFileSync, type BigIntStats } from 'node:fs';
 import { dirname, isAbsolute, join, normalize } from 'node:path';
-import { SCIENCE_CODE_TOOLS_RETENTION_RULE, isScienceCodeToolsProtocol, isScienceShardBinding, scienceCodeToolsRoles,
+import { SCIENCE_CODE_TOOLS_CONTEXT_BYTES, SCIENCE_CODE_TOOLS_RETENTION_RULE, isScienceCodeToolsProtocol, isScienceShardBinding, scienceCodeToolsRoles,
   type ScienceCodeToolsLimits, type ScienceCodeToolsPlan, type ScienceShardBinding } from './goal-execution-science-request-plan.js';
 
 export const GOAL_PAID_TOOL_RETENTION = SCIENCE_CODE_TOOLS_RETENTION_RULE;
-const KiB = 1024, MAX_DISK = 64 * KiB * KiB, META = 32 * KiB, MAX_BLOB = 512 * KiB;
+const KiB = 1024, MAX_DISK = 256 * KiB * KiB, META = 32 * KiB, MAX_BLOB = SCIENCE_CODE_TOOLS_CONTEXT_BYTES;
 const MAX_EVENTS = 132; // B30 + up to four final model turns: 68 model, 60 tool, 4 cleanup events.
 const MAX_FILES = MAX_EVENTS * 5 + 4;
 const HEADER = 'header.json', SEAL = 'seal.json', TEMP = '.pending';

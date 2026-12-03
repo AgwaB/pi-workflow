@@ -373,9 +373,13 @@ export function isScienceCodeToolsTask(v: unknown): v is ScienceCodeToolsTask {
     && t.packetPath !== t.answerSchemaPath && hex(t.packetSha256) && hex(t.answerSchemaSha256) && hex(t.candidateManifestSha256);
 }
 
+// Inline stream text as in 07h, kept separate from the legacy JSON result codec.
+export const SCIENCE_CODE_TOOLS_INLINE_RESULT_BYTES = 145 * 1024;
+export const SCIENCE_CODE_TOOLS_CONTEXT_BYTES = 6 * 1024 * 1024;
+export const SCIENCE_CODE_TOOLS_SONNET_WINDOW = 1_000_000;
 const CODE_LIMIT_CAPS: Readonly<Record<keyof ScienceCodeToolsLimits, number>> = {
-  maxInitialContextBytes: 512 * 1024, maxContextBytes: 512 * 1024, maxContextTokens: 512 * 1024,
-  maxHandoffBytesPerEdge: 512 * 1024, maxAssistantToolBytes: 512 * 1024, maxToolResultBytes: 100_000,
+  maxInitialContextBytes: 512 * 1024, maxContextBytes: SCIENCE_CODE_TOOLS_CONTEXT_BYTES, maxContextTokens: SCIENCE_CODE_TOOLS_SONNET_WINDOW,
+  maxHandoffBytesPerEdge: 512 * 1024, maxAssistantToolBytes: 512 * 1024, maxToolResultBytes: SCIENCE_CODE_TOOLS_INLINE_RESULT_BYTES,
   framingReserveBytes: 512 * 1024, maxOutputTokens: 131_072, maxRoleOutputBytes: 512 * 1024,
 };
 export function isScienceCodeToolsProtocol(v: unknown): v is ScienceCodeToolsProtocol {
@@ -385,9 +389,11 @@ export function isScienceCodeToolsProtocol(v: unknown): v is ScienceCodeToolsPro
     && (Object.keys(CODE_LIMIT_CAPS) as (keyof ScienceCodeToolsLimits)[]).every(k => isCount(p.limits[k], 1) && p.limits[k] <= CODE_LIMIT_CAPS[k]);
 }
 export function scienceCodeToolsContextFits(limits: ScienceCodeToolsLimits, toolSlots: number): boolean {
-  // Fields are byte allowances on the serialized data. The live binding must separately qualify the token/window cap.
-  return limits.maxInitialContextBytes + limits.framingReserveBytes
-    + toolSlots * (limits.maxAssistantToolBytes + limits.maxToolResultBytes) <= limits.maxContextBytes;
+  // Legacy plans reserve every maximum simultaneously. Inline plans reserve every result plus one maximum-size
+  // assistant call; longer aggregate command/thinking histories are checked independently on every dispatch.
+  return limits.maxInitialContextBytes + limits.framingReserveBytes + (limits.maxToolResultBytes === SCIENCE_CODE_TOOLS_INLINE_RESULT_BYTES
+    ? limits.maxAssistantToolBytes + toolSlots * limits.maxToolResultBytes
+    : toolSlots * (limits.maxAssistantToolBytes + limits.maxToolResultBytes)) <= limits.maxContextBytes;
 }
 
 /** DATA only; a Goal run is exactly one trial. Request totals are maxima, not the number of role frames. */

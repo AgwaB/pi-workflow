@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { goalCampaignBinding, readGoalCampaignPlan, type GoalCampaignTerms } from './goal-campaign.js';
 import { assertGoalExecutionCaptureBinding, assertGoalExecutionCaptureCurrent, goalExecutionCapturedSnapshot,
   goalExecutionDockerInputs, readGoalExecutionCapturedFile, type CapturedExecutionInputs } from './goal-execution-capture.js';
-import { CODE_TOOLS_COMMAND_SECONDS, CODE_TOOLS_CONTROL_MS, codeToolsSha256 } from './goal-execution-code-tools-contract.js';
+import { codeToolsCommandSeconds, CODE_TOOLS_CONTROL_MS, codeToolsSha256 } from './goal-execution-code-tools-contract.js';
 import { createCodeToolsDockerBroker, materializeCodeToolsInput, type CodeToolsDockerOptions } from './goal-execution-code-tools-docker.js';
 import { assertOfflineCodeToolsBinding, runReleasedWorkflowGoalCodeTools, type CodeToolsRunnerInput } from './goal-execution-code-tools-frames.js';
 import { offlineCodeToolsCodec, permitted } from './goal-execution-code-tools-codec.js';
@@ -94,7 +94,7 @@ export async function runWorkflowGoalCodeToolsOffline(input: OfflineInput) {
   if (files.some(file => !permitted(input.disclose, 'source', file.bytes))) throw new Error('GOAL_CODE_TOOLS_SOURCE_QUARANTINED');
   await live();
   const staged = await materializeCodeToolsInput(input.docker.stateRoot, manifest, plan.task.candidateManifestSha256, files);
-  const broker = await createCodeToolsDockerBroker({ ...input.docker, commandSeconds: CODE_TOOLS_COMMAND_SECONDS, controlTimeoutMs: CODE_TOOLS_CONTROL_MS });
+  const broker = await createCodeToolsDockerBroker({ ...input.docker, commandSeconds: codeToolsCommandSeconds(plan.limits), controlTimeoutMs: CODE_TOOLS_CONTROL_MS });
   await live();
   if (!(await broker.supportCheckCodeTools()).ok) throw new Error('GOAL_CODE_TOOLS_DOCKER_SUPPORT');
   const ledger = await createOfflineCodeToolsSettlement(attemptPath, scope, input.rootBudget);

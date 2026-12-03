@@ -21,12 +21,13 @@ import { collectGoalCodeToolsAnswer } from '../../.tmp/unit/goal-code-tools-scor
 import { createGoalRequestBudget } from '../../.tmp/unit/workflow-goal-workspace-tools.js';
 import { compileScienceCodeToolsShardPlanV2, compileScienceCodeToolsShardTableV2 } from '../../.tmp/unit/goal-execution-science-shard-table.js';
 import { parseGoalWorkflowSpec } from '../../.tmp/unit/goal-workflow-schema.js';
-import { createGoalCampaign, formatGoalCampaignConsent, goalCampaignBindingNow, goalCampaignCodeToolsQualified, goalCampaignRunConfirm, goalCampaignShardRequest,
-  readGoalCampaignPlan } from '../../.tmp/unit/goal-campaign.js';
+import { assertGoalCampaignCodeToolsApproval, createGoalCampaign, formatGoalCampaignConsent, goalCampaignBindingNow, goalCampaignCodeToolsQualified,
+  goalCampaignCodeToolsSettlement, goalCampaignRunConfirm, goalCampaignShardRequest, openGoalCampaign, readGoalCampaignPlan, stepGoalCampaign } from '../../.tmp/unit/goal-campaign.js';
 import { observeGoalWorkspaceReferences } from '../../.tmp/unit/goal-workspace-host.js';
 import { goalInvocationRequest } from '../../.tmp/unit/goal-workflow-generated-template.js';
 import { collectWorkflowProfileStageSlots, workflowDefinitionFingerprint } from '../../.tmp/unit/execution-profile.js';
 import { formatGoalExecutionConsent } from '../../.tmp/unit/goal-consent-summary.js';
+import { assertCodeToolsCampaignAuthority, codeToolsApprovalRecord } from '../../.tmp/unit/goal-code-tools-campaign-authority.js';
 
 const sha = b => createHash('sha256').update(b).digest('hex');
 const source = (path, text) => ({ path, bytes: Buffer.from(text), sha256: sha(text) });
@@ -103,7 +104,7 @@ test('payload hook: exact model/effort/max_tokens, paired tool ids and the singl
   assert.equal(codeToolsLiveDisclosure('response', Buffer.from('sk-ant-api03-abcdefghijkl')), false);
 });
 
-function fakeDocker() {
+function fakeDocker({ stdout = '5\n', stderr = '' } = {}) {
   const calls = [], containers = new Map();
   let n = 0;
   function spawn(_file, argv) {
@@ -124,7 +125,7 @@ function fakeDocker() {
         }
         case 'container': return done(0, JSON.stringify(containers.get(args.at(-1))));
         case 'start': containers.get(args[1]).running = true; return done(0);
-        case 'exec': { const [, start, end] = args.slice(-3); return done(0, '5\n', `${start}\n${end}:0\n`); }
+        case 'exec': { const [, start, end] = args.slice(-3); return done(0, stdout, `${start}\n${stderr}${end}:0\n`); }
         case 'ps': { const key = args.at(-1);
           return done(0, [...containers.values()].filter(c => key === `id=${c.id}` || key === `label=io.pi.pwf.nonce=${c.nonce}`).map(c => `${c.id}\n`).join('')); }
         case 'rm': containers.delete(args[2]); return done(0);
@@ -296,19 +297,36 @@ test('live runner refuses a non-qualified spec or Root drift before any model, D
   assert.equal(calls.length, 0); assert.equal(f.docker.calls.length, 0); assert.equal(existsSync(f.custodyRoot), false);
 });
 
-test('campaign admission: the real 07h pilot table is admitted only for the qualified binding', { skip: !existsSync(REF) }, async t => {
+async function campaignFixture(t) {
   const { buildPilot } = await import('../../tools/pilot/prepare-goal-codetools.mjs');
   await mkdir(localTmp, { recursive: true });
   const root = await realpath(await mkdtemp(join(localTmp, 'code-pilot-')));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const { files, cost } = buildPilot();
+  const tableId = `code-test-${sha(root).slice(0, 16)}`;
+  const { files, cost } = buildPilot({ tableId, structures: ['S0'], repetitions: 2 });
   for (const [rel, bytes] of files) { await mkdir(dirname(join(root, rel)), { recursive: true }); await writeFile(join(root, rel), bytes, { mode: 0o644 }); }
   const plan = await readGoalCampaignPlan(join(root, 'SHARD-PLAN.json'));
+  const terms = { stopLineMicros: 30_000_000, perRunCeiling: 80, pin: 'anthropic/claude-sonnet-5-5', launchFactsSha256: 'a'.repeat(64) };
+  const approval = fileURLToPath(new URL(`../../docs/approvals/${tableId}.json`, import.meta.url));
+  const approve = async () => {
+    await writeFile(approval, JSON.stringify(codeToolsApprovalRecord(plan, root, 'owner 2000-01-01 (ephemeral offline fixture)')), { flag: 'wx', mode: 0o600 });
+    t.after(() => rm(approval, { force: true }));
+  };
+  return { root, plan, terms, approve, cost };
+}
+
+test('campaign admission: owner approval, exact shard list and qualified binding required', { skip: !existsSync(REF) }, async t => {
+  const { root, plan, terms, approve, cost } = await campaignFixture(t);
   assert.deepEqual([plan.runs, plan.codeTools.maxModelTurns, plan.codeTools.toolSlots, plan.perRunCeiling], [2, 62, 60, 80]);
   assert.equal(goalCampaignCodeToolsQualified(plan.shards), true);
   assert.deepEqual(plan.shards.map(s => [s.profileId, s.model, s.effort, s.taskId, s.structure, s.codeTools.host.binding]),
     [1, 2].map(() => ['sonnet55-high', 'claude-sonnet-5-5', 'high', 'code-python-07h', 'S0', CODE_TOOLS_ANTHROPIC_BINDING]));
-  const terms = { stopLineMicros: 30_000_000, perRunCeiling: 80, pin: 'anthropic/claude-sonnet-5-5', launchFactsSha256: 'a'.repeat(64) };
+  await assert.rejects(createGoalCampaign(root, plan, terms, Date.now()), /APPROVAL_REQUIRED/);
+  await approve();
+  assertGoalCampaignCodeToolsApproval(plan, root);
+  for (const change of [{ efforts: ['low'] }, { repetitions: 3 }, { perRunCeiling: 81 }, { structures: ['M0'] }, { shardListSha256: '0'.repeat(64) }])
+    await assert.rejects(createGoalCampaign(root, { ...plan, ...change }, terms, Date.now()), /APPROVAL_REQUIRED|shard-list digest/);
+  assert.throws(() => assertCodeToolsCampaignAuthority(() => true, plan.shards[0].codeTools.definitionHash, root, 'standalone'), /CAMPAIGN_AUTHORITY_REQUIRED/);
   const consent = formatGoalCampaignConsent(plan, terms, 120);
   assert.match(consent, /Run this code-tools campaign \(paid, qualified binding\)/);
   assert.match(consent, /qualified by 7f7fefc4f189/);
@@ -332,13 +350,23 @@ test('campaign admission: the real 07h pilot table is admitted only for the qual
       profileProposal: { schemaVersion: 1, captureRevision: 1, previousCaptureHash: null, rootProfileHash: 'f'.repeat(64), initialBase: { model: terms.pin }, exceptions: [] },
       workflows: [], remainingDepth: 3, exclusions: ['deployment'], generationLimit: 3, ...(refs ? { referenceManifest: refs } : {}) });
     const live = () => goalCampaignBindingNow(plan.planPath, terms), none = () => 'none';
-    const starting = async () => { const l = await store.readLedger(); l.runs[0].status = 'starting'; await store.writeLedger(l); };
-    await starting();
+    const check = confirm => assertCodeToolsCampaignAuthority(confirm, shard.codeTools.definitionHash, root, 'test-root');
     const tampered = { ...referenceManifest, files: referenceManifest.files.map((f, i) => i === 0 ? { ...f, sha256: '0'.repeat(64) } : f) };
     const short = { ...referenceManifest, files: referenceManifest.files.slice(1) };
     const executable = { ...referenceManifest, files: referenceManifest.files.map((f, i) => i === 0 ? { ...f, mode: f.mode | 0o111 } : f) };
-    for (const [name, refs] of Object.entries({ tampered, short, executable, absent: undefined })) assert.equal(await goalCampaignRunConfirm(store, shard, plan.tableId, live, Date.now, none)(preview(refs)), false, name);
-    assert.equal(await goalCampaignRunConfirm(store, shard, plan.tableId, live, Date.now, none)(preview(referenceManifest)), true);
+    const result = await stepGoalCampaign(store, { currentBindingSha256: live, async start(s) {
+      assert.equal(s.index, 1);
+      for (const [name, refs] of Object.entries({ tampered, short, executable, absent: undefined }))
+        assert.equal(await goalCampaignRunConfirm(store, s, plan.tableId, live, Date.now, none)(preview(refs)), false, name);
+      const confirm = goalCampaignRunConfirm(store, s, plan.tableId, live, Date.now, none);
+      assert.throws(() => check(confirm), /run consent is missing/);
+      assert.equal(await confirm(preview(referenceManifest)), true);
+      check(confirm);
+      assert.throws(() => assertCodeToolsCampaignAuthority(confirm, shard.codeTools.definitionHash, root, 'other-root'), /ROOT_ALREADY_BOUND/);
+      assert.throws(() => assertCodeToolsCampaignAuthority(confirm, '0'.repeat(64), root, 'test-root'), /CAMPAIGN_AUTHORITY_REQUIRED/);
+      return 'test-root';
+    }, async wait() { return { status: 'achieved', requests: 1, settledCostMicros: 123 }; }, async observe() { return null; } });
+    assert.deepEqual(result, { kind: 'ran', status: 'achieved', index: 1 });
   }
   // Any other binding or qualification stays refused, both at admission and when a definition is parsed.
   const offlineShards = plan.shards.map(s => ({ ...s, codeTools: { ...s.codeTools, host: { ...s.codeTools.host, binding: CODE_TOOLS_OFFLINE_BINDING } } }));
@@ -351,7 +379,65 @@ test('campaign admission: the real 07h pilot table is admitted only for the qual
   void readFile;
 });
 
-test('real 07h pilot shard: live runner custody -> scoring bridge collection (fake lane/Docker; format-only scoring, no execution)', { skip: !existsSync(REF) }, async t => {
+test('campaign starting cancel aborts the launch and cancels a run handed off after the durable stop', { skip: !existsSync(REF) }, async t => {
+  const { root, plan, terms, approve } = await campaignFixture(t);
+  await approve();
+  const store = await createGoalCampaign(root, plan, terms, Date.now());
+  const control = await openGoalCampaign(root, store.campaignId), actions = [];
+  const port = { currentBindingSha256: () => goalCampaignBindingNow(plan.planPath, terms),
+    async start(shard, { signal }) {
+      assert.equal(shard.index, 1);
+      assert.equal(signal.aborted, false);
+      const ledger = await control.readLedger();
+      assert.equal(ledger.runs[0].status, 'starting');
+      assert.equal(ledger.runs[0].goalRunId, undefined);
+      await control.requestControl('cancel');
+      assert.equal(signal.aborted, true);
+      return 'late-run';
+    },
+    async cancel(id) { actions.push(`cancel:${id}`); },
+    async wait(id) { actions.push(`wait:${id}`); return { status: 'interrupted', requests: null, settledCostMicros: 1 }; },
+    async observe() { return null; } };
+  assert.deepEqual(await stepGoalCampaign(store, port), { kind: 'stopped', reason: 'cancelled' });
+  assert.deepEqual(actions, ['cancel:late-run', 'wait:late-run']);
+  assert.equal((await store.readLedger()).settledCostMicros, plan.shards[0].codeTools.price.runWorstMicros);
+});
+
+test('cleanup uncertainty durably stops even a new campaign, with known usage billed once', { skip: !existsSync(REF) }, async t => {
+  const { root, plan, terms, approve } = await campaignFixture(t);
+  await approve();
+  const store = await createGoalCampaign(root, plan, terms, Date.now());
+  let starts = 0;
+  const port = { currentBindingSha256: () => goalCampaignBindingNow(plan.planPath, terms),
+    async start() { starts++; return 'cleanup-run'; },
+    async wait() { return { status: 'not-achieved', requests: null, settledCostMicros: 365, cleanupUnconfirmed: true }; },
+    async observe() { return null; } };
+  assert.deepEqual(await stepGoalCampaign(store, port), { kind: 'stopped', reason: 'cleanup-unconfirmed' });
+  assert.equal((await store.readLedger()).settledCostMicros, 365);
+  const next = await createGoalCampaign(root, plan, { ...terms, stopLineMicros: terms.stopLineMicros + 1 }, Date.now() + 1);
+  assert.deepEqual(await stepGoalCampaign(next, { ...port, currentBindingSha256: () => goalCampaignBindingNow(plan.planPath, { ...terms, stopLineMicros: terms.stopLineMicros + 1 }) }),
+    { kind: 'stopped', reason: 'cleanup-unconfirmed' });
+  assert.deepEqual((await next.readLedger()).runs.map(r => r.status), ['pending', 'pending']);
+  assert.equal(starts, 1);
+});
+
+test('v2 unknown settlement: null/blocked/orphan and lost wait use the shard whole-run fallback exactly once', { skip: !existsSync(REF) }, async t => {
+  const { root, plan, terms, approve } = await campaignFixture(t);
+  await approve();
+  const shard = plan.shards[0], worst = shard.codeTools.price.runWorstMicros;
+  const unknown = { status: 'unknown', requests: null, settledCostMicros: 19 };
+  for (const outcome of [null, unknown, { ...unknown, orphaned: true }])
+    assert.equal(goalCampaignCodeToolsSettlement(shard, outcome, 80).settledCostMicros, worst);
+  assert.equal(goalCampaignCodeToolsSettlement(shard, { ...unknown, settledCostMicros: worst + 123 }, 80).settledCostMicros, worst + 123);
+  const store = await createGoalCampaign(root, plan, terms, Date.now());
+  const port = { currentBindingSha256: () => goalCampaignBindingNow(plan.planPath, terms), async start() { return 'lost-run'; },
+    async wait() { throw new Error('simulated lost wait'); }, async observe() { return { ...unknown, settledCostMicros: worst + 123 }; } };
+  assert.deepEqual(await stepGoalCampaign(store, port), { kind: 'stopped', reason: 'unknown' });
+  assert.deepEqual(await stepGoalCampaign(store, port), { kind: 'stopped', reason: 'unknown' });
+  assert.equal((await store.readLedger()).settledCostMicros, worst + 123);
+});
+
+test('all four 07h shards: maximum B30 streams, handoffs, runner custody and scoring bridge (offline)', { skip: !existsSync(REF) }, async t => {
   const { buildPilot } = await import('../../tools/pilot/prepare-goal-codetools.mjs');
   const { collectPilotAnswer, scoreRaw07h } = await import('../../tools/release/score-code-tools-07h.mjs');
   await mkdir(localTmp, { recursive: true });
@@ -362,11 +448,14 @@ test('real 07h pilot shard: live runner custody -> scoring bridge collection (fa
   });
   const { files } = buildPilot();
   for (const [rel, bytes] of files) { await mkdir(dirname(join(ws, rel)), { recursive: true }); await writeFile(join(ws, rel), bytes, { mode: 0o644 }); }
-  const reviewed = await readGoalCampaignPlan(join(ws, 'SHARD-PLAN.json')), shard = reviewed.shards[0];
+  const reviewed = await readGoalCampaignPlan(join(ws, 'SHARD-PLAN.json'));
+  assert.deepEqual(reviewed.structures, ['S0', 'M0', 'FR', 'CP']);
+  for (const shard of reviewed.shards) {
   const doc = JSON.parse(readFileSync(join(ws, shard.definitionPath), 'utf8')), definition = parseGoalWorkflowSpec(doc);
   const decl = definition.goal.authority.execution.requestPlan, raw = JSON.parse(readFileSync(join(ws, 'SHARD-PLAN.json'), 'utf8'));
+  const sealed = raw.shards[shard.index - 1], runId = `pilot-run-${shard.index}`;
   const pinnedSource = p => ({ path: p.path, bytes: readFileSync(join(ws, p.path)), sha256: p.sha256 });
-  const plan = compileScienceCodeToolsShardPlanV2(raw.table, 1, [pinnedSource(raw.shards[0].packet), pinnedSource(raw.shards[0].answerSchema)],
+  const plan = compileScienceCodeToolsShardPlanV2(raw.table, shard.index, [pinnedSource(sealed.packet), pinnedSource(sealed.answerSchema)],
     { requestLimit: 80, requestsUsed: 0, generationsUsed: 0, generationLimit: 3, goalHeadroomRequests: 16, plannedGenerations: 1 });
   assert.equal(plan.planSha256, shard.planSha256);
   assert.equal(Buffer.byteLength(plan.frames[0].prompt.text), plan.frames[0].prompt.bytes);
@@ -374,31 +463,40 @@ test('real 07h pilot shard: live runner custody -> scoring bridge collection (fa
   assert.deepEqual(writes.map(p => p.split('/')[0]), ['work', 'work', 'work', '07h', '07h', '07h']);
   assert.equal(writes.some(p => p.startsWith('07h/candidate/')), false);
   assert.equal(reads.filter(p => p.startsWith('07h/candidate/')).length, 90);
-  const capture = await captureGoalExecutionInputs({ root: join(ws, 'capture'), owner: {}, ownerId: 'pilot-run', epoch: 0, operationId: 'paid-op',
+  const capture = await captureGoalExecutionInputs({ root: join(ws, `capture-${shard.index}`), owner: {}, ownerId: runId, epoch: 0, operationId: 'paid-op',
     expectedCandidateHash: 'b'.repeat(64), profileHash: 'c'.repeat(64), writePaths: writes, readPaths: reads,
     files: inputs.map(path => ({ path, bytes: readFileSync(join(ws, path)), mode: 0o644 })), assertSourceCurrent: () => {}, maxBytes: 8 * 1024 * 1024,
     requestPlan: plan, codeToolsHost: { definitionHash: goalHash(definition), imageId: CODE_TOOLS_IMAGE_ID, spec: decl.host } });
-  const runDir = join(ws, '.pi', 'workflows', 'pilot-run'); await mkdir(runDir, { recursive: true, mode: 0o700 }); await chmod(runDir, 0o700);
+  const runDir = join(ws, '.pi', 'workflows', runId); await mkdir(runDir, { recursive: true, mode: 0o700 }); await chmod(runDir, 0o700);
   const rootBudget = createGoalRequestBudget(80); for (let i = 0; i < 4; i++) rootBudget.reservePaidLaneFrame();
-  const docker = fakeDocker(), final = 'Not JSON at all';
+  // NUL exercises the worst JSON escape expansion without sacrificing a byte of either displayed stream.
+  const out = '\0'.repeat(20 * 1024), err = 'e'.repeat(4 * 1024);
+  const docker = fakeDocker({ stdout: out + 'O', stderr: err + 'E' }), final = 'Not JSON at all';
   const { lane, calls } = fakeLane((turn, context) => {
-    if (turn === 0) {
-      assert.match(context.messages[0].content, /^PWF-ACTOR: solver\n\nTask packet \(JSON\):\n\{"answerSchema":/);
-      assert.match(context.messages[0].content, /at most 30 commands in total/);
-      return assistant('toolUse', [think(1), tool('toolu_1', 'ls tornado | head')]);
-    }
-    return assistant('stop', [{ type: 'text', text: final }]);
+    const prompt = context.messages[0].content, role = /^PWF-ACTOR: ([a-z-]+)/.exec(prompt)?.[1], frame = plan.frames.find(f => f.role === role);
+    assert.ok(frame);
+    assert.match(prompt, /at most 30 commands in total/);
+    for (const from of frame.handoffsFrom) assert.ok(prompt.includes(`Answer from ${from}:\nanswer for ${from}`));
+    const results = context.messages.filter(m => m.role === 'toolResult');
+    if (results.length) assert.equal(results.at(-1).content[0].text, `exit; exit code: 0\n--- stdout ---\n${out}\n[truncated at 20480 bytes; read in smaller ranges]\n--- stderr ---\n${err}\n[truncated at 4096 bytes; read in smaller ranges]`);
+    if (context.tools) return assistant('toolUse', [tool(`toolu_${turn}`, turn === 0 ? 'a'.repeat(65_536) : 'printf test')]);
+    assert.equal(results.length, frame.toolSlots);
+    assert.match(context.messages.at(-1).content, /Command budget exhausted/);
+    return assistant('stop', [{ type: 'text', text: role === plan.finalRole ? final : `answer for ${role}` }]);
   }, { driftBody: body => { body.max_tokens = 64000; } });
   const summary = await runWorkflowGoalCodeToolsLive({ plan, spec: parseGoalCodeToolsHostSpec(decl.host), capture, definition: definition.goal.authority.execution,
-    definitionHash: goalHash(definition), operationId: 'paid-op', runId: 'pilot-run', generation: 0, custodyRoot: join(runDir, 'goal-code-tools-paid-op'),
+    definitionHash: goalHash(definition), operationId: 'paid-op', runId, generation: 0, custodyRoot: join(runDir, 'goal-code-tools-paid-op'),
     rootBudget, viewedUsed: 4, deadline: performance.now() + 120_000, signal: new AbortController().signal, mayStart() {}, lane,
     docker: { dockerPath: '/fake/docker', endpoint: `unix://${ws}/docker.sock`, spawn: docker.spawn } });
-  assert.deepEqual([summary.status, summary.requests, summary.toolSlots], ['known', 2, 1]);
-  assert.equal(calls.length, 2);
-  const collected = await collectPilotAnswer(ws, 'pilot-run');
-  assert.deepEqual([collected.status, collected.text, collected.index], ['collected', final, 1]);
+  assert.deepEqual([summary.status, summary.requests, summary.toolSlots], ['known', shard.codeTools.maxModelTurns, 30], JSON.stringify(summary));
+  assert.equal(calls.length, shard.codeTools.maxModelTurns);
+  assert.equal(docker.containers.size, 0);
+  assert.equal(docker.calls.filter(c => c[0] === 'exec' && c.includes('90')).length, 30);
+  const collected = await collectPilotAnswer(ws, runId);
+  assert.deepEqual([collected.status, collected.text, collected.index], ['collected', final, shard.index]);
   const scored = scoreRaw07h(collected.text);
   assert.deepEqual([scored.status, scored.valid, scored.strictRawValid, scored.metrics], ['answer-invalid', false, false, null]);
+  }
 });
 
 test('campaign paid cost of a v2 run: lane usage is priced; a zero-request stop is a known zero; UNKNOWN stays unknown', async t => {

@@ -42,7 +42,7 @@ import type { ScienceCodeToolsPlan, ScienceRequestPlan, ScienceRefusal } from ".
 import { goalPaidUnknownEvidenceOf, recordGoalPaidUnknownEvidence } from "./goal-paid-unknown-evidence.js";
 import { goalPaidAnswerTextOf, recordGoalPaidAnswerTexts } from "./goal-paid-answer-text.js";
 import { assertWorkflowGoalHostLifetimeCurrent, assertWorkflowGoalHostPostProducerGenerationCurrent,
-  settleWorkflowGoalHostPostProducerGeneration, workflowGoalHostExecutionContext,
+  settleWorkflowGoalHostPostProducerGeneration, workflowGoalHostExecutionContext, workflowGoalHostCodeToolsCampaignAuthority,
   workflowGoalHostExecutionBudgetSnapshot, workflowGoalHostRequestBudget, workflowGoalHostLifetimeSignal, readWorkflowGoalExecutionPlan, captureWorkflowGoalExecutionInputs,
   revokeWorkflowGoalHostLifetime, prepareWorkflowGoalHostPostProducerVerifierPhase,
   workflowGoalHostPostProducerPublication, workflowGoalHostPostProducerVerifierSources,
@@ -724,6 +724,7 @@ function reserveWorkflowGoalPaidNativeFactory(lifetime: PreparedWorkflowGoalHost
         assertGoalExecutionCaptureBinding(capture, lifetime, 0, entry.operationId);
         const snapshotHash = goalExecutionCapturedSnapshotHash(goalExecutionCapturedSnapshot(capture));
         const codeToolsPlan = goalExecutionDockerInputs(capture).commitment.codeToolsPlan;
+        if (codeToolsDecl) workflowGoalHostCodeToolsCampaignAuthority(lifetime);
         const next: PaidRelease = Object.freeze({ operationId: request.operationId, requestFingerprint: request.requestFingerprint,
           snapshotHash,
           planHash: goalExecutionDockerInputs(capture).commitment.requestPlan?.hash ?? null,
@@ -764,6 +765,7 @@ function reserveWorkflowGoalPaidNativeFactory(lifetime: PreparedWorkflowGoalHost
           if (!codeToolsDecl) return fail("PAID_CODE_TOOLS_RELEASE_DRIFT");
           const spec = qualifyCodeToolsDefinition(context.execution, plan, context.requestCap);
           assertCodeToolsLiveSpec(spec);
+          const campaignAuthority = workflowGoalHostCodeToolsCampaignAuthority(lifetime);
           // Describe-only re-check: the CURRENT pinned provenance is still the qualified identity.
           paidCodeToolsLaneQualified(lifetime, nativePlan.modelInputs as readonly GoalSdkHostModelInput[], codeToolsDecl); live();
           const sealedBindings = (profile as { bindings?: readonly PaidSealedBinding[] }).bindings ?? [];
@@ -779,7 +781,8 @@ function reserveWorkflowGoalPaidNativeFactory(lifetime: PreparedWorkflowGoalHost
               viewedUsed: ledger.used, deadline: entered + context.execution.limits.jobTimeoutMs - 1_000,
               signal: AbortSignal.any([signal, workflowGoalHostLifetimeSignal(lifetime)]),
               async mayStart() { live(); signal.throwIfAborted(); queue.assertMayStartRequest(); await assertGoalExecutionCaptureCurrent(capture); live(); },
-              lane: request => extension.lane.frame({ id: request.id, bindingId, context: request.context, signal: request.signal, onPayload: request.onPayload }) as never,
+              cleanupUnconfirmed: () => campaignAuthority.markCleanupUnconfirmed(),
+              lane: request => extension.lane.frame({ id: request.id, bindingId, context: request.context, signal: request.signal, onPayload: body => { live(); return request.onPayload(body); } }) as never,
               docker: { dockerPath: realpathSync(CODE_TOOLS_LIVE_DOCKER), endpoint: `unix://${join(homedir(), ".docker/run/docker.sock")}` } });
           } catch (error) {
             // A refusal before the frame loop (custody, staging, Docker support, Root drift) sent nothing: a known,

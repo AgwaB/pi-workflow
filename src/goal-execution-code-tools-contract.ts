@@ -1,6 +1,6 @@
 // V2-only host descriptor and conservative, offline price envelope. Not a grant.
 import { createHash } from 'node:crypto';
-import { scienceCodeToolsRoles, type ScienceCodeToolsProtocol, type ScienceStructure } from './goal-execution-science-request-plan.js';
+import { SCIENCE_CODE_TOOLS_INLINE_RESULT_BYTES, scienceCodeToolsRoles, type ScienceCodeToolsProtocol, type ScienceStructure } from './goal-execution-science-request-plan.js';
 
 export const codeToolsSha256 = (v: Uint8Array | string): string => createHash('sha256').update(v).digest('hex');
 export const CODE_TOOLS_IMAGE_ID = 'sha256:81c0aac584c3e136c75a8da272f5d08e45e1f2ae00701fbce768f490dd22164b' as const;
@@ -11,9 +11,13 @@ export const CODE_TOOLS_TOOL = Object.freeze({ name: 'sandbox_exec', description
     properties: Object.freeze({ command: Object.freeze({ type: 'string' }) }) }) });
 export const CODE_TOOLS_TOOL_SHA256 = codeToolsSha256(JSON.stringify(CODE_TOOLS_TOOL));
 export const CODE_TOOLS_OFFLINE_BINDING = 'code-tools-offline-fixture-v1' as const;
-export const CODE_TOOLS_SLOT_MS = 25_000;
+export const CODE_TOOLS_SLOT_MS = 115_000; // 90 command + 5 CLI grace + 20 setup/verification
 export const CODE_TOOLS_TURN_MS = 75_000;
-export const CODE_TOOLS_COMMAND_SECONDS = 20;
+export const CODE_TOOLS_COMMAND_SECONDS = 90;
+export const CODE_TOOLS_COMMAND_BYTES = 65_536;
+export const codeToolsInline = (limits: { maxToolResultBytes: number }) => limits.maxToolResultBytes === SCIENCE_CODE_TOOLS_INLINE_RESULT_BYTES;
+export const codeToolsSlotMs = (limits: { maxToolResultBytes: number }) => codeToolsInline(limits) ? CODE_TOOLS_SLOT_MS : 25_000;
+export const codeToolsCommandSeconds = (limits: { maxToolResultBytes: number }) => codeToolsInline(limits) ? CODE_TOOLS_COMMAND_SECONDS : 20;
 export const CODE_TOOLS_CONTROL_MS = 2_000;
 const keys = (v: unknown, fields: string[]): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
   && Object.keys(v).length === fields.length && fields.every(k => Object.hasOwn(v, k));
@@ -71,7 +75,7 @@ export function parseGoalCodeToolsHostSpec(v: unknown): GoalCodeToolsHostSpec {
     || typeof v.manifestPath !== 'string' || typeof v.candidateRoot !== 'string' || v.manifestPath === v.candidateRoot
     || v.manifestPath.startsWith(`${v.candidateRoot}/`)
     || !keys(v.retention, ['scope', 'retainDays', 'maxBytes']) || v.retention.scope !== 'run-private'
-    || !bounded(v.retention.retainDays, 1, 365) || !bounded(v.retention.maxBytes, 1, 128 * 1024 * 1024)
+    || !bounded(v.retention.retainDays, 1, 365) || !bounded(v.retention.maxBytes, 1, 256 * 1024 * 1024)
     || !keys(v.price, ['inputNanoUsd', 'outputNanoUsd', 'goalWorkWorstMicros'])
     || !bounded(v.price.inputNanoUsd, 1, 1_000_000) || !bounded(v.price.outputNanoUsd, 1, 1_000_000)
     || !bounded(v.price.goalWorkWorstMicros, 1, 1_000_000_000)) throw new Error('GOAL_CODE_TOOLS_HOST_SPEC');
@@ -92,7 +96,7 @@ export function codeToolsConsentLines(plan: ScienceCodeToolsProtocol & { structu
   const lines = [`B30: 30 tool slots per trial, at most ${roles.reduce((n, r) => n + r.maxModelTurns, 0)} model turns. No retry or slot transfer.`,
     `Roles (tool slots / model turns): ${roles.map(r => `${r.role} ${r.toolSlots}/${r.maxModelTurns}`).join(', ')}.`,
     `Only sandbox_exec(command), one call per turn; each role has a separate local Docker container. No network, /src read-only, /tmp 64 MiB, 1 CPU, 512 MiB, 128 PIDs, UID 65534.`,
-    `Per model turn: ${(spec ? codeToolsTurnMs(spec) : CODE_TOOLS_TURN_MS) / 1000}s; per tool slot: ${CODE_TOOLS_SLOT_MS / 1000}s plus owned cleanup. Context ≤${l.maxContextBytes} bytes / ${l.maxContextTokens} input tokens (includes framing reserve); output ≤${l.maxOutputTokens} tokens.`,
+    `Per model turn: ${(spec ? codeToolsTurnMs(spec) : CODE_TOOLS_TURN_MS) / 1000}s; per tool slot: ${codeToolsSlotMs(l) / 1000}s plus owned cleanup (${codeToolsCommandSeconds(l)}s command). Context ≤${l.maxContextBytes} bytes / ${l.maxContextTokens} input tokens (includes framing reserve); output ≤${l.maxOutputTokens} tokens.`,
     `Initial context ${l.maxInitialContextBytes} bytes; handoff ${l.maxHandoffBytesPerEdge} bytes/edge; assistant tool message ${l.maxAssistantToolBytes}, tool result ${l.maxToolResultBytes}, role answer ${l.maxRoleOutputBytes} bytes.`,
     spec && isCodeToolsLiveSpec(spec)
       ? `UNKNOWN retains a conservative reservation and stops; unconfirmed cleanup blocks further execution. Paid binding: ${spec.qualification!.name}@${spec.qualification!.version} (identity ${spec.qualification!.identityHash.slice(0, 12)}) ${spec.qualification!.model}, qualified by ${spec.qualification!.sha256.slice(0, 12)}; counted once per SDK stream call (provider-internal retries are not visible).`

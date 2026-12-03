@@ -54,6 +54,7 @@ import { arr, digest, goalHash, id, obj, parse, str } from "./goal-json.js";
 import { captureGoalExecutionInputs, type CapturedExecutionInputs } from "./goal-execution-capture.js";
 import { offlineCodeToolsProfileHash, parseCodeToolsManifest, qualifyCodeToolsDefinition, sealWorkflowGoalCodeToolsPlan } from "./goal-execution-code-tools-host.js";
 import { isCodeToolsLiveSpec } from "./goal-execution-code-tools-contract.js";
+import { assertCodeToolsCampaignAuthority } from "./goal-code-tools-campaign-authority.js";
 import { compileScienceRequestPlanV1, type ScienceCodeToolsPlan, type ScienceRequestPlan, type ScienceRefusal, type ScienceStructure } from "./goal-execution-science-request-plan.js";
 import type { GoalExecutionRequestPlanDeclaration } from "./goal-execution-policy.js";
 import { createTaskRunRecord, deriveRunStatus, fromProjectPath, queueRunLeaseAfterRelease, readCompiledWorkflow, readJson, readRunRecord, readWorkflowStopIntent, taskDir, toProjectPath, workflowRunDir, type RunLeaseAfterReleaseWait } from "./store.js";
@@ -4859,7 +4860,10 @@ function executionRouteQualifies(input: PolicyPreparation, scope: PolicyScopeSna
     // An offline fixture qualification is NOT production (including Goal-work) authority. Only the ONE
     // parent-qualified live binding (exact qualification identity in the sealed host spec) reaches the paid
     // consent; the private factory re-checks the live pinned provenance before any effect.
-    if (execution.requestPlan && "kind" in execution.requestPlan && !isCodeToolsLiveSpec(execution.requestPlan.host)) return false;
+    if (execution.requestPlan && "kind" in execution.requestPlan) {
+      if (!isCodeToolsLiveSpec(execution.requestPlan.host)) return false;
+      assertCodeToolsCampaignAuthority(host.confirm, goalHash(definition), input.cwd);
+    }
     if (derivedGoalInputs.get(input) || scope.ancestryRootRunId !== scope.parentRunId) return false;
     // P2: read-only references stay refused for every execution route EXCEPT the qualified live code-tools (v2) spec, whose
     // candidate tree must be R: the writable scope is observed byte-for-byte and bounded by the Goal JSON limit. The host
@@ -7738,6 +7742,8 @@ export function assertPreparedWorkflowGoalPolicyCurrent(input: PolicyPreparation
     throw new Error("Goal policy prepared admission is unavailable or mismatched");
   if (!captured.engine) throw new Error("Goal policy ordinary engine admission is unavailable");
   input.host.runtime.assertWorkflowEngineSession(captured.engine.session);
+  const definition = captured.engine.preview.definition, decl = definition.goal.authority.execution?.requestPlan;
+  if (decl && 'kind' in decl) assertCodeToolsCampaignAuthority(captured.host.confirm, goalHash(definition), input.cwd, input.ancestryRootRunId);
 }
 
 const hostLifetimeBrand: unique symbol = Symbol("workflow.goalHostLifetime");
@@ -7967,6 +7973,8 @@ export function assertWorkflowGoalHostLifetimeCurrent(handle: PreparedWorkflowGo
         workflowGoalProfileConfiguration(state.prepared) !== state.configuration)
       throw new Error("Goal original host admission/profile changed");
     state.preparation.runtime.assertWorkflowEngineSession(state.engine.session);
+    const definition = state.engine.preview.definition, decl = definition.goal.authority.execution?.requestPlan;
+    if (decl && 'kind' in decl) assertCodeToolsCampaignAuthority(state.preparation.host.confirm, goalHash(definition), state.binding.cwd, state.owner.rootRunId);
     assertWorkflowGoalProfileConfigurationCurrent(state.prepared, state.configuration, state.binding.policy);
     state.controller.signal.throwIfAborted();
   } catch (error) { void revokeGoalHostLifetime(state); throw error; }
@@ -8553,6 +8561,13 @@ export function prepareWorkflowGoalHostPostProducerVerifierPhase(lifetime: Prepa
 /** Host data projection only, not execution/paid permission. The native factory
  * must separately prove producer/request drain before staging work and obtain
  * the Goal consent envelope (re-checked at paid driver entry) before credentials or physical dispatch. */
+export function workflowGoalHostCodeToolsCampaignAuthority(handle: PreparedWorkflowGoalHostLifetime) {
+  assertWorkflowGoalHostLifetimeCurrent(handle);
+  const state = originalGoalHostLifetime(handle);
+  return assertCodeToolsCampaignAuthority(state.preparation.host.confirm,
+    goalHash(state.engine.preview.definition), state.binding.cwd, state.owner.rootRunId);
+}
+
 export function workflowGoalHostExecutionContext(handle: PreparedWorkflowGoalHostLifetime) {
   assertWorkflowGoalHostLifetimeCurrent(handle);
   const state = originalGoalHostLifetime(handle), definition = state.engine.preview.definition;
@@ -9327,6 +9342,8 @@ async function prepareWorkflowGoalPolicyRouted(input: PolicyPreparation, routeCe
     await recheck();
     // F5: synchronous post check; no await until preparedPolicies.set.
     assertWorkflowGoalExecutionAdmissionQualifiedNow(definition, () => executionQualifiedNow("post"), retireExecutionRoute);
+    const v2 = definition.goal.authority.execution?.requestPlan;
+    if (v2 && 'kind' in v2) assertCodeToolsCampaignAuthority(boundConfirm, goalHash(definition), input.cwd, input.ancestryRootRunId);
     const prepared = Object.freeze({ [policyAdmissionBrand]: true as const });
     preparedPolicies.set(prepared, { host: initialHost, runtime: initialHost.runtime, binding: policyPreparationBinding(input),
       engine: { session, preview, agents, workerAgent, recheckSources: async () => {

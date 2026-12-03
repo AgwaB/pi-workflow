@@ -6,7 +6,7 @@ import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rm, writeFile } 
 import { isAbsolute, join, normalize } from 'node:path';
 import { SCIENCE_CODE_TOOLS_SLOTS } from './goal-execution-science-request-plan.js';
 
-import { CODE_TOOLS_COMMAND_WRAPPER, CODE_TOOLS_IMAGE_ID } from './goal-execution-code-tools-contract.js';
+import { CODE_TOOLS_COMMAND_BYTES, CODE_TOOLS_COMMAND_WRAPPER, CODE_TOOLS_IMAGE_ID } from './goal-execution-code-tools-contract.js';
 export { CODE_TOOLS_IMAGE_ID } from './goal-execution-code-tools-contract.js';
 const HEX = /^[a-f0-9]{64}$/;
 const SAFE_ENV = ['HOME=/tmp', 'TMPDIR=/tmp', 'PATH=/usr/local/bin:/usr/bin:/bin', 'LANG=C.UTF-8', 'TZ=UTC', 'PYTHONHASHSEED=0', 'PYTHONPATH=/src'];
@@ -386,7 +386,7 @@ export async function createCodeToolsDockerBroker(options: CodeToolsDockerOption
       if (closed) return Promise.resolve({ kind: 'rejected', reason: 'closed' });
       if (used >= toolSlots) return Promise.resolve({ kind: 'rejected', reason: 'slot-limit' });
       used++;
-      if (typeof command !== 'string' || command.includes('\0') || Buffer.byteLength(command) > 65_536 || Buffer.from(command).toString() !== command)
+      if (typeof command !== 'string' || command.includes('\0') || Buffer.byteLength(command) > CODE_TOOLS_COMMAND_BYTES || Buffer.from(command).toString() !== command)
         return Promise.resolve({ kind: 'rejected', reason: 'invalid-command' });
       const combined = signal ? AbortSignal.any([signal, marker.signal]) : marker.signal;
       active = run(command, combined).catch(() => failed('exec-unconfirmed')).finally(() => { active = undefined; });

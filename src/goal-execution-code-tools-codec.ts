@@ -1,6 +1,6 @@
 // Exact wire for the detached synthetic binding, never an installed provider.
 import { readFileSync } from 'node:fs';
-import { CODE_TOOLS_TOOL, CODE_TOOLS_TOOL_SHA256, codeToolsSha256 } from './goal-execution-code-tools-contract.js';
+import { CODE_TOOLS_COMMAND_BYTES, CODE_TOOLS_TOOL, CODE_TOOLS_TOOL_SHA256, codeToolsInline, codeToolsSha256 } from './goal-execution-code-tools-contract.js';
 import type { ScienceCodeToolsPlan } from './goal-execution-science-request-plan.js';
 import type { GoalCodeToolsTranscriptCheck } from './goal-code-tools-scoring.js';
 import type { CodeToolsExecResult, CodeToolsStream } from './goal-execution-code-tools-docker.js';
@@ -15,7 +15,7 @@ const callId = (s: unknown): s is string => typeof s === 'string' && /^[A-Za-z0-
 export const timestamp = (frame: number, turn: number) => frame * 100 + turn * 2 + 1;
 export const data = (s: string | Uint8Array) => goalPaidToolBlob(typeof s === 'string' ? Buffer.from(s) : s);
 const commandFrom = (args: unknown) => exact(args, ['command']) && utf8(args.command) && !args.command.includes('\0')
-  && byteLength(args.command) <= 65_536 ? args.command : undefined;
+  && byteLength(args.command) <= CODE_TOOLS_COMMAND_BYTES ? args.command : undefined;
 
 export function rolePrompt(plan: ScienceCodeToolsPlan, frame: ScienceCodeToolsPlan['frames'][number], answers: Map<string, string>) {
   const { text, sha256, bytes, placeholders } = frame.prompt;
@@ -38,6 +38,15 @@ export function rolePrompt(plan: ScienceCodeToolsPlan, frame: ScienceCodeToolsPl
 interface ToolReply { role: 'toolResult'; toolCallId: string; toolName: 'sandbox_exec'; isError: boolean; timestamp: number; content: { type: 'text'; text: string }[] }
 export function toolReply(id: string, tick: number, result: CodeToolsExecResult, limit: number): ToolReply | undefined {
   if (result.kind !== 'ran' && (result.kind !== 'rejected' || result.reason !== 'invalid-command')) return;
+  if (codeToolsInline({ maxToolResultBytes: limit })) {
+    // Do not charge for nested JSON escaping in the model's text. Retain both full stream prefixes plus explicit markers.
+    const display = (s: CodeToolsStream) => s.prefix.toString('utf8') + (s.truncated ? `\n[truncated at ${s.prefix.length} bytes; read in smaller ranges]` : '');
+    const text = result.kind === 'ran' ? `${result.outcome}; exit code: ${result.exitCode ?? 'unknown'}\n--- stdout ---\n${display(result.stdout)}\n--- stderr ---\n${display(result.stderr)}` : 'invalid command';
+    const reply: ToolReply = { role: 'toolResult', toolCallId: id, toolName: 'sandbox_exec', timestamp: tick,
+      isError: result.kind !== 'ran' || result.outcome !== 'exit' || result.exitCode !== 0, content: [{ type: 'text', text }] };
+    // 6x for JSON controls, plus at most 1 KiB of framing. No second truncation should be reachable.
+    return byteLength(JSON.stringify(reply)) + 1 <= limit ? reply : undefined;
+  }
   const make = (n: number): ToolReply => {
     const payload = result.kind === 'ran' ? { outcome: result.outcome, exitCode: result.exitCode,
       truncated: result.stdout.truncated || result.stderr.truncated || n < result.stdout.prefix.length + result.stderr.prefix.length,
@@ -174,6 +183,9 @@ export function offlineCodeToolsCodec(plan: ScienceCodeToolsPlan): GoalCodeTools
 export const CODE_TOOLS_LIVE_SYSTEM = 'Complete the supplied task and return the requested JSON.';
 export const CODE_TOOLS_LIVE_CONTEXT_FORMAT_SHA256 = codeToolsSha256(JSON.stringify(['goal-code-tools-anthropic-context-v1',
   CODE_TOOLS_TOOL_SHA256, CODE_TOOLS_LIVE_SYSTEM, 'thinking-digest-placeholder-v1', 'pi-ai-context-v1', 'final-notice-v1']));
+export const CODE_TOOLS_INLINE_CONTEXT_FORMAT_SHA256 = codeToolsSha256(`${CODE_TOOLS_LIVE_CONTEXT_FORMAT_SHA256}:inline-streams-v1`);
+export const codeToolsLiveContextFormat = (plan: Pick<ScienceCodeToolsPlan, 'limits'>) => codeToolsInline(plan.limits)
+  ? CODE_TOOLS_INLINE_CONTEXT_FORMAT_SHA256 : CODE_TOOLS_LIVE_CONTEXT_FORMAT_SHA256;
 export type HiddenThinking = Map<string, Readonly<Record<string, unknown>>>;
 const MAX_THINKING = 1024 * 1024;
 /** The tools-off turn after the last tool result tells the model, as the 07h-claude-v1 sandbox did when the budget ran
@@ -235,10 +247,20 @@ export function liveExpand(wire: string, hidden: HiddenThinking) {
   }) });
   return { systemPrompt: parsed.systemPrompt, messages, ...(parsed.tools ? { tools: parsed.tools } : {}) };
 }
+
+/** Byte-fallback upper estimate for text/tokenizable input, with fixed allowance for provider framing.
+ * Each text string is counted decoded; structured tool arguments are counted with escapes. */
+export function codeToolsInputEstimate(value: unknown): number {
+  if (typeof value === 'string') return byteLength(value) + 4;
+  if (Array.isArray(value)) return 4 + value.reduce<number>((n, v) => n + codeToolsInputEstimate(v), 0);
+  if (value && typeof value === 'object') return 8 + Object.entries(value).reduce((n, [k, v]) => n + k.length + 4
+    + (k === 'arguments' || k === 'input' ? byteLength(JSON.stringify(v) ?? '') : codeToolsInputEstimate(v)), 0);
+  return 12;
+}
 export function liveCodeToolsCodec(plan: ScienceCodeToolsPlan, envelope: LiveEnvelope): GoalCodeToolsTranscriptCheck {
   const equal = (actual: Uint8Array, expected: string) => Buffer.from(actual).equals(Buffer.from(expected));
   const object = (input: Uint8Array) => JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(input));
-  return Object.freeze<GoalCodeToolsTranscriptCheck>({ contextFormatSha256: CODE_TOOLS_LIVE_CONTEXT_FORMAT_SHA256, checkContext(input) {
+  return Object.freeze<GoalCodeToolsTranscriptCheck>({ contextFormatSha256: codeToolsLiveContextFormat(plan), checkContext(input) {
     const frame = plan.frames[input.frame];
     if (!frame || frame.role !== input.role || input.scope.planSha256 !== plan.planSha256 || input.history.length !== input.turn
       || (input.toolsEnabled && input.turn >= frame.toolSlots)) return false;

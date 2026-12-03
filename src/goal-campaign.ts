@@ -27,7 +27,9 @@
 // (its own claim and run-consent record). At most perShard restarts per shard and perCampaign per campaign; any other
 // UNKNOWN still stops the campaign. A binding without the rule (older consents) never restarts anything.
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { readFile, readdir, realpath, unlink } from "node:fs/promises";
+import { assertCodeToolsOwnerApproval, registerCodeToolsCampaignConfirm } from "./goal-code-tools-campaign-authority.js";
 import { dirname, join, resolve, sep } from "node:path";
 import { compileScienceCodeToolsShardPlanV2, verifyScienceCodeToolsShardTableV2, verifyScienceShardTable, type ScienceShardTable } from "./goal-execution-science-shard-table.js";
 import { GOAL_CONSENT_CANCEL, GOAL_CONSENT_CHANGE, GOAL_CONSENT_RUN, formatCostCap, wrapGoalConsentText } from "./goal-consent-summary.js";
@@ -214,7 +216,7 @@ export type GoalCampaignStopReason = "drift" | "unknown" | "infrastructure" | "s
 	/** IZ-N1: the next shard was already started by another campaign of the same table; it never starts again. */
 	| "already-run"
 	/** JP: another worker of this table stopped (UNKNOWN, drift, tamper, ...) and wrote a table stop: no new run starts. */
-	| "table-stopped";
+	| "table-stopped" | "cleanup-unconfirmed";
 export interface GoalCampaignLedger {
 	readonly schema: "goal-campaign-ledger-v1"; readonly campaignId: string; readonly bindingSha256: string;
 	readonly stopLineMicros: number; readonly perRunCeiling: number; readonly expectedRunMs: number | null;
@@ -248,6 +250,7 @@ export type GoalCampaignStepResult = GoalCampaignDecision | { readonly kind: "ra
 export interface GoalCampaignRunOutcome {
 	readonly status: "achieved" | "not-achieved" | "format-failure" | "unknown" | "infrastructure" | "interrupted";
 	readonly requests: number | null; readonly settledCostMicros: number | null;
+	readonly cleanupUnconfirmed?: true;
 	/** JK: the Goal run's own records show it failed in Goal setup before its paid lane started (no paid frame sent). */
 	readonly orchestrationOnly?: boolean;
 	/** JV-C3: the run's goal-paid-unknown evidence shows every failed paid frame provably unbilled (v2 restart rule only). */
@@ -269,7 +272,9 @@ export interface GoalCampaignRunPort {
 	/** Binding digest recomputed NOW from the plan files, the pin and the launch facts. */
 	currentBindingSha256(): Promise<string>;
 	start(shard: GoalCampaignShard, authority: { readonly campaignId: string; readonly bindingSha256: string; readonly index: number;
-		readonly attempt?: number }): Promise<string>;
+		readonly attempt?: number; readonly signal?: AbortSignal }): Promise<string>;
+	/** v2: cancel a newly handed-off run if durable cancel won the starting race. */
+	cancel?(goalRunId: string): Promise<void>;
 	wait(goalRunId: string): Promise<GoalCampaignRunOutcome>;
 	/** After restart: the settled outcome of a recorded run, or null when it cannot be observed. */
 	observe(goalRunId: string): Promise<GoalCampaignRunOutcome | null>;
@@ -457,6 +462,13 @@ async function readGoalCampaignCodeToolsPlan(path: string, root: string, raw: Re
 		efforts: [...new Set(table.profiles.map(p => p.effort))], tasks: table.tasks.map(t => t.id), structures: [...table.structures],
 		repetitions: table.repetitions, shards, cost: null, roleModels: [...roleModels].sort(),
 		codeTools: { kind, limits, resultRule, retentionRule, roleFrames, toolSlots, maxModelTurns, tableWorstMicros, maxRunWorstMicros } };
+}
+
+export function assertGoalCampaignCodeToolsApproval(plan: GoalCampaignPlan, workspace: string): void {
+	if (!plan.codeTools || !goalCampaignCodeToolsQualified(plan.shards)) return refuse("code-tools paid campaigns are disabled");
+	const digest = sha(canonical(plan.shards.map(({ definitionPath: _ownedPath, ...shard }) => shard)));
+	if (digest !== plan.shardListSha256) return refuse("code-tools shard-list digest differs");
+	assertCodeToolsOwnerApproval(plan, workspace);
 }
 
 function formatGoalCampaignCodeToolsConsent(plan: GoalCampaignPlan, bindingSha256: string, stop: number, width: number): string {
@@ -939,8 +951,8 @@ async function stopTampered(store: GoalCampaignStore, fallback: GoalCampaignLedg
 	return await stopWith(store, fallback, now, "tampered");
 }
 
-async function stopWith(store: GoalCampaignStore, fallback: GoalCampaignLedger | null, now: () => number,
-	reason: "tampered" | "superseded"): Promise<{ readonly kind: "stopped"; readonly reason: "tampered" | "superseded" }> {
+async function stopWith<R extends 'tampered' | 'superseded' | 'cleanup-unconfirmed'>(store: GoalCampaignStore, fallback: GoalCampaignLedger | null, now: () => number,
+	reason: R): Promise<{ readonly kind: 'stopped'; readonly reason: R }> {
 	reverified.delete(store);
 	const trusted = trustedLedger.get(store);
 	let ledger = (trusted ? JSON.parse(trusted) : fallback) as GoalCampaignLedger | null;
@@ -988,6 +1000,34 @@ const asRunEntry = (entry: GoalCampaignJournalEntry): GoalCampaignJournalEntry =
 const journalGenesis = (tableSha256: string) => sha(`goal-campaign-journal-v1:${tableSha256}`);
 /** <project>/.pi/workflow-campaign-journal/table-<sha> for a campaign folder <project>/.pi/workflow-campaigns/<id>. */
 const journalDirOf = (store: GoalCampaignStore) => journalDir(dirname(dirname(store.dir)), store.consent.binding.tableSha256);
+const codeToolsCleanupPath = (store: GoalCampaignStore) => join(journalDirOf(store), 'cleanup-unconfirmed.json');
+function codeToolsCleanupFenced(store: GoalCampaignStore): boolean {
+	if (!store.consent.binding.codeTools) return false;
+	try { lstatSync(codeToolsCleanupPath(store)); return true; }
+	catch (error) { return (error as NodeJS.ErrnoException).code !== 'ENOENT'; }
+}
+async function recordCodeToolsCleanupFence(store: GoalCampaignStore, index: number) {
+	if (!store.consent.binding.codeTools) return;
+	const path = codeToolsCleanupPath(store);
+	// Deliberately not a Goal run lease write: cleanup can fail while the run's own lease is being revoked.
+	let fd: number;
+	try { fd = openSync(path, 'wx', 0o600); }
+	catch (error) { if ((error as NodeJS.ErrnoException).code === 'EEXIST') return; throw error; }
+	try { writeFileSync(fd, JSON.stringify({ schema: 'goal-code-tools-cleanup-stop-v1', campaignId: store.campaignId, index })); fsyncSync(fd); }
+	finally { closeSync(fd); }
+	await syncFileAndDirectory(path);
+}
+// Keyed by directory because the cancel command opens its own store handle. A durable read also covers other sessions.
+const codeToolsStarts = new Map<string, AbortController>();
+const codeToolsApprovedPlans = new WeakMap<GoalCampaignStore, GoalCampaignPlan>();
+function assertCodeToolsControlCurrent(store: GoalCampaignStore, existingRun = false) {
+	if (!existingRun && codeToolsCleanupFenced(store)) return refuse('code-tools cleanup unconfirmed');
+	codeToolsStarts.get(store.dir)?.signal.throwIfAborted();
+	try {
+		const data: unknown = JSON.parse(readFileSync(join(store.dir, 'control.json'), 'utf8'));
+		if (!isRecord(data) || data.cancel !== false) return refuse('code-tools campaign cancelled');
+	} catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+}
 function journalDir(piDir: string, tableSha256: string): string {
 	if (!HEX.test(tableSha256)) refuse("table digest invalid");
 	return join(piDir, "workflow-campaign-journal", `table-${tableSha256}`);
@@ -1485,8 +1525,9 @@ async function stepLocked(store: GoalCampaignStore, port: GoalCampaignRunPort, n
 			await recordInfraFailed(store, ledger, run, now, outcome);
 			return { kind: "ran", index: run.index, status: "infra-failed" };
 		}
-		settle(ledger, run, outcome, now(), ceiling, await unknownTrialRoom(store, ledger));
-		const after = decideGoalCampaignStep(ledger, live ?? ledger.bindingSha256, control, now());
+		await settleOwnedRun(store, ledger, run, outcome, now(), await unknownTrialRoom(store, ledger));
+		const after = codeToolsCleanupFenced(store) ? { kind: 'stopped', reason: 'cleanup-unconfirmed' } as const
+			: decideGoalCampaignStep(ledger, live ?? ledger.bindingSha256, control, now());
 		if (after.kind === "stopped" || after.kind === "paused") finish(ledger, after);
 		else if (run.status === "paused") ledger.state = "paused";
 		ledger.updatedAt = now(); await store.writeLedger(ledger);
@@ -1509,6 +1550,15 @@ async function stepLocked(store: GoalCampaignStore, port: GoalCampaignRunPort, n
 		return await waitRun(store, port, ledger, run, now);
 	}
 	if (decision.kind === "start" && run) {
+		if (codeToolsCleanupFenced(store)) return await stopWith(store, ledger, now, 'cleanup-unconfirmed');
+		if (store.consent.binding.codeTools) {
+			const current = await readGoalCampaignPlan(store.consent.planPath);
+			assertGoalCampaignCodeToolsApproval(current, dirname(current.planPath));
+			if (current.tableSha256 !== store.consent.binding.tableSha256 || current.shardListSha256 !== store.consent.binding.shardListSha256
+				|| dirname(current.planPath) !== dirname(dirname(dirname(store.dir))) || canonical(current.shards) !== canonical(store.shards))
+				return refuse('code-tools approved plan differs');
+			codeToolsApprovedPlans.set(store, current);
+		}
 		// JP: before EVERY start of a worker: a table stop by any worker, then the SHARED stop line: table-wide settled cost
 		// (every worker, from the per-table journal) + the start bound of every run still going in ANY worker.
 		const partitionStop = await sharedStartCheck(store, ledger);
@@ -1535,10 +1585,14 @@ async function stepLocked(store: GoalCampaignStore, port: GoalCampaignRunPort, n
 		await appendJournal(store, { type: "claim", campaignId: store.campaignId, index: shard.index,
 			...(store.consent.binding.partition !== undefined ? { boundMicros: store.consent.binding.inFlightBoundMicros } : {}) }, now());
 		let goalRunId: string;
+		const controller = shard.codeTools ? new AbortController() : undefined;
+		if (controller) codeToolsStarts.set(store.dir, controller);
 		try {
+			if (controller) assertCodeToolsControlCurrent(store);
 			goalRunId = await port.start(shard, { campaignId: store.campaignId, bindingSha256: ledger.bindingSha256, index: shard.index,
-				...(attempt ? { attempt } : {}) });
+				...(attempt ? { attempt } : {}), ...(controller ? { signal: controller.signal } : {}) });
 		} catch (error) {
+			if (controller) codeToolsStarts.delete(store.dir);
 			// IX-L4: the campaign confirm never said yes and a pause/cancel arrived in the starting window: the runtime created
 			// no run (a declined consent creates none), so the shard is not started; the campaign pauses (or is cancelled).
 			const held = await store.readControl();
@@ -1552,7 +1606,7 @@ async function stepLocked(store: GoalCampaignStore, port: GoalCampaignRunPort, n
 				return result;
 			}
 			// The normal Goal launch refused or failed: whether anything was sent is not known here. IZ: the refusal is kept.
-			settle(ledger, run, null, now(), ceiling);
+			await settleOwnedRun(store, ledger, run, null, now());
 			const stop = { kind: "stopped", reason: "unknown" } as const;
 			finish(ledger, stop); ledger.stopDetail = `run ${shard.index} did not start: ${(error instanceof Error ? error.message : String(error)).slice(0, 300)}`;
 			ledger.updatedAt = now(); await store.writeLedger(ledger);
@@ -1560,9 +1614,13 @@ async function stepLocked(store: GoalCampaignStore, port: GoalCampaignRunPort, n
 			return stop;
 		}
 		run.goalRunId = goalRunId; run.status = "running"; ledger.updatedAt = now();
-		await store.writeLedger(ledger);
-		await journalRun(store, run, now());
-		return await waitRun(store, port, ledger, run, now);
+		try {
+			await store.writeLedger(ledger);
+			// Cancel may have seen a starting ledger with no id. Now either the command sees the id or this recheck does.
+			if (controller && ((await store.readControl()).cancel || controller.signal.aborted)) await port.cancel?.(goalRunId).catch(() => undefined);
+			await journalRun(store, run, now());
+			return await waitRun(store, port, ledger, run, now);
+		} finally { if (controller) codeToolsStarts.delete(store.dir); }
 	}
 	// A binding that cannot be recomputed (a pinned file changed or vanished) is drift too.
 	if (decision.kind === "stopped" && decision.reason === "drift" && live !== ledger.bindingSha256 && ledger.state === "running") {
@@ -1584,6 +1642,24 @@ export class GoalCampaignDetachedError extends Error {
 	constructor() { super("campaign runner stopped by its Pi session"); this.name = "GoalCampaignDetachedError"; }
 }
 
+/** One v2 settlement rule for blocked, UNKNOWN, orphan, unreadable/lost wait and invalid observations.
+ * The observed subtotal is already Goal + known paid usage; the sealed price is a whole-run fallback, not an addend. */
+export function goalCampaignCodeToolsSettlement(shard: GoalCampaignShard, outcome: GoalCampaignRunOutcome | null, ceiling: number): GoalCampaignRunOutcome | null {
+	if (!shard.codeTools) return outcome;
+	const observed = count(outcome?.settledCostMicros) ? outcome!.settledCostMicros! : 0;
+	if (outcome && outcome.status !== 'unknown' && outcome.status !== 'interrupted' && count(outcome.settledCostMicros)
+		&& (outcome.requests === null ? outcome.status !== 'achieved' : count(outcome.requests) && outcome.requests <= ceiling)) return outcome;
+	return { ...outcome, status: 'unknown', requests: outcome?.requests ?? null,
+		settledCostMicros: Math.max(shard.codeTools.price.runWorstMicros, observed) };
+}
+
+async function settleOwnedRun(store: GoalCampaignStore, ledger: GoalCampaignLedger, run: GoalCampaignRunEntry,
+	outcome: GoalCampaignRunOutcome | null, now: number, trialRoom = false) {
+	if (outcome?.cleanupUnconfirmed) await recordCodeToolsCleanupFence(store, run.index);
+	settle(ledger, run, goalCampaignCodeToolsSettlement(store.shards[run.index - 1]!, outcome, store.consent.binding.perRunCeiling),
+		now, store.consent.binding.perRunCeiling, trialRoom);
+}
+
 async function waitRun(store: GoalCampaignStore, port: GoalCampaignRunPort, ledger: GoalCampaignLedger, run: GoalCampaignRunEntry,
 	now: () => number): Promise<GoalCampaignStepResult> {
 	let outcome: GoalCampaignRunOutcome | null;
@@ -1594,6 +1670,10 @@ async function waitRun(store: GoalCampaignStore, port: GoalCampaignRunPort, ledg
 			return { kind: "paused" };
 		}
 		outcome = null;
+		if (store.shards[run.index - 1]?.codeTools) {
+			const observed = await port.observe(run.goalRunId!).catch(() => null);
+			if (observed) outcome = { ...observed, status: 'unknown' };
+		}
 	}
 	// IX-L4: a cancel during the run is reported as cancelled (the run keeps its own honest status, e.g. UNKNOWN usage).
 	const cancelled = (await store.readControl()).cancel;
@@ -1602,8 +1682,8 @@ async function waitRun(store: GoalCampaignStore, port: GoalCampaignRunPort, ledg
 		await recordInfraFailed(store, ledger, run, now, outcome);
 		return { kind: "ran", index: run.index, status: "infra-failed" };
 	}
-	settle(ledger, run, outcome, now(), store.consent.binding.perRunCeiling, await unknownTrialRoom(store, ledger));
-	const reason: GoalCampaignStopReason | undefined = cancelled ? "cancelled" : STOPPING[run.status];
+	await settleOwnedRun(store, ledger, run, outcome, now(), await unknownTrialRoom(store, ledger));
+	const reason: GoalCampaignStopReason | undefined = codeToolsCleanupFenced(store) ? 'cleanup-unconfirmed' : cancelled ? "cancelled" : STOPPING[run.status];
 	if (reason) finish(ledger, { kind: "stopped", reason });
 	else if (run.status === "paused") ledger.state = "paused";
 	ledger.updatedAt = now(); await store.writeLedger(ledger);
@@ -1687,6 +1767,7 @@ function storeFor(dir: string, consent: GoalCampaignConsentRecord, shards: reado
 			}
 		},
 		async requestControl(action) {
+			if (action === "cancel") codeToolsStarts.get(dir)?.abort();
 			const current = await this.readControl();
 			await writeJsonAtomicDurable(controlPath, action === "cancel" ? { pause: current.pause, cancel: true }
 				: { pause: action === "pause", cancel: current.cancel });
@@ -1712,6 +1793,14 @@ async function createLocked(cwd: string, plan: GoalCampaignPlan, terms: GoalCamp
 	rebounds?: readonly GoalCampaignRebound[]): Promise<GoalCampaignStore> {
 	if ((plan.codeTools || plan.shards.some(s => s.codeTools)) && !goalCampaignCodeToolsQualified(plan.shards))
 		return refuse("code-tools paid campaigns are disabled");
+	if (plan.codeTools) {
+		assertGoalCampaignCodeToolsApproval(plan, await realpath(cwd));
+		// Re-derive from pinned files at the effect boundary, not just from the caller's in-memory DTO.
+		const current = await readGoalCampaignPlan(plan.planPath);
+		assertGoalCampaignCodeToolsApproval(current, await realpath(cwd));
+		if (canonical(plan) !== canonical(current) || dirname(current.planPath) !== await realpath(cwd))
+			return refuse('code-tools approved workspace or plan differs');
+	}
 	const { binding, bindingSha256 } = goalCampaignBinding(plan, terms);
 	let carried: GoalCampaignLedger | undefined;
 	if (previous) {
@@ -1981,8 +2070,8 @@ function previewMatchesEnvelope(store: GoalCampaignStore, shard: GoalCampaignSha
 export function goalCampaignRunConfirm(store: GoalCampaignStore, shard: GoalCampaignShard, tableId: string,
 	liveBindingSha256: () => Promise<string>, now: () => number = Date.now,
 	signInOf: (models: readonly string[]) => string = goalCampaignSignIn): (preview: object) => Promise<boolean> {
-	let used = false;
-	return async (preview: object): Promise<boolean> => {
+	let used = false, confirmed = false;
+	const confirm = async (preview: object): Promise<boolean> => {
 		if (used) return false;
 		used = true;
 		try {
@@ -2036,12 +2125,30 @@ export function goalCampaignRunConfirm(store: GoalCampaignStore, shard: GoalCamp
 			const others = ledger.runs.filter((entry) => entry !== run && (entry.status === "starting" || entry.status === "running"));
 			if (ledger.state !== "running" || control.pause || control.cancel || run?.status !== "starting"
 				|| others.some((entry) => entry.status === "starting") || others.length >= goalCampaignConcurrency(store.consent.binding)) return false;
-			return await recordCampaignRunConsent(store, shard, fingerprint, request, sha(canonical(JSON.parse(JSON.stringify(preview)))), now(),
+			if (shard.codeTools) assertCodeToolsControlCurrent(store);
+			confirmed = await recordCampaignRunConsent(store, shard, fingerprint, request, sha(canonical(JSON.parse(JSON.stringify(preview)))), now(),
 				attemptOf(run));
+			if (shard.codeTools) assertCodeToolsControlCurrent(store);
+			return confirmed;
 		} catch {
+			confirmed = false;
 			return false;
 		}
 	};
+	if (shard.codeTools && store.consent.binding.codeTools && liveConsent.has(store) && store.shards[shard.index - 1] === shard && codeToolsStarts.has(store.dir)) {
+		const workspace = dirname(store.consent.planPath);
+		registerCodeToolsCampaignConfirm(confirm, { workspace, definitionHash: shard.codeTools.definitionHash,
+			check(requireConfirmed) {
+				if (!liveConsent.has(store) || (requireConfirmed && !confirmed)) return refuse('code-tools run consent is missing');
+				const approved = codeToolsApprovedPlans.get(store);
+				if (!approved || approved.tableId !== tableId || approved.tableSha256 !== store.consent.binding.tableSha256
+					|| approved.shardListSha256 !== store.consent.binding.shardListSha256) return refuse('code-tools run approval is missing');
+				assertCodeToolsOwnerApproval(approved, workspace);
+				assertCodeToolsControlCurrent(store, requireConfirmed);
+			},
+			markCleanupUnconfirmed: () => recordCodeToolsCleanupFence(store, shard.index) });
+	}
+	return confirm;
 }
 
 /** IU: whether the campaign confirm of this shard really said yes (its record exists, bound to this campaign and shard).

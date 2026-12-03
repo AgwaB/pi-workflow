@@ -1,29 +1,31 @@
 #!/bin/bash
-# Owner launcher for the code-tools v2 07h pilot (~/goal-code-pilot-06; tables 01-05 in ~/goal-code-pilot-01..05 are consumed records). Never reads credential files.
-#   goal-pi-codetools.sh --check          offline checks only (no model, no network; Docker rehearsal with --network none)
-#   goal-pi-codetools.sh [pi args...]     the same checks, then the CT Pi host with an exclusive extension set
+# Owner launcher for a locally approved code-tools v2 workspace. Never reads credentials during --check.
+#   goal-pi-codetools.sh --check WORKSPACE        offline checks only (no model/network; local Docker rehearsal)
+#   goal-pi-codetools.sh WORKSPACE [pi args...]   same checks, then the CT Pi host with an exclusive extension set
 #                                         (--no-extensions -e <pinned sign-in entry> -e <this checkout src/extension.ts>)
 # Paid model turns start only after the campaign consent screen (Run) inside Pi.
 set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
 NODE=/Users/toby/.nvm/versions/node/v24.22.2/bin/node
 DOCKER=/opt/homebrew/bin/docker
-WS="$HOME/goal-code-pilot-06"
 CHECK=0
-if [[ "${1:-}" == --check ]]; then
-  CHECK=1; shift
-  [[ "$#" == 0 ]] || { printf '%s\n' 'usage: goal-pi-codetools.sh --check | goal-pi-codetools.sh [pi args...]' >&2; exit 64; }
+if [[ "${1:-}" == --check ]]; then CHECK=1; shift; fi
+if [[ "$#" == 0 || "${1:-}" != /* || ( $CHECK == 1 && "$#" != 1 ) ]]; then
+  printf '%s\n' 'usage: goal-pi-codetools.sh --check /absolute/workspace | goal-pi-codetools.sh /absolute/workspace [pi args...]' >&2
+  exit 64
 fi
+WS="$1"; shift
 [[ -x "$NODE" && -x "$DOCKER" && -S "$HOME/.docker/run/docker.sock" && -f "$ROOT/src/extension.ts" && -d "$WS" ]] || {
   printf '%s\n' 'Missing fixed Node, local Docker CLI/socket, checkout entry or the pilot workspace.' >&2
   exit 1
 }
 [[ -f "$ROOT/.tmp/unit/goal-execution-code-tools-live.js" ]] || { printf '%s\n' 'Run `npm run test:build` in the checkout first.' >&2; exit 1; }
 clean=(/usr/bin/env -i "HOME=$HOME" PATH=/usr/bin:/bin TMPDIR=/private/tmp LANG=C)
-echo "== 1/3 pilot table (real 07h, sonnet-5-5 high, S0 x2, B30): byte-exact re-derivation, admission, consent preview =="
+echo "== 1/3 code-tools table: byte-exact re-derivation, admission, owner approval, consent preview =="
 "${clean[@]}" "$NODE" "$ROOT/tools/pilot/prepare-goal-codetools.mjs" --verify "$WS"
 echo "== 2/3 qualification, pinned sign-in identity, CT Pi host, Docker presence =="
-FACTS=$("${clean[@]}" "$NODE" "$ROOT/tools/pilot/check-goal-codetools.mjs" "$WS") || { printf '%s\n' "$FACTS" >&2; echo 'Check failed: do not start.' >&2; exit 1; }
+FACT_POLICY='(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal "/dev/null"))(deny file-read-data (regex #"/(auth[.]json|anthropic-auth-[^/]*[.]json|[.]env[^/]*|[Mm][Cc][Pp][^/]*[.]json|[^/]+[.](pem|key|p12))$"))'
+FACTS=$("${clean[@]}" /usr/bin/sandbox-exec -p "$FACT_POLICY" "$NODE" "$ROOT/tools/pilot/check-goal-codetools.mjs" "$WS") || { printf '%s\n' "$FACTS" >&2; echo 'Check failed: do not start.' >&2; exit 1; }
 "${clean[@]}" "$NODE" -e 'for (const c of JSON.parse(process.argv[1]).checks) console.log(`  [${c.ok ? "v" : "x"}] ${c.label}${c.detail ? ` (${c.detail})` : ""}`)' "$FACTS"
 echo "== 3/3 pinned converter tool surface + fixed Docker rehearsal (no provider request) =="
 "${clean[@]}" "$NODE" "$ROOT/tools/release/qualify-code-tools-binding.mjs" --docker-rehearsal "$DOCKER" "unix://$HOME/.docker/run/docker.sock" >/dev/null
