@@ -1,6 +1,7 @@
 // Parent-operated fixed qualification only. This cannot open a Goal campaign or accept any task inputs.
-import { ANTHROPIC_CODE_TOOLS_PROBE as P, ANTHROPIC_PROBE_COMMANDS as COMMANDS, anthropicProbeContext,
+import { ANTHROPIC_CODE_TOOLS_PROBE as P, ANTHROPIC_PROBE_COMMANDS as COMMANDS, anthropicProbeContext, anthropicCodeToolsProbe,
   refineProbeToolSurface, type AnthropicProbeUse } from './goal-execution-code-tools-anthropic.js';
+import type { CodeToolsAnthropicModel } from './goal-code-tools-qualification-pins.js';
 import { exact, utf8 } from './goal-execution-code-tools-codec.js';
 import { openGoalExtensionPaidWire, validateGoalExtensionModelDto, GOAL_EXTENSION_STREAM_CALL_COUNTING_NOTE,
   type GoalExtensionWireRecord } from './goal-execution-extension-wire.js';
@@ -17,7 +18,8 @@ const fail = (code: string): never => { throw new Error(`QUALIFICATION_${code}`)
 const fixedOutput = (turn: number) => turn === 0 ? 'probe-one\n' : '1\n';
 const replayBytes = 32 * 1024; // report/replay memory limit, not an OAuth wire cap
 
-function probePayload(body: unknown, history: readonly AnthropicProbeUse[]) {
+function probePayload(body: unknown, history: readonly AnthropicProbeUse[], model: CodeToolsAnthropicModel) {
+  const P = anthropicCodeToolsProbe(model);
   if (!plain(body) || body.model !== P.model || body.max_tokens !== P.maxTokens || body.stream !== true
     || !exact(body.output_config, ['effort']) || body.output_config.effort !== P.effort
     || !exact(body.thinking, ['type', 'display']) || body.thinking.type !== 'adaptive' || body.thinking.display !== 'summarized'
@@ -45,7 +47,8 @@ function probePayload(body: unknown, history: readonly AnthropicProbeUse[]) {
   return refineProbeToolSurface(body, history.length < P.maxTools);
 }
 
-function parseMessage(message: unknown, turn: number, history: readonly AnthropicProbeUse[]) {
+function parseMessage(message: unknown, turn: number, history: readonly AnthropicProbeUse[], model: CodeToolsAnthropicModel) {
+  const P = anthropicCodeToolsProbe(model);
   if (!plain(message) || message.role !== 'assistant' || message.provider !== P.provider || message.api !== P.api
     || message.model !== P.model || !Array.isArray(message.content) || message.content.length > 16) return fail('MESSAGE');
   const replay: object[] = [];
@@ -85,11 +88,12 @@ function wireSummary({ transport: _private, ...record }: GoalExtensionWireRecord
 
 export async function qualifyRegisteredCodeToolsProbe(input: {
   registry: unknown; raw: object;
+  model?: CodeToolsAnthropicModel;
   runFixedCommand: (command: typeof COMMANDS[number], signal?: AbortSignal) => Promise<string>;
   assertHostCurrent?: () => void;
   signal?: AbortSignal;
 }) {
-  const { registry, raw } = input;
+  const { registry, raw } = input, P = anthropicCodeToolsProbe(input.model);
   for (const [key, want] of [['api', P.api], ['provider', P.provider], ['id', P.model]] as const)
     if (Object.getOwnPropertyDescriptor(raw, key)?.value !== want) return fail('BINDING');
   const captured = captureGoalSdkExtensionProvenance(registry, raw, P.provider, P.model);
@@ -103,11 +107,11 @@ export async function qualifyRegisteredCodeToolsProbe(input: {
       stage = 'stream';
       const signal = input.signal ? AbortSignal.any([AbortSignal.timeout(120_000), input.signal]) : AbortSignal.timeout(120_000);
       signal.throwIfAborted();
-      const context = anthropicProbeContext(history), transport = openGoalRequestTransportScope();
+      const context = anthropicProbeContext(history, P.model), transport = openGoalRequestTransportScope();
       const payload = { captured: 0, pairedResults: history.length, toolsDeclared: turn < P.maxTools };
       const replay = [...history];
       const result = await transport.run(() => wire.frame(context, signal, body => {
-        const refined = probePayload(body, replay);
+        const refined = probePayload(body, replay, P.model);
         payload.captured++;
         return refined;
       }));
@@ -126,7 +130,7 @@ export async function qualifyRegisteredCodeToolsProbe(input: {
       const usage = record.usage;
       if (!usage || usage.output < 1 || usage.output > P.maxTokens || usage.input + usage.cacheRead + usage.cacheWrite < 1) return fail('USAGE');
       stage = 'response';
-      const parsed = parseMessage(result.message, turn, history);
+      const parsed = parseMessage(result.message, turn, history, P.model);
       receipt.response = parsed.shape;
       if (parsed.call) {
         stage = 'docker';

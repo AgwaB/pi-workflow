@@ -9,7 +9,7 @@ import { loadProbeRegistry, probePackageDir } from '../../tools/release/code-too
 import { InMemoryCredentialStore } from '@earendil-works/pi-ai';
 
 // Load an attributed fake through the real Pi loader, registry and v1 wire. No real extension/import of auth state, no network.
-async function setup(t, outcome) {
+async function setup(t, outcome, model = 'claude-sonnet-5-5') {
   const scratch = mkdtempSync(fileURLToPath(new URL('../../.tmp/qualification-test-', import.meta.url)));
   const agentDir = join(scratch, 'agent'), pkg = probePackageDir(agentDir);
   const previous = process.env.PI_CODING_AGENT_DIR;
@@ -21,11 +21,11 @@ async function setup(t, outcome) {
   });
   mkdirSync(join(pkg, 'dist'), { recursive: true });
   writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: '@cortexkit/pi-anthropic-auth', version: '2.6.0', type: 'module', pi: { extensions: ['dist/index.js'] } }));
-  const bodies = [0, 1, 2].map(turn => JSON.parse(probeGolden(turn)));
+  const bodies = [0, 1, 2].map(turn => JSON.parse(probeGolden(turn, model)));
   const program = `import assert from 'node:assert/strict';
 import { channel } from 'node:diagnostics_channel';
 const bodies = ${JSON.stringify(bodies)}, outcome = ${JSON.stringify(outcome)};
-const model = { id: 'claude-sonnet-5-5', name: 'Test', api: 'cortexkit-anthropic-messages', provider: 'anthropic',
+const model = { id: ${JSON.stringify(model)}, name: 'Test', api: 'cortexkit-anthropic-messages', provider: 'anthropic',
   baseUrl: 'https://example.invalid', reasoning: true, input: ['text'], contextWindow: 200000, maxTokens: 2048,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
 const sends = channel('undici:request:create');
@@ -68,10 +68,10 @@ export default function fake(pi) {
   // In-memory only (no credential file): a dummy api-key entry makes the provider configured, as a signed-in real session is.
   const credentials = new InMemoryCredentialStore();
   await credentials.modify('anthropic', () => ({ type: 'api_key', key: 'fixture-not-a-key' }));
-  const binding = await loadProbeRegistry(scratch, agentDir, { credentials }), commands = [];
+  const binding = await loadProbeRegistry(scratch, agentDir, { credentials, model }), commands = [];
   t.after(() => binding.close());
   const runFixedCommand = async cmd => { commands.push(cmd); return commands.length === 1 ? 'probe-one\n' : '1\n'; };
-  return { binding, commands, runFixedCommand, run: () => qualifyRegisteredCodeToolsProbe({ ...binding, runFixedCommand }) };
+  return { binding, commands, runFixedCommand, run: () => qualifyRegisteredCodeToolsProbe({ ...binding, model, runFixedCommand }) };
 }
 
 test('registered fake: v1 receipts and outbound observations for three turns, thinking replay, and precisely two tool slots', async t => {
@@ -96,6 +96,13 @@ for (const [outcome, expected] of Object.entries({ sync: [1, 'unsent', 0, 'strea
     assert.doesNotMatch(JSON.stringify(report), /DO NOT PERSIST|do not run this/);
   });
 }
+
+for (const model of ['claude-opus-5-5', 'claude-haiku-5-5']) test(`registered fake: ${model} uses the unchanged three-turn probe`, async t => {
+  const s = await setup(t, 'ok', model), report = await s.run();
+  assert.equal(report.qualified, true, JSON.stringify(report));
+  assert.equal(report.streamCalls, 3);
+  assert.deepEqual(s.commands, ['echo probe-one', "python -c 'print(1)'"]);
+});
 
 test('stock binding is refused, even with matching model name', async () => {
   await assert.rejects(qualifyRegisteredCodeToolsProbe({ registry: {}, raw: { id: 'claude-sonnet-5-5', provider: 'anthropic', api: 'anthropic-messages' },

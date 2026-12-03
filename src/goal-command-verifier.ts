@@ -22,6 +22,7 @@ import { constants } from "node:fs";
 import { createHash } from "node:crypto";
 import { goalHash } from "./goal-json.js";
 import { goalFileContentIdentity, goalWorkspacePathCheck, type GoalFileValue } from "./goal-workspace.js";
+import { assertCodeToolsInputPin, type CodeToolsCampaignInputs } from './goal-code-tools-campaign-authority.js';
 import type { GoalWorkspaceHostHandle } from "./goal-workspace-host.js";
 
 /** Producer of a Goal criterion judged by a user-authored command's exit code. */
@@ -252,6 +253,8 @@ export async function runGoalCommandVerifier(input: {
 	readonly signal?: AbortSignal;
 	/** The candidate observed as the criterion subject; a different candidate is not run. */
 	readonly expectedCandidateHash?: string;
+	/** Host-only path + digest seal for a code-tools campaign, never authored verifier config. */
+	readonly approvedInputs?: CodeToolsCampaignInputs;
 	/** Test-only lower copy ceilings. */
 	readonly copyLimits?: { readonly files?: number; readonly bytes?: number };
 }): Promise<GoalCommandVerification> {
@@ -377,6 +380,20 @@ export async function runGoalCommandVerifier(input: {
 		const physicalCwd = await realpath(cwd);
 		if (physicalCwd !== work && !physicalCwd.startsWith(`${work}${sep}`))
 			throw new Error(`Goal command verifier cwd leaves the working tree copy: ${input.config.cwd}`);
+		const approved = input.approvedInputs;
+		if (approved) {
+			if (input.config.cwd !== undefined || input.config.argv.length !== 2 || input.config.argv[0] !== '/usr/bin/python3'
+				|| input.config.argv[1] !== approved.oracle.path) throw new Error('GOAL_CODE_TOOLS_APPROVED_VERIFIER_ARGV_DRIFT');
+			// Check what this process is about to execute/read, not the (possibly different) origin epoch.
+			for (const pin of [approved.oracle, approved.nativePlan, ...approved.oracleData]) {
+				goalWorkspacePathCheck(pin.path);
+				await assertRealDirectoryPath(work, pin.path);
+				const target = join(work, pin.path), captured = await readCandidateFile(target);
+				if (!captured) throw new Error('GOAL_CODE_TOOLS_APPROVED_INPUT_DRIFT');
+				assertCodeToolsInputPin(pin, pin.path, captured.bytes);
+				protectedCopies.push(target);
+			}
+		}
 		const timeoutMs = input.config.timeoutMs ?? GOAL_COMMAND_DEFAULT_TIMEOUT_MS;
 		// A stop during copy/overlay must not start the command.
 		input.signal?.throwIfAborted();

@@ -3,9 +3,10 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { computeGoalProviderExtensionPin, assertGoalProviderExtensionPin, installGoalProviderRegistrationAttribution }
   from '../../.tmp/unit/goal-provider-extension.js';
-import { ANTHROPIC_CODE_TOOLS_PROBE as P } from '../../.tmp/unit/goal-execution-code-tools-anthropic.js';
+import { anthropicCodeToolsProbe } from '../../.tmp/unit/goal-execution-code-tools-anthropic.js';
 
-export async function loadProbeRegistry(scratch, agentDir, { credentials } = {}) {
+export async function loadProbeRegistry(scratch, agentDir, { credentials, model } = {}) {
+  const P = anthropicCodeToolsProbe(model);
   const pin = computeGoalProviderExtensionPin(P.api, agentDir);
   const anchor = fileURLToPath(new URL('./code-tools-qualification-anchor.mjs', import.meta.url));
   const { DefaultResourceLoader, ExtensionRunner, ModelRegistry, ModelRuntime, SessionManager, SettingsManager } =

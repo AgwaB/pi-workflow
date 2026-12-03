@@ -28,9 +28,9 @@
 // UNKNOWN still stops the campaign. A binding without the rule (older consents) never restarts anything.
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, writeFileSync } from "node:fs";
-import { readFile, readdir, realpath, unlink } from "node:fs/promises";
-import { assertCodeToolsOwnerApproval, registerCodeToolsCampaignConfirm } from "./goal-code-tools-campaign-authority.js";
-import { dirname, join, resolve, sep } from "node:path";
+import { lstat, readFile, readdir, realpath, unlink } from "node:fs/promises";
+import { assertCodeToolsOwnerApproval, registerCodeToolsCampaignConfirm, type CodeToolsCampaignInputs } from "./goal-code-tools-campaign-authority.js";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { compileScienceCodeToolsShardPlanV2, verifyScienceCodeToolsShardTableV2, verifyScienceShardTable, type ScienceShardTable } from "./goal-execution-science-shard-table.js";
 import { GOAL_CONSENT_CANCEL, GOAL_CONSENT_CHANGE, GOAL_CONSENT_RUN, formatCostCap, wrapGoalConsentText } from "./goal-consent-summary.js";
 import { isWorkflowRunLeaseLive, syncFileAndDirectory, workflowRunDir, writeJsonAtomicDurable, writeJsonExclusive } from "./store.js";
@@ -38,8 +38,8 @@ import { goalInvocationRequest } from "./goal-workflow-generated-template.js";
 import { collectWorkflowProfileStageSlots, workflowDefinitionFingerprint } from "./execution-profile.js";
 import { describeGoalProviderProvenance, resolveGoalProviderExtension } from "./goal-provider-extension.js";
 import { parseGoalWorkflowSpec } from "./goal-workflow-schema.js";
-import { parseGoalReferenceManifest } from "./goal-workspace.js";
-import { codeToolsPrice, codeToolsConsentLines, isCodeToolsLiveSpec, type GoalCodeToolsHostSpec } from "./goal-execution-code-tools-contract.js";
+import { goalWorkspacePathCheck, parseGoalReferenceManifest } from "./goal-workspace.js";
+import { codeToolsPrice, codeToolsConsentLines, isCodeToolsLiveSpec, verifyCodeToolsQualificationDocument, type GoalCodeToolsHostSpec } from "./goal-execution-code-tools-contract.js";
 
 /** Code-tools v2 admission: every shard must seal the ONE parent-qualified live binding (exact qualification
  * identity). The offline fixture binding, any other pin/model or a mismatched qualification stays refused. */
@@ -48,6 +48,7 @@ export function goalCampaignCodeToolsQualified(shards: readonly GoalCampaignShar
 }
 import { parseCodeToolsManifest, qualifyCodeToolsDefinition, qualifyCodeToolsNativePlan } from "./goal-execution-code-tools-host.js";
 import { goalHash, goalWorkflowInput } from "./goal-json.js";
+import { CODE_TOOLS_QUALIFICATION_PINS, isCodeToolsAnthropicModel } from './goal-code-tools-qualification-pins.js';
 import { parseGoalCampaignNativePlan } from "./goal-execution-native-options.js";
 import type { ScienceCodeToolsProtocol, ScienceStructure } from "./goal-execution-science-request-plan.js";
 
@@ -61,7 +62,7 @@ export interface GoalCampaignShard {
 	readonly paidFrames?: number; readonly planSha256: string;
 	readonly codeTools?: { readonly roleFrames: number; readonly toolSlots: number; readonly maxModelTurns: number;
 		readonly host: GoalCodeToolsHostSpec; readonly definitionHash: string; readonly imageId: string; readonly manifestSha256: string;
-		readonly price: ReturnType<typeof codeToolsPrice>; readonly jobTimeoutMs: number };
+		readonly price: ReturnType<typeof codeToolsPrice>; readonly jobTimeoutMs: number; readonly inputs: CodeToolsCampaignInputs };
 	readonly definitionPath: string; readonly definitionSha256: string; readonly nativePlanSha256: string; readonly oracleSha256: string;
 }
 export interface GoalCampaignCost {
@@ -73,6 +74,7 @@ export interface GoalCampaignCost {
 interface GoalCampaignCodeTools extends ScienceCodeToolsProtocol {
 	readonly roleFrames: number; readonly toolSlots: number; readonly maxModelTurns: number;
 	readonly tableWorstMicros: number; readonly maxRunWorstMicros: number;
+	readonly expected?: { readonly lowMicros: number; readonly highMicros: number; readonly basis: string; readonly sha256: string };
 }
 export interface GoalCampaignPlan {
 	readonly planPath: string; readonly tableId: string; readonly tableSha256: string; readonly shardListSha256: string;
@@ -82,6 +84,7 @@ export interface GoalCampaignPlan {
 	readonly shards: readonly GoalCampaignShard[]; readonly cost: GoalCampaignCost | null;
 	/** Work models named by the sealed definitions' default execution profiles (covered by each definition sha). */
 	readonly roleModels: readonly string[];
+	readonly roleModelEfforts?: readonly string[];
 	readonly codeTools?: GoalCampaignCodeTools;
 	/** JL: sealed campaign concurrency (plan parameters.campaignConcurrency; 1 = one run at a time, the default). */
 	readonly concurrency?: number;
@@ -94,6 +97,7 @@ export interface GoalCampaignTerms {
 	readonly stopLineMicros: number; readonly perRunCeiling: number; readonly pin: string; readonly launchFactsSha256: string;
 	/** Sign-in identity (provider extension package, version, manifest identity, entry, dependencies, provenance) or "none". */
 	readonly signIn?: string;
+	readonly approvalSha256?: string;
 	/** JK: the sealed infra-restart rule (goalCampaignInfraRestartRule of the plan); absent = no restart ever. */
 	readonly infraRestart?: GoalCampaignInfraRestartRule;
 	/** JV-C4: the sealed unknown-trial allowance (goalCampaignUnknownTrialRule of the plan); absent = any UNKNOWN stops. */
@@ -180,6 +184,7 @@ export interface GoalCampaignBinding {
 	readonly perRunCeiling: number; readonly stopLineMicros: number; readonly pin: string; readonly launchFactsSha256: string;
 	readonly costSha256: string | null;
 	readonly codeTools?: GoalCampaignCodeTools;
+	readonly approvalSha256?: string;
 	readonly signIn?: string;
 	readonly infraRestart?: GoalCampaignInfraRestartRule;
 	/** JV-C4: sealed unknown-trial allowance; absent = every UNKNOWN stops (older consents). */
@@ -273,6 +278,8 @@ export interface GoalCampaignRunPort {
 	currentBindingSha256(): Promise<string>;
 	start(shard: GoalCampaignShard, authority: { readonly campaignId: string; readonly bindingSha256: string; readonly index: number;
 		readonly attempt?: number; readonly signal?: AbortSignal }): Promise<string>;
+	/** v2: validate only AFTER durably attaching the ID returned by start. */
+	validateStarted?(shard: GoalCampaignShard, goalRunId: string): Promise<void>;
 	/** v2: cancel a newly handed-off run if durable cancel won the starting race. */
 	cancel?(goalRunId: string): Promise<void>;
 	wait(goalRunId: string): Promise<GoalCampaignRunOutcome>;
@@ -405,13 +412,31 @@ export async function readGoalCampaignPlan(planPath: string): Promise<GoalCampai
 		...(table.answerTextRetention === "goal-paid-text-v1" ? { answerTextRetention: table.answerTextRetention } : {}) };
 }
 
-async function readGoalCampaignCodeToolsPlan(path: string, root: string, raw: Record<string, unknown>): Promise<GoalCampaignPlan> {
+/** Consumed v2 plans are still readable for evidence scoring, not executable under earlier approval records. */
+export async function readGoalCampaignCodeToolsScoringPlan(planPath: string): Promise<GoalCampaignPlan> {
+	const path = resolve(planPath), raw: unknown = JSON.parse(await readFile(path, 'utf8'));
+	if (!isRecord(raw) || raw.schema !== 'science-shard-plan-v2') return refuse('not a code-tools plan');
+	return readGoalCampaignCodeToolsPlan(path, dirname(path), raw, true);
+}
+
+async function readGoalCampaignCodeToolsPlan(path: string, root: string, raw: Record<string, unknown>, historicalScoring = false): Promise<GoalCampaignPlan> {
 	const table = raw.table;
 	if (!verifyScienceCodeToolsShardTableV2(table) || raw.tableSha256 !== table.tableSha256 || table.perRunRequestCeiling > 80
 		|| !Array.isArray(raw.shards) || raw.shards.length !== table.shards.length || (raw.parameters !== undefined &&
 			(!isRecord(raw.parameters) || raw.parameters.perRunRequestCeiling !== table.perRunRequestCeiling || (raw.parameters.campaignConcurrency ?? 1) !== 1)))
 		return refuse("code-tools table digest, count or ceilings differ");
-	const shards: GoalCampaignShard[] = [], roleModels = new Set<string>();
+	const qualifications = new Map<string, string>();
+	for (const { model } of table.profiles) {
+		if (qualifications.has(model) || (raw.qualifications === undefined && raw.qualification === undefined)) continue;
+		const pin = isCodeToolsAnthropicModel(model) ? CODE_TOOLS_QUALIFICATION_PINS[model] : undefined;
+		if (!pin || !isCodeToolsAnthropicModel(model)) return refuse(`code-tools qualification not reviewed/allowlisted: ${model}`);
+		const ref = isRecord(raw.qualifications) ? raw.qualifications[model] : raw.qualification;
+		if (!isRecord(ref) || ref.path !== basename(pin.path) || ref.sha256 !== pin.sha256) return refuse(`code-tools qualification pin differs: ${model}`);
+		const copy = await pinnedFile(root, ref, `code-tools qualification ${model}`);
+		if (await realpath(inside(root, copy.path)) !== inside(root, copy.path)) return refuse('code-tools qualification path alias');
+		qualifications.set(model, verifyCodeToolsQualificationDocument(copy.bytes, model).sha256);
+	}
+	const shards: GoalCampaignShard[] = [], roleModels = new Set<string>(), roleModelEfforts = new Set<string>();
 	let tableWorstMicros = 0, maxRunWorstMicros = 0;
 	for (const sealed of table.shards) {
 		const entry: unknown = raw.shards[sealed.index - 1];
@@ -425,17 +450,36 @@ async function readGoalCampaignCodeToolsPlan(path: string, root: string, raw: Re
 		const pack = await pinnedFile(root, entry.packet, "code-tools packet");
 		const schema = await pinnedFile(root, entry.answerSchema, "code-tools answer schema");
 		const manifestFile = await pinnedFile(root, entry.candidateManifest, "code-tools candidate manifest");
+		const runner = historicalScoring && entry.nativeRunner === undefined ? undefined
+			: await pinnedFile(root, entry.nativeRunner, "code-tools native runner");
+		for (const file of [def, native, oracle, pack, schema, manifestFile, runner]) {
+			if (!file) continue;
+			goalWorkspacePathCheck(file.path);
+			if (await realpath(inside(root, file.path)) !== inside(root, file.path)) return refuse('code-tools input path alias');
+		}
 		const definition = parseGoalWorkflowSpec(goalWorkflowInput(def.bytes.toString("utf8")));
 		const authority = definition.goal.authority.execution, decl = authority?.requestPlan;
 		if (!authority || !decl || !("kind" in decl) || !decl.host || !definition.goal.authority.allowedEffects.includes("request-benchmark")
 			|| decl.goalHeadroomRequests !== table.orchestrationReserve) return refuse("code-tools definition binding missing");
 		const task = table.tasks.find(t => t.id === sealed.taskId)!;
+		const verifier = definition.goal.criteria[0]?.verifier;
+		const config = verifier?.kind === 'deterministic' && isRecord(verifier.config) ? verifier.config : null;
+		if (authority.planPath !== native.path || authority.offlineTestPath !== oracle.path || (runner && authority.runnerPath !== runner.path)
+			|| task.packetPath !== pack.path || task.answerSchemaPath !== schema.path || decl.host.manifestPath !== manifestFile.path
+			|| (isCodeToolsLiveSpec(decl.host) && (definition.goal.criteria.length !== 1 || verifier?.kind !== 'deterministic' || verifier.target !== 'candidate'
+				|| verifier.producerId !== 'command-exit-v1' || config?.cwd !== undefined
+				|| canonical(config?.argv ?? null) !== canonical(['/usr/bin/python3', oracle.path]))))
+			return refuse('code-tools definition plan, oracle or verifier argv input path differs from shard pins');
+		const pin = ({ path, sha256 }: { path: string; sha256: string }) => Object.freeze({ path, sha256 });
+		const inputs = Object.freeze({ nativePlan: pin(native), oracle: pin(oracle), oracleData: Object.freeze([...(runner ? [runner] : []), pack, schema, manifestFile].map(pin)) });
 		const compiled = compileScienceCodeToolsShardPlanV2(table, sealed.index, [
 			{ path: task.packetPath, bytes: pack.bytes, sha256: pack.sha256 }, { path: task.answerSchemaPath, bytes: schema.bytes, sha256: schema.sha256 },
 		], { requestLimit: table.perRunRequestCeiling, requestsUsed: 0, generationsUsed: 0, generationLimit: decl.generationLimit,
 			goalHeadroomRequests: decl.goalHeadroomRequests, plannedGenerations: decl.plannedGenerations });
 		if (!compiled.ok || compiled.planSha256 !== entry.planSha256) return refuse("code-tools shard plan digest differs");
 		const host = qualifyCodeToolsDefinition(authority, compiled, definition.goal.limits?.requests ?? undefined);
+		if (isCodeToolsLiveSpec(host) && (host.qualification.model !== compiled.profile.model || host.qualification.sha256 !== qualifications.get(compiled.profile.model)))
+			return refuse('code-tools shard qualification does not match its model and document');
 		const manifest = parseCodeToolsManifest(manifestFile.bytes, task.candidateManifestSha256);
 		const nativePlan = parseGoalCampaignNativePlan(goalWorkflowInput(native.bytes.toString("utf8")));
 		qualifyCodeToolsNativePlan(nativePlan, authority, compiled, manifest);
@@ -448,35 +492,57 @@ async function readGoalCampaignCodeToolsPlan(path: string, root: string, raw: Re
 		tableWorstMicros += price.runWorstMicros; maxRunWorstMicros = Math.max(maxRunWorstMicros, price.runWorstMicros);
 		if (!Number.isSafeInteger(tableWorstMicros)) return refuse("code-tools price overflow");
 		for (const model of definitionRoleModels(def.bytes)) roleModels.add(model);
+		for (const slot of Object.values(definition.executionProfiles?.[definition.defaultExecutionProfile ?? ''] ?? {}))
+			if (slot.model) roleModelEfforts.add(`${slot.model} (${slot.thinking ?? 'default'})`);
 		const { provider, model, effort } = compiled.profile;
 		shards.push({ index: sealed.index, repetition: sealed.repetition, seed: sealed.seed, approvalId: sealed.approvalId,
 			profileId: sealed.profileId, provider, model, effort, taskId: task.id, structure: sealed.structure, planSha256: compiled.planSha256,
 			definitionPath: def.path, definitionSha256: def.sha256, nativePlanSha256: native.sha256, oracleSha256: oracle.sha256,
 			codeTools: { roleFrames: sealed.roleFrames, toolSlots: sealed.toolSlots, maxModelTurns: sealed.maxModelTurns,
-				host, definitionHash: goalHash(definition), imageId: authority.imageId, manifestSha256: manifestFile.sha256, price, jobTimeoutMs: authority.limits.jobTimeoutMs } });
+				host, definitionHash: goalHash(definition), imageId: authority.imageId, manifestSha256: manifestFile.sha256, price, jobTimeoutMs: authority.limits.jobTimeoutMs, inputs } });
 	}
 	const { kind, limits, resultRule, retentionRule } = table, { roleFrames, toolSlots, maxModelTurns } = table.totals;
-	const shardListSha256 = sha(canonical(shards.map(({ definitionPath: _ownedPath, ...shard }) => shard)));
+	let expected: GoalCampaignCodeTools['expected'];
+	if (raw.costEstimate !== undefined) {
+		const file = await pinnedFile(root, raw.costEstimate, 'code-tools cost scenario');
+		const scenario: unknown = JSON.parse(file.bytes.toString('utf8'));
+		if (file.path !== 'COST-ESTIMATE.json' || !isRecord(scenario) || scenario.runs !== shards.length || !isRecord(scenario.expected)
+			|| typeof scenario.expected.basis !== 'string' || scenario.expected.basis.length > 640) return refuse('code-tools cost scenario invalid');
+		const lowMicros = usd(scenario.expected.lowUsd), highMicros = usd(scenario.expected.totalUsd);
+		if (highMicros < lowMicros) return refuse('code-tools cost scenario order');
+		expected = { lowMicros, highMicros, basis: scenario.expected.basis, sha256: file.sha256 };
+	}
+	const shardListSha256 = codeToolsShardListSha256(shards, expected);
 	return { planPath: path, tableId: table.tableId, tableSha256: table.tableSha256, shardListSha256, runs: shards.length,
 		perRunCeiling: table.perRunRequestCeiling, paidRequests: maxModelTurns, models: [...new Set(table.profiles.map(p => p.model))],
 		efforts: [...new Set(table.profiles.map(p => p.effort))], tasks: table.tasks.map(t => t.id), structures: [...table.structures],
-		repetitions: table.repetitions, shards, cost: null, roleModels: [...roleModels].sort(),
-		codeTools: { kind, limits, resultRule, retentionRule, roleFrames, toolSlots, maxModelTurns, tableWorstMicros, maxRunWorstMicros } };
+		repetitions: table.repetitions, shards, cost: null, roleModels: [...roleModels].sort(), roleModelEfforts: [...roleModelEfforts].sort(),
+		codeTools: { kind, limits, resultRule, retentionRule, roleFrames, toolSlots, maxModelTurns, tableWorstMicros, maxRunWorstMicros, ...(expected ? { expected } : {}) } };
 }
 
-export function assertGoalCampaignCodeToolsApproval(plan: GoalCampaignPlan, workspace: string): void {
+function codeToolsShardListSha256(shards: readonly GoalCampaignShard[], expected?: GoalCampaignCodeTools['expected']): string {
+	return sha(canonical({ schema: 'code-tools-shard-pins-v2', shards, expected }));
+}
+
+export function assertGoalCampaignCodeToolsApproval(plan: GoalCampaignPlan, workspace: string): string {
 	if (!plan.codeTools || !goalCampaignCodeToolsQualified(plan.shards)) return refuse("code-tools paid campaigns are disabled");
-	const digest = sha(canonical(plan.shards.map(({ definitionPath: _ownedPath, ...shard }) => shard)));
-	if (digest !== plan.shardListSha256) return refuse("code-tools shard-list digest differs");
-	assertCodeToolsOwnerApproval(plan, workspace);
+	if (codeToolsShardListSha256(plan.shards, plan.codeTools.expected) !== plan.shardListSha256) return refuse("code-tools shard-list digest differs");
+	return assertCodeToolsOwnerApproval(plan, workspace);
 }
 
-function formatGoalCampaignCodeToolsConsent(plan: GoalCampaignPlan, bindingSha256: string, stop: number, width: number): string {
+function formatGoalCampaignCodeToolsConsent(plan: GoalCampaignPlan, bindingSha256: string, terms: GoalCampaignTerms, width: number): string {
 	const v2 = plan.codeTools!, seen = new Set<string>(), live = goalCampaignCodeToolsQualified(plan.shards);
 	const lines = [live ? "Run this code-tools campaign (paid, qualified binding)" : "Review this code-tools campaign (offline only)",
 		`Table ${plan.tableId}; ${plan.runs} serial trials; ${plan.perRunCeiling} Root requests per trial including Goal work.`,
+		`Table SHA-256: ${plan.tableSha256}; shard list SHA-256: ${plan.shardListSha256}.`,
+		`Owner approval record SHA-256: ${terms.approvalSha256 ?? 'not supplied (review only)'}.`,
+		`Session pin: ${terms.pin}; sign-in: ${terms.signIn ?? 'not recorded'}; launch facts SHA-256: ${terms.launchFactsSha256}.`,
+		`Goal work models and effort: ${plan.roleModelEfforts?.join(', ') || 'not declared'}.`,
 		`${v2.roleFrames} role frames, at most ${v2.maxModelTurns} model turns and ${v2.toolSlots} tool slots across the table.`,
-		`Estimated worst case ${formatCostCap(v2.tableWorstMicros)} across the table; up to ${formatCostCap(v2.maxRunWorstMicros)} per run including Goal work. Stop line ${formatCostCap(stop)} (estimate, not a payment cap).`];
+		'Costs are scenario estimates, not quotes, invoices or payment caps.',
+		...(v2.expected ? [`Expected scenario ${formatCostCap(v2.expected.lowMicros)}–${formatCostCap(v2.expected.highMicros)}. ${v2.expected.basis}`] : []),
+		`Worst scenario ${formatCostCap(v2.tableWorstMicros)} across the table; largest shard scenario ${formatCostCap(v2.maxRunWorstMicros)} including Goal work.`,
+		`Stop line ${formatCostCap(terms.stopLineMicros)} gates only the next shard, not in-flight spend.`];
 	for (const s of plan.shards) {
 		const c = s.codeTools!, key = canonical([s.profileId, s.taskId, s.structure, c.host, c.jobTimeoutMs]);
 		if (seen.has(key)) continue;
@@ -484,7 +550,7 @@ function formatGoalCampaignCodeToolsConsent(plan: GoalCampaignPlan, bindingSha25
 		lines.push("", `${s.taskId} / ${s.structure} / ${s.provider}/${s.model} (${s.effort}), deadline ${c.jobTimeoutMs} ms.`,
 			...codeToolsConsentLines({ ...v2, structure: s.structure as ScienceStructure }, c.host));
 	}
-	lines.push("", live ? `Binding ${bindingSha256.slice(0, 12)}; serial, no retry, no restart; an UNKNOWN or unconfirmed cleanup stops the campaign.`
+	lines.push("", live ? `Binding ${bindingSha256.slice(0, 12)}; serial. No campaign/harness retry or restart. An UNKNOWN or unconfirmed cleanup stops the campaign.\nTransport-internal retries are not counted in the SDK stream-call ceiling.`
 		: `Binding ${bindingSha256.slice(0, 12)}; paid execution is disabled. This review does not start any run.`);
 	return lines.flatMap(line => wrapGoalConsentText(line, width)).join("\n");
 }
@@ -533,10 +599,12 @@ export function goalCampaignBinding(plan: GoalCampaignPlan, terms: GoalCampaignT
 	if (typeof terms.pin !== "string" || !terms.pin.trim() || !HEX.test(terms.launchFactsSha256)) refuse("pin identity / launch facts missing");
 	if (plan.codeTools && (terms.infraRestart || terms.unknownTrials || terms.partition || terms.reclassified || terms.unknownBound))
 		refuse("code-tools campaigns forbid retry, UNKNOWN continuation and partitions");
+	if (plan.codeTools && plan.tableId === 'code-main-07h-01' && terms.stopLineMicros > 60_000_000)
+		refuse('the owner-approved main stop line cannot exceed $60');
 	const binding: GoalCampaignBinding = { schema: "goal-campaign-binding-v1", tableSha256: plan.tableSha256, shardListSha256: plan.shardListSha256,
 		runs: plan.runs, perRunCeiling: terms.perRunCeiling, stopLineMicros: terms.stopLineMicros, pin: terms.pin,
 		launchFactsSha256: terms.launchFactsSha256, costSha256: plan.cost?.sha256 ?? null,
-		...(plan.codeTools ? { codeTools: plan.codeTools } : {}),
+		...(plan.codeTools ? { codeTools: plan.codeTools, ...(terms.approvalSha256 ? { approvalSha256: terms.approvalSha256 } : {}) } : {}),
 		...(terms.signIn !== undefined ? { signIn: terms.signIn } : {}),
 		...(terms.infraRestart !== undefined ? { infraRestart: sealedInfraRestart(plan, terms.infraRestart) } : {}),
 		...(terms.unknownTrials !== undefined ? { unknownTrials: sealedUnknownTrials(plan, terms.unknownTrials) } : {}),
@@ -650,7 +718,7 @@ const hoursText = (h: number) => (h >= 48 ? `about ${Math.round(h / 24)} days ($
 export function formatGoalCampaignConsent(plan: GoalCampaignPlan, terms: GoalCampaignTerms, width = 100,
 	prior: GoalCampaignTablePrior | null = null): string {
 	const { binding, bindingSha256 } = goalCampaignBinding(plan, terms);
-	if (plan.codeTools) return formatGoalCampaignCodeToolsConsent(plan, bindingSha256, terms.stopLineMicros, width);
+	if (plan.codeTools) return formatGoalCampaignCodeToolsConsent(plan, bindingSha256, terms, width);
 	const cost = plan.cost;
 	const overshoot = cost?.maxRunWorstMicros ?? null;
 	const parallel = plan.concurrency ?? 1;
@@ -1515,13 +1583,13 @@ async function stepLocked(store: GoalCampaignStore, port: GoalCampaignRunPort, n
 	const ceiling = store.consent.binding.perRunCeiling;
 	if (ledger.stopLineMicros !== store.consent.binding.stopLineMicros || ledger.perRunCeiling !== ceiling) return await stopTampered(store, null, now);
 	const control = await store.readControl();
+	// Account for a cancelled open v2 row before checking live setup or resuming, including detached ledgers.
+	const cancelledOpen = store.consent.binding.codeTools && control.cancel
+		? ledger.runs.find(r => r.status === 'starting' || r.status === 'running' || r.status === 'paused') : undefined;
 	let live: string | null = null;
-	if (ledger.state === "running" || ledger.state === "paused") {
+	if (!cancelledOpen && (ledger.state === "running" || ledger.state === "paused")) {
 		try { live = await port.currentBindingSha256(); } catch { live = null; }
 	}
-	// A reboot/cancel can leave a v2 starting/running row; account for it before stopping, never start it again.
-	const cancelledOpen = store.consent.binding.codeTools && ledger.state === 'running' && control.cancel
-		? ledger.runs.find(r => r.status === 'starting' || r.status === 'running') : undefined;
 	const decision = cancelledOpen ? { kind: 'observe', index: cancelledOpen.index } as const : decideGoalCampaignStep(ledger, live, control, now());
 	// KB (v3): nothing startable yet (a restarted trial waits for its backoff): the ledger is unchanged; the runner waits.
 	if (decision.kind === "waiting") return decision;
@@ -1529,7 +1597,7 @@ async function stepLocked(store: GoalCampaignStore, port: GoalCampaignRunPort, n
 	if (decision.kind === "observe" && run) {
 		// Restart (or a lost wait): only the recorded Goal run may be observed; nothing is started again.
 		let outcome: GoalCampaignRunOutcome | null = null;
-		if (run.status === "running" && run.goalRunId) {
+		if ((run.status === "running" || cancelledOpen) && run.goalRunId) {
 			if (cancelledOpen) await port.cancel?.(run.goalRunId).catch(() => undefined);
 			try { outcome = await port.observe(run.goalRunId); } catch { outcome = null; }
 		}
@@ -1539,6 +1607,7 @@ async function stepLocked(store: GoalCampaignStore, port: GoalCampaignRunPort, n
 		}
 		await settleOwnedRun(store, ledger, run, outcome, now(), await unknownTrialRoom(store, ledger));
 		const after = codeToolsCleanupFenced(store) ? { kind: 'stopped', reason: 'cleanup-unconfirmed' } as const
+			: cancelledOpen ? { kind: 'stopped', reason: 'cancelled' } as const
 			: decideGoalCampaignStep(ledger, live ?? ledger.bindingSha256, control, now());
 		if (after.kind === "stopped" || after.kind === "paused") finish(ledger, after);
 		else if (run.status === "paused") ledger.state = "paused";
@@ -1565,7 +1634,8 @@ async function stepLocked(store: GoalCampaignStore, port: GoalCampaignRunPort, n
 		if (codeToolsCleanupFenced(store)) return await stopWith(store, ledger, now, 'cleanup-unconfirmed');
 		if (store.consent.binding.codeTools) {
 			const current = await readGoalCampaignPlan(store.consent.planPath);
-			assertGoalCampaignCodeToolsApproval(current, dirname(current.planPath));
+			if (assertGoalCampaignCodeToolsApproval(current, dirname(current.planPath)) !== store.consent.binding.approvalSha256)
+				return refuse('code-tools approval record changed since consent');
 			if (current.tableSha256 !== store.consent.binding.tableSha256 || current.shardListSha256 !== store.consent.binding.shardListSha256
 				|| dirname(current.planPath) !== dirname(dirname(dirname(store.dir))) || canonical(current.shards) !== canonical(store.shards))
 				return refuse('code-tools approved plan differs');
@@ -1629,8 +1699,23 @@ async function stepLocked(store: GoalCampaignStore, port: GoalCampaignRunPort, n
 		try {
 			await store.writeLedger(ledger);
 			// Cancel may have seen a starting ledger with no id. Now either the command sees the id or this recheck does.
-			if (controller && ((await store.readControl()).cancel || controller.signal.aborted)) await port.cancel?.(goalRunId).catch(() => undefined);
+			const cancelled = controller && ((await store.readControl()).cancel || controller.signal.aborted);
+			if (cancelled) await port.cancel?.(goalRunId).catch(() => undefined);
 			await journalRun(store, run, now());
+			if (controller && !cancelled) {
+				try { await port.validateStarted?.(shard, goalRunId); }
+				catch {
+					controller.abort();
+					await port.cancel?.(goalRunId).catch(() => undefined);
+					const outcome = await observeCodeToolsUnknown(port, goalRunId);
+					await settleOwnedRun(store, ledger, run, outcome, now());
+					const stop = { kind: 'stopped', reason: codeToolsCleanupFenced(store) ? 'cleanup-unconfirmed' : 'unknown' } as const;
+					finish(ledger, stop); ledger.stopDetail = `run ${shard.index} failed post-start consent validation`;
+					ledger.updatedAt = now(); await store.writeLedger(ledger);
+					await journalRun(store, run, now());
+					return stop;
+				}
+			}
 			return await waitRun(store, port, ledger, run, now);
 		} finally { if (controller) codeToolsStarts.delete(store.dir); }
 	}
@@ -1672,19 +1757,23 @@ async function settleOwnedRun(store: GoalCampaignStore, ledger: GoalCampaignLedg
 		now, store.consent.binding.perRunCeiling, trialRoom);
 }
 
+async function observeCodeToolsUnknown(port: Pick<GoalCampaignRunPort, 'observe'>, id: string): Promise<GoalCampaignRunOutcome | null> {
+	try { const observed = await port.observe(id); return observed && { ...observed, status: 'unknown' }; }
+	catch { return null; }
+}
+
 async function waitRun(store: GoalCampaignStore, port: GoalCampaignRunPort, ledger: GoalCampaignLedger, run: GoalCampaignRunEntry,
 	now: () => number): Promise<GoalCampaignStepResult> {
 	let outcome: GoalCampaignRunOutcome | null;
 	try { outcome = await port.wait(run.goalRunId!); }
 	catch (error) {
-		if (error instanceof GoalCampaignDetachedError) {
+		if (error instanceof GoalCampaignDetachedError && !(store.consent.binding.codeTools && (await store.readControl()).cancel)) {
 			ledger.state = "paused"; ledger.updatedAt = now(); await store.writeLedger(ledger);
 			return { kind: "paused" };
 		}
 		outcome = null;
 		if (store.shards[run.index - 1]?.codeTools) {
-			const observed = await port.observe(run.goalRunId!).catch(() => null);
-			if (observed) outcome = { ...observed, status: 'unknown' };
+			outcome = await observeCodeToolsUnknown(port, run.goalRunId!);
 		}
 	}
 	// IX-L4: a cancel during the run is reported as cancelled (the run keeps its own honest status, e.g. UNKNOWN usage).
@@ -1782,7 +1871,9 @@ function storeFor(dir: string, consent: GoalCampaignConsentRecord, shards: reado
 			if (action === 'cancel' && consent.binding.codeTools) {
 				codeToolsStarts.get(dir)?.abort();
 				// A concurrent pause/resume cannot clobber a durable v2 cancel.
-				await writeJsonExclusive(codeToolsCancelPath(dir), { schema: 'goal-code-tools-cancel-v1' });
+				const marker = codeToolsCancelPath(dir);
+				if (await writeJsonExclusive(marker, { schema: 'goal-code-tools-cancel-v1' })) await syncFileAndDirectory(marker);
+				return; // The durable marker is authoritative; no status/ledger/control read is required.
 			}
 			const current = await this.readControl();
 			await writeJsonAtomicDurable(controlPath, action === "cancel" ? { pause: current.pause, cancel: true }
@@ -1813,7 +1904,8 @@ async function createLocked(cwd: string, plan: GoalCampaignPlan, terms: GoalCamp
 		assertGoalCampaignCodeToolsApproval(plan, await realpath(cwd));
 		// Re-derive from pinned files at the effect boundary, not just from the caller's in-memory DTO.
 		const current = await readGoalCampaignPlan(plan.planPath);
-		assertGoalCampaignCodeToolsApproval(current, await realpath(cwd));
+		if (assertGoalCampaignCodeToolsApproval(current, await realpath(cwd)) !== terms.approvalSha256)
+			return refuse('code-tools approval record changed since consent');
 		if (canonical(plan) !== canonical(current) || dirname(current.planPath) !== await realpath(cwd))
 			return refuse('code-tools approved workspace or plan differs');
 	}
@@ -1893,6 +1985,16 @@ async function createLocked(cwd: string, plan: GoalCampaignPlan, terms: GoalCamp
 		await appendJournal(previous, { type: "retire", campaignId: previous.campaignId, successor: campaignId }, now);
 	}
 	liveConsent.add(store); // the person chose Run on this consent in this process
+	return store;
+}
+
+/** Cancel does not load the plan or status: authenticate the local directory and existing consent, then fence first. */
+export async function requestGoalCampaignCancel(cwd: string, campaignId: string): Promise<GoalCampaignStore> {
+	const dir = campaignDir(await realpath(cwd), campaignId), recordPath = join(dir, 'consent.json');
+	const info = await lstat(recordPath);
+	if (await realpath(dir) !== dir || !info.isFile() || info.nlink !== 1) return refuse('campaign cancel identity differs');
+	const store = storeFor(dir, await readConsentRecord(dir, campaignId), []);
+	await store.requestControl('cancel');
 	return store;
 }
 
@@ -2153,13 +2255,14 @@ export function goalCampaignRunConfirm(store: GoalCampaignStore, shard: GoalCamp
 	};
 	if (shard.codeTools && store.consent.binding.codeTools && liveConsent.has(store) && store.shards[shard.index - 1] === shard && codeToolsStarts.has(store.dir)) {
 		const workspace = dirname(store.consent.planPath);
-		registerCodeToolsCampaignConfirm(confirm, { workspace, definitionHash: shard.codeTools.definitionHash,
+		registerCodeToolsCampaignConfirm(confirm, { workspace, definitionHash: shard.codeTools.definitionHash, inputs: shard.codeTools.inputs,
 			check(requireConfirmed) {
 				if (!liveConsent.has(store) || (requireConfirmed && !confirmed)) return refuse('code-tools run consent is missing');
 				const approved = codeToolsApprovedPlans.get(store);
 				if (!approved || approved.tableId !== tableId || approved.tableSha256 !== store.consent.binding.tableSha256
 					|| approved.shardListSha256 !== store.consent.binding.shardListSha256) return refuse('code-tools run approval is missing');
-				assertCodeToolsOwnerApproval(approved, workspace);
+				if (assertCodeToolsOwnerApproval(approved, workspace) !== store.consent.binding.approvalSha256)
+					return refuse('code-tools approval record changed since consent');
 				assertCodeToolsControlCurrent(store, requireConfirmed);
 			},
 			markCleanupUnconfirmed: () => recordCodeToolsCleanupFence(store, shard.index) });

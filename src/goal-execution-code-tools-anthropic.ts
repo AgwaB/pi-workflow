@@ -1,11 +1,16 @@
 // Fixed synthetic qualification contract; never takes a task packet or arbitrary commands.
 import { CODE_TOOLS_TOOL, codeToolsSha256 } from './goal-execution-code-tools-contract.js';
+import { isCodeToolsAnthropicModel, type CodeToolsAnthropicModel } from './goal-code-tools-qualification-pins.js';
 import { exact, nat, utf8 } from './goal-execution-code-tools-codec.js';
 
 export const ANTHROPIC_CODE_TOOLS_PROBE = Object.freeze({ model: 'claude-sonnet-5-5', effort: 'low',
   provider: 'anthropic', api: 'cortexkit-anthropic-messages', pin: '@cortexkit/pi-anthropic-auth@2.6.0',
   maxTurns: 3, maxTools: 2, maxTokens: 256, maxInputTokens: 8192, maxBodyBytes: 4096, framingReserveBytes: 4096,
   maxResponseBytes: 4096, maxResultBytes: 256, maxEstimatedUsd: 0.601344 }); // illustrative $24/$15 per MTok; not a billing cap
+export function anthropicCodeToolsProbe(model: unknown = ANTHROPIC_CODE_TOOLS_PROBE.model) {
+  if (!isCodeToolsAnthropicModel(model)) throw new Error('CODE_TOOLS_PROBE_MODEL_NOT_ALLOWLISTED');
+  return Object.freeze({ ...ANTHROPIC_CODE_TOOLS_PROBE, model });
+}
 export const ANTHROPIC_PROBE_COMMANDS = Object.freeze(['echo probe-one', "python -c 'print(1)'" ] as const);
 const P = ANTHROPIC_CODE_TOOLS_PROBE, commands = ANTHROPIC_PROBE_COMMANDS;
 const prompt = `This is a serialization test. Call sandbox_exec with command ${JSON.stringify(commands[0])}. After its result, call it with command ${JSON.stringify(commands[1])}. Then reply exactly probe-ok.`;
@@ -15,7 +20,8 @@ const fail = (label: string): never => { throw new Error(`CODE_TOOLS_ANTHROPIC_$
 
 export type AnthropicProbeUse = { readonly id: string; readonly command: string; readonly stdout: string; readonly replay?: readonly object[] };
 type Use = AnthropicProbeUse;
-export function anthropicProbeContext(history: readonly Use[]) {
+export function anthropicProbeContext(history: readonly Use[], model?: CodeToolsAnthropicModel) {
+  const P = anthropicCodeToolsProbe(model);
   if (!Array.isArray(history) || history.length > P.maxTools || new Set(history.map(h => h.id)).size !== history.length)
     fail('GEOMETRY');
   const messages: object[] = [{ role: 'user', content: prompt, timestamp: 1 }];
@@ -32,7 +38,8 @@ export function anthropicProbeContext(history: readonly Use[]) {
 }
 
 /** Hook for the pinned converter's PUBLIC synthetic body only. Production OAuth metadata is not admitted here. */
-export function refineAnthropicProbePayload(body: unknown, toolsEnabled: boolean) {
+export function refineAnthropicProbePayload(body: unknown, toolsEnabled: boolean, model?: CodeToolsAnthropicModel) {
+  const P = anthropicCodeToolsProbe(model);
   if (!exact(body, ['model', 'max_tokens', 'stream', 'system', 'messages', 'thinking', 'output_config', ...(toolsEnabled ? ['tools'] : [])])
     || body.model !== P.model || body.max_tokens !== P.maxTokens || body.stream !== true
     || !exact(body.output_config, ['effort']) || body.output_config.effort !== P.effort
@@ -79,13 +86,14 @@ export function verifyAnthropicProbeReceipt(request: string, terminal: string, r
 
 /** Exactly two fixed, allowlisted commands. The fixture transport cannot execute tools by receiving the DTO. */
 export async function rehearseAnthropicCodeToolsProbe(input: {
+  readonly model?: CodeToolsAnthropicModel;
   readonly serialize: (context: ReturnType<typeof anthropicProbeContext>, toolsEnabled: boolean) => Promise<string>;
   readonly fakeSend: (bytes: Uint8Array, turn: number) => Promise<{ readonly terminal: string; readonly receipt: ProbeReceipt }>;
   readonly runFixedCommand: (command: typeof commands[number]) => Promise<string>;
 }) {
   const history: Use[] = [], receipts: ProbeReceipt[] = [];
   for (let turn = 0; turn < P.maxTurns; turn++) {
-    const request = await input.serialize(anthropicProbeContext(history), turn < P.maxTools);
+    const request = await input.serialize(anthropicProbeContext(history, input.model), turn < P.maxTools);
     if (!fits(request, P.maxBodyBytes) || Buffer.byteLength(request) + P.framingReserveBytes > P.maxInputTokens) fail('BODY_CAP');
     // No retry of unknown/ambiguous outcomes. Even a fixture rejection terminates; there is no repeated send.
     const { terminal, receipt } = await input.fakeSend(Buffer.from(request), turn);

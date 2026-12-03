@@ -2,11 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { goalHash } from '../../.tmp/unit/goal-json.js';
 import { captureGoalExecutionInputs } from '../../.tmp/unit/goal-execution-capture.js';
 import { CODE_TOOLS_ANTHROPIC_BINDING, CODE_TOOLS_HELPER_SHA256, CODE_TOOLS_IMAGE_ID, CODE_TOOLS_OFFLINE_BINDING, CODE_TOOLS_QUALIFIED_ANTHROPIC,
@@ -21,7 +21,7 @@ import { collectGoalCodeToolsAnswer } from '../../.tmp/unit/goal-code-tools-scor
 import { createGoalRequestBudget } from '../../.tmp/unit/workflow-goal-workspace-tools.js';
 import { compileScienceCodeToolsShardPlanV2, compileScienceCodeToolsShardTableV2 } from '../../.tmp/unit/goal-execution-science-shard-table.js';
 import { parseGoalWorkflowSpec } from '../../.tmp/unit/goal-workflow-schema.js';
-import { assertGoalCampaignCodeToolsApproval, createGoalCampaign, formatGoalCampaignConsent, goalCampaignBindingNow, goalCampaignCodeToolsQualified,
+import { GoalCampaignDetachedError, requestGoalCampaignCancel, assertGoalCampaignCodeToolsApproval, createGoalCampaign, formatGoalCampaignConsent, goalCampaignBindingNow, goalCampaignCodeToolsQualified,
   goalCampaignCodeToolsSettlement, goalCampaignRunConfirm, goalCampaignShardRequest, openGoalCampaign, readGoalCampaignPlan, stepGoalCampaign } from '../../.tmp/unit/goal-campaign.js';
 import { observeGoalWorkspaceReferences } from '../../.tmp/unit/goal-workspace-host.js';
 import { goalInvocationRequest } from '../../.tmp/unit/goal-workflow-generated-template.js';
@@ -152,11 +152,11 @@ function anthropicBody(context) {
 const usage = { input: 100, output: 20, cacheRead: 5, cacheWrite: 7, tokens: 127 };
 const assistant = (stopReason, content) => ({ role: 'assistant', api: 'cortexkit-anthropic-messages', provider: 'anthropic', model: 'claude-sonnet-5-5',
   content, usage: { ...usage, totalTokens: 132, cost: { total: 0 } }, stopReason, timestamp: 123 });
-function fakeLane(script, { driftBody, bodiesPerCall = 1 } = {}) {
+function fakeLane(script, { driftBody, bodiesPerCall = 1, model = profile.model } = {}) {
   const calls = [];
   const lane = async ({ id, context, signal, onPayload }) => {
     signal.throwIfAborted();
-    const turn = calls.length, body = anthropicBody(context);
+    const turn = calls.length, body = { ...anthropicBody(context), model };
     if (driftBody) driftBody(body, turn);
     calls.push({ id, context: structuredClone(context) });
     // The real sign-in extension rebuilds the body once per OAuth account it tries within one stream call.
@@ -164,13 +164,13 @@ function fakeLane(script, { driftBody, bodiesPerCall = 1 } = {}) {
     catch { return { status: 'UNKNOWN', record: { status: 'UNKNOWN', reason: 'STREAM_CALL_THREW' } }; }
     const message = script(turn, context);
     if (message === 'unknown') return { status: 'UNKNOWN', record: { status: 'UNKNOWN', reason: 'PROVIDER_ERROR_EVENT' } };
-    return { status: 'completed', message, record: { status: 'completed', usage, stopReason: message.stopReason } };
+    return { status: 'completed', message: { ...message, model }, record: { status: 'completed', usage, stopReason: message.stopReason } };
   };
   return { lane, calls };
 }
 
 const localTmp = fileURLToPath(new URL('../../.tmp/', import.meta.url));
-async function liveFixture(t, { host = liveHost, used = 3 } = {}) {
+async function liveFixture(t, { host = liveHost, used = 3, drift } = {}) {
   await mkdir(localTmp, { recursive: true });
   const root = await realpath(await mkdtemp(join(localTmp, 'code-tools-live-')));
   t.after(async () => {
@@ -210,14 +210,16 @@ async function liveFixture(t, { host = liveHost, used = 3 } = {}) {
       unknown: 'stop-without-retry', replay: 'forbidden' } }, sdkOptions: [{ profileId: profile.id, maxTokens: limits.maxOutputTokens, temperature: { kind: 'omitted' } }] };
   const files = [packet, schema, source(execution.planPath, JSON.stringify(native)), source(host.manifestPath, JSON.stringify(manifest)),
     source(execution.offlineTestPath, '# oracle\n'), source(execution.runnerPath, '# not executed\n'), { ...candidate, path: `${host.candidateRoot}/${candidate.path}` }];
+  const pin = ({ path, sha256 }) => ({ path, sha256 });
+  const approvedInputs = { nativePlan: pin(files[2]), oracle: pin(files[4]), oracleData: [files[5], files[0], files[1], files[3]].map(pin) };
   const capture = await captureGoalExecutionInputs({ root: join(root, 'capture'), owner: {}, ownerId: 'live-run', epoch: 0, operationId: 'live-op',
-    expectedCandidateHash: 'b'.repeat(64), profileHash: 'c'.repeat(64), writePaths: paths, readPaths: [], files: files.map(({ path, bytes }) => ({ path, bytes, mode: 0o644 })),
+    expectedCandidateHash: 'b'.repeat(64), profileHash: 'c'.repeat(64), writePaths: paths, readPaths: [], files: files.map(({ path, bytes }) => ({ path, bytes: path === execution[drift] ? Buffer.concat([bytes, Buffer.from('\n')]) : bytes, mode: 0o644 })),
     assertSourceCurrent: () => {}, maxBytes: 10_000, requestPlan: plan, codeToolsHost: { definitionHash, imageId: CODE_TOOLS_IMAGE_ID, spec: parseGoalCodeToolsHostSpec(host) } });
   const runDir = join(root, 'run'); await mkdir(runDir, { mode: 0o700 });
   const rootBudget = createGoalRequestBudget(80);
   for (let i = 0; i < used; i++) rootBudget.reservePaidLaneFrame();
   const docker = fakeDocker(), custodyRoot = join(runDir, 'goal-code-tools-live-op');
-  const input = (lane, override = {}) => ({ plan, spec: parseGoalCodeToolsHostSpec(host), capture, definition: definition.goal.authority.execution, definitionHash,
+  const input = (lane, override = {}) => ({ plan, spec: parseGoalCodeToolsHostSpec(host), capture, definition: definition.goal.authority.execution, definitionHash, approvedInputs,
     operationId: 'live-op', runId: 'live-run', generation: 0, custodyRoot, rootBudget, viewedUsed: used, deadline: performance.now() + 120_000,
     signal: new AbortController().signal, mayStart() {}, lane, docker: { dockerPath: '/fake/docker', endpoint: `unix://${root}/docker.sock`, spawn: docker.spawn }, ...override });
   return { plan, docker, rootBudget, custodyRoot, input, run: (lane, override) => runWorkflowGoalCodeToolsLive(input(lane, override)) };
@@ -297,6 +299,15 @@ test('live runner refuses a non-qualified spec or Root drift before any model, D
   assert.equal(calls.length, 0); assert.equal(f.docker.calls.length, 0); assert.equal(existsSync(f.custodyRoot), false);
 });
 
+test('S1: live refuses changed captured native plan or oracle before custody, Docker, or lane', async t => {
+  for (const drift of ['planPath', 'offlineTestPath', 'runnerPath']) {
+    const f = await liveFixture(t, { drift });
+    const { lane, calls } = fakeLane(() => assert.fail('no model turn'));
+    await assert.rejects(f.run(lane), /GOAL_CODE_TOOLS_APPROVED_INPUT_DRIFT/);
+    assert.deepEqual([calls.length, f.docker.calls.length, existsSync(f.custodyRoot)], [0, 0, false]);
+  }
+});
+
 async function campaignFixture(t) {
   const { buildPilot } = await import('../../tools/pilot/prepare-goal-codetools.mjs');
   await mkdir(localTmp, { recursive: true });
@@ -311,6 +322,7 @@ async function campaignFixture(t) {
   const approve = async () => {
     await writeFile(approval, JSON.stringify(codeToolsApprovalRecord(plan, root, 'owner 2000-01-01 (ephemeral offline fixture)')), { flag: 'wx', mode: 0o600 });
     t.after(() => rm(approval, { force: true }));
+    terms.approvalSha256 = assertGoalCampaignCodeToolsApproval(plan, root);
   };
   return { root, plan, terms, approve, cost };
 }
@@ -379,6 +391,70 @@ test('campaign admission: owner approval, exact shard list and qualified binding
   void readFile;
 });
 
+test('S1: matching bytes at a different native/oracle path and verifier argv drift are refused', { skip: !existsSync(REF) }, async t => {
+  const { root, plan, approve } = await campaignFixture(t);
+  await approve();
+  const original = await readFile(plan.planPath);
+  const put = (p, v) => writeFile(p, JSON.stringify(v));
+  for (const key of ['nativePlan', 'oracleTest']) {
+    const raw = JSON.parse(original), old = raw.shards[0][key];
+    const path = `${old.path}.alternate`;
+    await cp(join(root, old.path), join(root, path));
+    raw.shards[0][key] = { ...old, path };
+    await put(plan.planPath, raw);
+    await assert.rejects(readGoalCampaignPlan(plan.planPath), /differs from shard pins/);
+  }
+  const raw = JSON.parse(original), def = raw.shards[0].goalDefinition;
+  const doc = JSON.parse(await readFile(join(root, def.path)));
+  doc.goal.criteria[0].verifier.config.argv[1] = 'work/run.py';
+  await put(join(root, def.path), doc);
+  def.sha256 = sha(JSON.stringify(doc));
+  await put(plan.planPath, raw);
+  await assert.rejects(readGoalCampaignPlan(plan.planPath), /verifier argv input path differs/);
+});
+
+test('S5: run ID is attached before failed validation, observed and charged once', { skip: !existsSync(REF) }, async t => {
+  const { root, plan, terms, approve } = await campaignFixture(t);
+  await approve();
+  const store = await createGoalCampaign(root, plan, terms, Date.now()), actions = [];
+  const total = plan.shards[0].codeTools.price.runWorstMicros + 45;
+  const port = { currentBindingSha256: () => goalCampaignBindingNow(plan.planPath, terms), async start() { return 'handed-off'; },
+    async validateStarted(_, id) {
+      assert.equal((await store.readLedger()).runs[0].goalRunId, id);
+      actions.push('validate'); throw new Error('consent unavailable');
+    }, async cancel(id) { actions.push(`cancel:${id}`); }, async wait() { assert.fail('no wait after validation failure'); },
+    async observe(id) { actions.push(`observe:${id}`); return { status: 'achieved', requests: 20, settledCostMicros: total }; } };
+  for (let i = 0; i < 2; i++) assert.deepEqual(await stepGoalCampaign(store, port), { kind: 'stopped', reason: 'unknown' });
+  assert.deepEqual(actions, ['validate', 'cancel:handed-off', 'observe:handed-off']);
+  const ledger = await store.readLedger();
+  assert.deepEqual([ledger.runs[0].goalRunId, ledger.runs[0].status, ledger.settledCostMicros], ['handed-off', 'unknown', total]);
+});
+
+test('CANCEL-DRIFT/S5: durable cancel ignores missing plan and status, then settles a paused open row once', { skip: !existsSync(REF) }, async t => {
+  const { root, plan, terms, approve } = await campaignFixture(t);
+  await approve();
+  const store = await createGoalCampaign(root, plan, terms, Date.now()), observed = [];
+  const port = { currentBindingSha256: () => goalCampaignBindingNow(plan.planPath, terms), async start() { return 'detached'; },
+    async wait() { throw new GoalCampaignDetachedError(); }, async cancel(id) { observed.push(`cancel:${id}`); },
+    async observe(id) { observed.push(`observe:${id}`); return { status: 'interrupted', requests: null, settledCostMicros: 1 }; } };
+  assert.deepEqual(await stepGoalCampaign(store, port), { kind: 'paused' });
+  await rename(plan.planPath, `${plan.planPath}.away`);
+  const ledgerPath = join(store.dir, 'ledger.json');
+  await rename(ledgerPath, `${ledgerPath}.away`);
+  const controlOnly = await requestGoalCampaignCancel(root, store.campaignId);
+  assert.equal((await controlOnly.readControl()).cancel, true);
+  await assert.rejects(controlOnly.readLedger());
+  await assert.rejects(openGoalCampaign(root, store.campaignId));
+  await rename(ledgerPath + '.away', ledgerPath);
+  // The already admitted runner can settle even without the plan, without recomputing a live binding.
+  assert.deepEqual(await stepGoalCampaign(store, { ...port, currentBindingSha256: () => assert.fail('cancel must not read live setup') }), { kind: 'stopped', reason: 'cancelled' });
+  assert.deepEqual(await stepGoalCampaign(store, port), { kind: 'stopped', reason: 'cancelled' });
+  assert.deepEqual(observed, ['cancel:detached', 'observe:detached']);
+  const ledger = await store.readLedger();
+  assert.equal(ledger.runs[0].status, 'unknown');
+  assert.equal(ledger.settledCostMicros, plan.shards[0].codeTools.price.runWorstMicros);
+});
+
 test('campaign starting cancel aborts the launch and cancels a run handed off after the durable stop', { skip: !existsSync(REF) }, async t => {
   const { root, plan, terms, approve } = await campaignFixture(t);
   await approve();
@@ -437,21 +513,50 @@ test('v2 unknown settlement: null/blocked/orphan and lost wait use the shard who
   assert.equal((await store.readLedger()).settledCostMicros, worst + 123);
 });
 
-test('all four 07h shards: maximum B30 streams, handoffs, runner custody and scoring bridge (offline)', { skip: !existsSync(REF) }, async t => {
-  const { buildPilot } = await import('../../tools/pilot/prepare-goal-codetools.mjs');
-  const { collectPilotAnswer, scoreRaw07h } = await import('../../tools/release/score-code-tools-07h.mjs');
+async function run07hFakeLane(t, { main, prepare, campaign, runner, scorer, config, isolated } = {}) {
+  const { buildPilot, consentPreview } = prepare ?? await import('../../tools/pilot/prepare-goal-codetools.mjs');
+  const { collectPilotAnswer, scoreRaw07h } = scorer ?? await import('../../tools/release/score-code-tools-07h.mjs');
   await mkdir(localTmp, { recursive: true });
   const ws = await realpath(await mkdtemp(join(localTmp, 'code-pilot-run-')));
   t.after(async () => {
     const unlock = async dir => { await chmod(dir, 0o700); for (const e of await readdir(dir, { withFileTypes: true })) if (e.isDirectory()) await unlock(join(dir, e.name)); };
     await unlock(ws); await rm(ws, { recursive: true, force: true });
   });
-  const { files } = buildPilot();
+  const { files, cost } = buildPilot(config);
   for (const [rel, bytes] of files) { await mkdir(dirname(join(ws, rel)), { recursive: true }); await writeFile(join(ws, rel), bytes, { mode: 0o644 }); }
-  const reviewed = await readGoalCampaignPlan(join(ws, 'SHARD-PLAN.json'));
-  assert.deepEqual(reviewed.structures, ['S0', 'M0', 'FR', 'CP']);
+  const reviewed = await (campaign?.readGoalCampaignPlan ?? readGoalCampaignPlan)(join(ws, 'SHARD-PLAN.json'));
+  assert.deepEqual(reviewed.structures, main ? ['S0', 'M0'] : ['S0', 'M0', 'FR', 'CP']);
+  if (main) {
+    assert.equal(reviewed.runs, 18);
+    const cells = new Map();
+    for (const shard of reviewed.shards) {
+      const key = `${shard.model}/${shard.structure}`, reps = cells.get(key) ?? [];
+      reps.push(shard.repetition); cells.set(key, reps);
+      assert.equal(shard.effort, 'high');
+      assert.equal(shard.codeTools.toolSlots, 30);
+    }
+    assert.equal(cells.size, 6);
+    for (const reps of cells.values()) assert.equal(new Set(reps).size, 3);
+    assert.ok(new Set(reviewed.shards.slice(0, 6).map(s => s.model)).size > 1);
+    const preview = await consentPreview(ws);
+    await writeFile(join(isolated, 'docs/approvals', 'code-main-07h-01.json'), preview.approval);
+    assert.equal(campaign.assertGoalCampaignCodeToolsApproval(reviewed, ws), sha(preview.approval));
+    await campaign.createGoalCampaign(ws, reviewed, preview.terms, Date.now());
+    assert.equal((await consentPreview(ws, true)).text, preview.text);
+    for (const text of [/Owner approval record SHA-256/, /claude-opus-5-5 \(medium\)/, /65536 UTF-8 bytes/, /20480 stdout bytes/, /4096 stderr bytes/,
+      /No campaign\/harness retry/, /Transport-internal retries are not counted/, /Costs are scenario estimates/, /Stop line \$60.00/])
+      assert.match(preview.campaignText.replace(/\n/g, ' '), text);
+    assert.equal(preview.campaignText, campaign.formatGoalCampaignConsent(preview.plan, preview.terms, 110));
+    assert.throws(() => campaign.goalCampaignBinding(reviewed, { ...preview.terms, stopLineMicros: 60_000_001 }), /cannot exceed/);
+    assert.equal(cost.worst.totalUsd, 2982.2448);
+    assert.ok(cost.expected.lowUsd > 28.58 && cost.expected.totalUsd < 32.01);
+  }
+  const seen = new Set();
   for (const shard of reviewed.shards) {
-  const doc = JSON.parse(readFileSync(join(ws, shard.definitionPath), 'utf8')), definition = parseGoalWorkflowSpec(doc);
+  const key = `${shard.model}/${shard.structure}`;
+  if (seen.has(key)) continue;
+  seen.add(key);
+  const doc = JSON.parse(readFileSync(join(ws, shard.definitionPath), 'utf8')), definition = (runner?.parseGoalWorkflowSpec ?? parseGoalWorkflowSpec)(doc);
   const decl = definition.goal.authority.execution.requestPlan, raw = JSON.parse(readFileSync(join(ws, 'SHARD-PLAN.json'), 'utf8'));
   const sealed = raw.shards[shard.index - 1], runId = `pilot-run-${shard.index}`;
   const pinnedSource = p => ({ path: p.path, bytes: readFileSync(join(ws, p.path)), sha256: p.sha256 });
@@ -463,7 +568,7 @@ test('all four 07h shards: maximum B30 streams, handoffs, runner custody and sco
   assert.deepEqual(writes.map(p => p.split('/')[0]), ['work', 'work', 'work', '07h', '07h', '07h']);
   assert.equal(writes.some(p => p.startsWith('07h/candidate/')), false);
   assert.equal(reads.filter(p => p.startsWith('07h/candidate/')).length, 90);
-  const capture = await captureGoalExecutionInputs({ root: join(ws, `capture-${shard.index}`), owner: {}, ownerId: runId, epoch: 0, operationId: 'paid-op',
+  const capture = await (runner?.captureGoalExecutionInputs ?? captureGoalExecutionInputs)({ root: join(ws, `capture-${shard.index}`), owner: {}, ownerId: runId, epoch: 0, operationId: 'paid-op',
     expectedCandidateHash: 'b'.repeat(64), profileHash: 'c'.repeat(64), writePaths: writes, readPaths: reads,
     files: inputs.map(path => ({ path, bytes: readFileSync(join(ws, path)), mode: 0o644 })), assertSourceCurrent: () => {}, maxBytes: 8 * 1024 * 1024,
     requestPlan: plan, codeToolsHost: { definitionHash: goalHash(definition), imageId: CODE_TOOLS_IMAGE_ID, spec: decl.host } });
@@ -483,9 +588,9 @@ test('all four 07h shards: maximum B30 streams, handoffs, runner custody and sco
     assert.equal(results.length, frame.toolSlots);
     assert.match(context.messages.at(-1).content, /Command budget exhausted/);
     return assistant('stop', [{ type: 'text', text: role === plan.finalRole ? final : `answer for ${role}` }]);
-  }, { driftBody: body => { body.max_tokens = 64000; } });
-  const summary = await runWorkflowGoalCodeToolsLive({ plan, spec: parseGoalCodeToolsHostSpec(decl.host), capture, definition: definition.goal.authority.execution,
-    definitionHash: goalHash(definition), operationId: 'paid-op', runId, generation: 0, custodyRoot: join(runDir, 'goal-code-tools-paid-op'),
+  }, { model: shard.model, driftBody: body => { body.max_tokens = 64000; } });
+  const summary = await (runner?.runWorkflowGoalCodeToolsLive ?? runWorkflowGoalCodeToolsLive)({ plan, spec: decl.host, capture, definition: definition.goal.authority.execution,
+    definitionHash: goalHash(definition), approvedInputs: shard.codeTools.inputs, operationId: 'paid-op', runId, generation: 0, custodyRoot: join(runDir, 'goal-code-tools-paid-op'),
     rootBudget, viewedUsed: 4, deadline: performance.now() + 120_000, signal: new AbortController().signal, mayStart() {}, lane,
     docker: { dockerPath: '/fake/docker', endpoint: `unix://${ws}/docker.sock`, spawn: docker.spawn } });
   assert.deepEqual([summary.status, summary.requests, summary.toolSlots], ['known', shard.codeTools.maxModelTurns, 30], JSON.stringify(summary));
@@ -494,9 +599,45 @@ test('all four 07h shards: maximum B30 streams, handoffs, runner custody and sco
   assert.equal(docker.calls.filter(c => c[0] === 'exec' && c.includes('90')).length, 30);
   const collected = await collectPilotAnswer(ws, runId);
   assert.deepEqual([collected.status, collected.text, collected.index], ['collected', final, shard.index]);
-  const scored = scoreRaw07h(collected.text);
-  assert.deepEqual([scored.status, scored.valid, scored.strictRawValid, scored.metrics], ['answer-invalid', false, false, null]);
+  if (!main) {
+    const scored = scoreRaw07h(collected.text);
+    assert.deepEqual([scored.status, scored.valid, scored.strictRawValid, scored.metrics], ['answer-invalid', false, false, null]);
   }
+  }
+  assert.equal(seen.size, main ? 6 : 4);
+}
+
+test('all four smoke structures: B30 streams, handoffs, runner custody and scoring bridge (offline)', { skip: !existsSync(REF) },
+  t => run07hFakeLane(t));
+
+test('main: 18 seeded shards, admission, shared consent and six fake-lane evidence/bridge collections', { skip: !existsSync(REF) }, async t => {
+  const isolated = await realpath(await mkdtemp(join(localTmp, 'code-main-test-only-')));
+  t.after(() => rm(isolated, { recursive: true, force: true }));
+  const root = fileURLToPath(new URL('../../', import.meta.url));
+  for (const rel of ['.tmp/unit', 'tools/pilot']) await cp(join(root, rel), join(isolated, rel), { recursive: true });
+  await mkdir(join(isolated, 'tools/release'), { recursive: true });
+  await cp(join(root, 'tools/release/score-code-tools-07h.mjs'), join(isolated, 'tools/release/score-code-tools-07h.mjs'));
+  await mkdir(join(isolated, 'docs/approvals'), { recursive: true });
+  await mkdir(join(isolated, 'docs/qualification'));
+  await cp(QDOC, join(isolated, 'docs/qualification/QUALIFICATION-20261202.json'));
+  const original = await import('../../.tmp/unit/goal-code-tools-qualification-pins.js');
+  const pins = { ...original.CODE_TOOLS_QUALIFICATION_PINS };
+  for (const model of ['claude-opus-5-5', 'claude-haiku-5-5']) {
+    const doc = JSON.parse(readFileSync(QDOC));
+    doc.model = model;
+    const bytes = JSON.stringify(doc).replaceAll('claude-sonnet-5-5', model), path = `docs/qualification/QUALIFICATION-${model}-20000101.json`;
+    assert.throws(() => verifyCodeToolsQualificationDocument(Buffer.from(bytes), model), /QUALIFICATION_DOCUMENT/);
+    await writeFile(join(isolated, path), bytes);
+    pins[model] = { path, sha256: sha(bytes) };
+  }
+  // Replace only a disposable test checkout's built allowlist, never the production pins or live sign-in.
+  await writeFile(join(isolated, '.tmp/unit/goal-code-tools-qualification-pins.js'), `export const CODE_TOOLS_ANTHROPIC_MODELS = ${JSON.stringify(original.CODE_TOOLS_ANTHROPIC_MODELS)};\nexport const CODE_TOOLS_SIGN_IN = ${JSON.stringify(original.CODE_TOOLS_SIGN_IN)};\nexport const CODE_TOOLS_QUALIFICATION_PINS = ${JSON.stringify(pins)};\nexport const isCodeToolsAnthropicModel = m => CODE_TOOLS_ANTHROPIC_MODELS.includes(m);\n`);
+  const load = p => import(pathToFileURL(join(isolated, p)).href);
+  const prepare = await load('tools/pilot/prepare-goal-codetools.mjs'), campaign = await load('.tmp/unit/goal-campaign.js');
+  const runner = Object.assign({}, await load('.tmp/unit/goal-execution-code-tools-live.js'), await load('.tmp/unit/goal-execution-capture.js'),
+    await load('.tmp/unit/goal-workflow-schema.js'));
+  const scorer = await load('tools/release/score-code-tools-07h.mjs');
+  await run07hFakeLane(t, { main: true, prepare, campaign, runner, scorer, config: prepare.MAIN_CONFIG, isolated });
 });
 
 test('campaign paid cost of a v2 run: lane usage is priced; a zero-request stop is a known zero; UNKNOWN stays unknown', async t => {

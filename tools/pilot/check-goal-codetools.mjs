@@ -4,7 +4,9 @@
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CODE_TOOLS_QUALIFIED_ANTHROPIC, verifyCodeToolsQualificationDocument } from '../../.tmp/unit/goal-execution-code-tools-contract.js';
+import { CODE_TOOLS_SIGN_IN } from '../../.tmp/unit/goal-code-tools-qualification-pins.js';
+import { readGoalCampaignPlan } from '../../.tmp/unit/goal-campaign.js';
+import { MAIN_CONFIG, readQualification } from './prepare-goal-codetools.mjs';
 import { computeGoalProviderExtensionPin } from '../../.tmp/unit/goal-provider-extension.js';
 import { INITIAL_SDK_CONFIG_PATH, INITIAL_SDK_NODE, INITIAL_SDK_PACKAGE, initialSdkLaneConfigured } from '../../.tmp/unit/goal-initial-sdk-source.js';
 import { observeGoalWorkspaceOrigin, observeGoalWorkspaceReferences } from '../../.tmp/unit/goal-workspace-host.js';
@@ -14,17 +16,21 @@ const workspace = process.argv[2];
 const checks = [], launch = {};
 const add = (ok, label, detail = '') => checks.push({ ok: !!ok, label, detail: String(detail).slice(0, 300) });
 try {
-  const doc = readFileSync(join(root, 'docs/qualification/QUALIFICATION-20261202.json'));
-  verifyCodeToolsQualificationDocument(doc);
-  const copy = workspace ? readFileSync(join(workspace, 'QUALIFICATION-20261202.json')) : doc;
-  add(copy.equals(doc), 'qualification 20261202 verified (3 stream calls, 2 tools, cleanup confirmed) and copied into the pilot', CODE_TOOLS_QUALIFIED_ANTHROPIC.sha256.slice(0, 12));
+  const plan = await readGoalCampaignPlan(join(workspace, 'SHARD-PLAN.json'));
+  launch.models = plan.models;
+  launch.stopLine = plan.tableId === MAIN_CONFIG.tableId ? MAIN_CONFIG.stopLineUsd : 30;
+  for (const model of plan.models) {
+    const doc = readQualification(model), path = join(workspace, doc.path);
+    add(realpathSync(path) === path && readFileSync(path).equals(doc.bytes),
+      `qualification verified and copied: ${model} (3 fixed turns; cleanup confirmed)`, doc.qualification.sha256.slice(0, 12));
+  }
 } catch (e) { add(false, 'qualification document', e?.message); }
 try {
   // Pure file digest of the installed auth package (same pin identity the paid lane checks). Credentials are not read.
-  const pin = computeGoalProviderExtensionPin(CODE_TOOLS_QUALIFIED_ANTHROPIC.api);
+  const pin = computeGoalProviderExtensionPin(CODE_TOOLS_SIGN_IN.api);
   launch.authEntry = pin.entry;
-  add(pin.packageName === CODE_TOOLS_QUALIFIED_ANTHROPIC.name && pin.version === CODE_TOOLS_QUALIFIED_ANTHROPIC.version
-    && pin.manifestSha256 === CODE_TOOLS_QUALIFIED_ANTHROPIC.identityHash && realpathSync(pin.entry) === pin.entry,
+  add(pin.packageName === CODE_TOOLS_SIGN_IN.name && pin.version === CODE_TOOLS_SIGN_IN.version
+    && pin.manifestSha256 === CODE_TOOLS_SIGN_IN.identityHash && realpathSync(pin.entry) === pin.entry,
   'installed sign-in extension = qualified pin identity', `${pin.packageName}@${pin.version} ${pin.manifestSha256.slice(0, 12)}`);
 } catch (e) { add(false, 'installed sign-in extension pin', e?.message); }
 try {

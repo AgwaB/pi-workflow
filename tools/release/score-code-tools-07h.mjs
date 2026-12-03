@@ -11,10 +11,10 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { liveCodeToolsCodec } from '../../.tmp/unit/goal-execution-code-tools-codec.js';
-import { CODE_TOOLS_LIVE_ENVELOPE, bindLiveCodeToolsEvidenceScope, readCodeToolsLiveCustody } from '../../.tmp/unit/goal-execution-code-tools-live.js';
+import { codeToolsLiveEnvelope, bindLiveCodeToolsEvidenceScope, readCodeToolsLiveCustody } from '../../.tmp/unit/goal-execution-code-tools-live.js';
 import { readOfflineCodeToolsPointer } from '../../.tmp/unit/goal-execution-code-tools-settlement.js';
 import { collectGoalCodeToolsAnswer } from '../../.tmp/unit/goal-code-tools-scoring.js';
-import { readGoalCampaignPlan } from '../../.tmp/unit/goal-campaign.js';
+import { readGoalCampaignCodeToolsScoringPlan } from '../../.tmp/unit/goal-campaign.js';
 import { compileScienceCodeToolsShardPlanV2 } from '../../.tmp/unit/goal-execution-science-shard-table.js';
 
 const RUNTIME = '/Users/toby/pi/pi-workflow-analyze/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1/runtime';
@@ -55,7 +55,7 @@ export async function collectPilotAnswer(workspace, runId) {
   const roots = readdirSync(runDir).filter(n => /^goal-code-tools-[a-z][a-z0-9-]{0,63}$/.test(n));
   if (roots.length !== 1) fail(`expected one code-tools custody root in ${runDir}, found ${roots.length}`);
   const custodyRoot = join(runDir, roots[0]), record = readCodeToolsLiveCustody(custodyRoot);
-  const plan = await readGoalCampaignPlan(join(workspace, 'SHARD-PLAN.json'));
+  const plan = await readGoalCampaignCodeToolsScoringPlan(join(workspace, 'SHARD-PLAN.json'));
   const raw = JSON.parse(readFileSync(plan.planPath, 'utf8')), table = raw.table, index = record.shard?.index;
   const shard = raw.shards?.[index - 1];
   if (!shard || shard.index !== index || record.shard.tableSha256 !== plan.tableSha256) fail('custody shard is not in this table');
@@ -63,10 +63,11 @@ export async function collectPilotAnswer(workspace, runId) {
   const compiled = compileScienceCodeToolsShardPlanV2(table, index, [pinned(shard.packet), pinned(shard.answerSchema)], { requestLimit: table.perRunRequestCeiling,
     requestsUsed: 0, generationsUsed: 0, generationLimit: 3, goalHeadroomRequests: table.orchestrationReserve, plannedGenerations: 1 });
   if (!compiled.ok || compiled.planSha256 !== shard.planSha256 || compiled.planSha256 !== record.planSha256) fail('plan digest differs from the custody record');
+  if (record.qualificationSha256 !== plan.shards[index - 1]?.codeTools?.host.qualification?.sha256) fail('custody qualification differs from shard model');
   const scope = bindLiveCodeToolsEvidenceScope(compiled, record.custody);
   const pointer = readOfflineCodeToolsPointer(join(custodyRoot, 'attempt'), scope);
   if (!pointer) return { status: 'unscored', reason: 'no complete settled evidence (UNKNOWN, partial, mismatch or not sealed)', custodyRoot, index };
-  const answer = collectGoalCodeToolsAnswer(pointer, liveCodeToolsCodec(compiled, CODE_TOOLS_LIVE_ENVELOPE));
+  const answer = collectGoalCodeToolsAnswer(pointer, liveCodeToolsCodec(compiled, codeToolsLiveEnvelope(compiled.profile.model)));
   return { ...answer, custodyRoot, index, planSha256: compiled.planSha256 };
 }
 

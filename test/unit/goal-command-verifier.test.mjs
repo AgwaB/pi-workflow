@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
+import { createHash } from 'node:crypto';
 import { chmod,
   mkdir, mkdtemp, readFile, realpath,
   rm, symlink, writeFile } from "node:fs/promises";
@@ -71,6 +72,28 @@ test("Goal definitions accept a candidate command criterion and reject other sha
   assert.throws(() => parseGoalWorkflowSpec(definition({ ...valid, producerId: "json-exact-value-v1" })));
 });
 
+
+test('S1: command verifier checks argv and staged oracle, native plan and data bytes before spawn', sandboxed, async () => {
+  const f = await fixture('');
+  const hash = data => createHash('sha256').update(data).digest('hex');
+  const [oracle, nativePlan, runner] = await Promise.all([['test/oracle.py', 'raise SystemExit(0)\n'], ['test/PLAN.json', '{}\n'], ['test/run.py', '# data\n']]
+    .map(async ([path, contents]) => { await writeFile(join(f.origin, path), contents); return { path, sha256: hash(contents) }; }));
+  const approvedInputs = { oracle, nativePlan, oracleData: [runner] };
+  const input = { originRoot: f.origin, workspace: f.workspace, approvedInputs, config: { argv: ['/usr/bin/python3', oracle.path] } };
+  await assert.rejects(runGoalCommandVerifier({ ...input, config: { argv: ['/usr/bin/python3', runner.path] } }), /APPROVED_VERIFIER_ARGV_DRIFT/);
+  for (const pin of [oracle, nativePlan, runner]) {
+    const at = join(f.origin, pin.path), original = await readFile(at);
+    await writeFile(at, Buffer.concat([original, Buffer.from('\n')]));
+    await assert.rejects(runGoalCommandVerifier(input), /APPROVED_INPUT_DRIFT/);
+    await writeFile(at, original);
+  }
+  const overlay = 'raise SystemExit(23)\n';
+  await mkdir(join(f.workspace.workspaceRoot, 'test'));
+  await writeFile(join(f.workspace.workspaceRoot, oracle.path), overlay);
+  const workspace = { ...f.workspace, async inspectCandidate() { return { ...f.candidate, files: [{ path: oracle.path,
+    value: { kind: 'file', links: 1, mode: '0644', hex: Buffer.from(overlay).toString('hex') } }] }; } };
+  await assert.rejects(runGoalCommandVerifier({ ...input, workspace }), /APPROVED_INPUT_DRIFT/);
+});
 
 test("a changed candidate is not run against the observed subject", sandboxed, async () => {
   const f = await fixture("export const sum = (a, b) => a + b;\n");

@@ -777,6 +777,7 @@ function reserveWorkflowGoalPaidNativeFactory(lifetime: PreparedWorkflowGoalHost
           let summary: Awaited<ReturnType<typeof runWorkflowGoalCodeToolsLive>>;
           try {
             summary = await runWorkflowGoalCodeToolsLive({ plan, spec, capture, definition: context.execution, definitionHash: context.definitionHash,
+              approvedInputs: campaignAuthority.inputs,
               operationId, runId: context.rootRunId, generation: entry.generation, custodyRoot, rootBudget: workflowGoalHostRequestBudget(lifetime),
               viewedUsed: ledger.used, deadline: entered + context.execution.limits.jobTimeoutMs - 1_000,
               signal: AbortSignal.any([signal, workflowGoalHostLifetimeSignal(lifetime)]),

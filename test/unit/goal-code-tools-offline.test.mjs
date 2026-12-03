@@ -152,7 +152,7 @@ async function fixture(t, { structure = 'S0', model, dockerMode, faults = {}, us
   }
   const pin = ({ path, sha256 }) => ({ path, sha256 });
   const raw = { schema: 'science-shard-plan-v2', table, tableSha256: table.tableSha256, shards: [{ ...table.shards[0], planSha256: plan.planSha256,
-    goalDefinition: pin(def), nativePlan: pin(nativeSource), oracleTest: pin(oracle), packet: pin(packet), answerSchema: pin(schema), candidateManifest: pin(manifestSource) }] };
+    goalDefinition: pin(def), nativePlan: pin(nativeSource), oracleTest: pin(oracle), nativeRunner: pin(files.find(f => f.path === execution.runnerPath)), packet: pin(packet), answerSchema: pin(schema), candidateManifest: pin(manifestSource) }] };
   const planPath = join(root, 'plan.json'); await writeFile(planPath, JSON.stringify(raw));
   const reviewed = await readGoalCampaignPlan(planPath), { bindingSha256 } = goalCampaignBinding(reviewed, terms);
   const profileHash = offlineCodeToolsProfileHash(plan, host), candidateHash = 'b'.repeat(64);

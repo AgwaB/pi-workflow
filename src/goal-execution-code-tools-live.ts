@@ -1,12 +1,12 @@
-// Live host composition for the ONE qualified paid binding (pinned @cortexkit/pi-anthropic-auth 2.6.0 /
-// claude-sonnet-5-5). The paid stream call is the caller's opened pinned-extension lane (v1 wire, ledger,
+// Live host composition for model-specific qualifications of the one pinned sign-in extension.
+// The paid stream call is the caller's opened pinned-extension lane (v1 wire, ledger,
 // receipts); this module adds no SDK, credential, network or retry path of its own.
 import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, writeSync, fsyncSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { goalExecutionCapturedSnapshot, goalExecutionDockerInputs, readGoalExecutionCapturedFile,
   type CapturedExecutionInputs } from './goal-execution-capture.js';
 import { codeToolsCommandSeconds, CODE_TOOLS_CONTROL_MS, CODE_TOOLS_QUALIFIED_ANTHROPIC, assertCodeToolsLiveSpec, codeToolsInline, codeToolsProvenanceQualified,
-  codeToolsSha256, isCodeToolsLiveSpec,
+  codeToolsSha256, codeToolsQualificationFor, isCodeToolsLiveSpec,
   type GoalCodeToolsHostSpec } from './goal-execution-code-tools-contract.js';
 import { createCodeToolsDockerBroker, materializeCodeToolsInput, type CodeToolsDockerOptions } from './goal-execution-code-tools-docker.js';
 import { CODE_TOOLS_LIVE_CONTEXT_FORMAT_SHA256, CODE_TOOLS_INLINE_CONTEXT_FORMAT_SHA256, byteLength, codeToolsInputEstimate, codeToolsLiveContextFormat, exact, liveExpand, permitted, type Disclosure, type LiveEnvelope } from './goal-execution-code-tools-codec.js';
@@ -20,10 +20,16 @@ import { SCIENCE_CODE_TOOLS_SONNET_WINDOW, type ScienceCodeToolsPlan } from './g
 import { codeToolsPlanBudgetCurrent, codeToolsVerifyCaptureManifest, parseCodeToolsManifest, qualifyCodeToolsNativePlan } from './goal-execution-code-tools-host.js';
 import { parseGoalCampaignNativePlan } from './goal-execution-native-options.js';
 import type { GoalExecutionAuthority } from './goal-execution-policy.js';
+import { assertCodeToolsInputPin, type CodeToolsCampaignInputs } from './goal-code-tools-campaign-authority.js';
+import { CODE_TOOLS_QUALIFICATION_PINS } from './goal-code-tools-qualification-pins.js';
 import { goalJson, goalWorkflowInput } from './goal-json.js';
 
-export const CODE_TOOLS_LIVE_ENVELOPE: LiveEnvelope = Object.freeze({ api: CODE_TOOLS_QUALIFIED_ANTHROPIC.api,
-  provider: CODE_TOOLS_QUALIFIED_ANTHROPIC.providerId, model: CODE_TOOLS_QUALIFIED_ANTHROPIC.model });
+export const CODE_TOOLS_LIVE_ENVELOPE: LiveEnvelope = codeToolsLiveEnvelope(CODE_TOOLS_QUALIFIED_ANTHROPIC.model);
+export function codeToolsLiveEnvelope(model: string): LiveEnvelope {
+  const q = codeToolsQualificationFor(model);
+  if (!q) throw new Error('GOAL_CODE_TOOLS_LIVE_BINDING_NOT_QUALIFIED');
+  return Object.freeze({ api: q.api, provider: q.providerId, model: q.model });
+}
 export const CODE_TOOLS_LIVE_DOCKER = '/opt/homebrew/bin/docker' as const;
 /** Host policy text bound into the evidence scope (reader ACL / retention / disposal). */
 export const CODE_TOOLS_LIVE_RETENTION_POLICY = 'goal-paid-tools-v1 live pilot: run-private files (0700/0600) under the Goal run directory '
@@ -103,6 +109,7 @@ export function assertCodeToolsObservationQualified(observation: unknown, decl: 
   readonly limits: { readonly maxOutputTokens: number; readonly maxContextTokens?: number; readonly maxToolResultBytes?: number } }): void {
   const o = observation as { provenance?: unknown; dto?: { model?: { id?: unknown; provider?: unknown; contextWindow?: unknown; maxTokens?: unknown }; options?: { reasoning?: unknown; maxTokens?: unknown } } } | undefined;
   if (!isCodeToolsLiveSpec(decl.host) || !o || !codeToolsProvenanceQualified(o.provenance, o.dto?.model?.id)
+    || decl.host.qualification.model !== decl.profile.model || decl.host.qualification.providerId !== decl.profile.provider
     || o.dto?.model?.provider !== decl.profile.provider || o.dto?.model?.id !== decl.profile.model
     || o.dto?.options?.reasoning !== decl.profile.effort || o.dto?.options?.maxTokens !== decl.limits.maxOutputTokens
     || (decl.limits.maxToolResultBytes !== undefined && codeToolsInline({ maxToolResultBytes: decl.limits.maxToolResultBytes })
@@ -148,13 +155,14 @@ export function readCodeToolsLiveCustody(root: string): CodeToolsLiveCustodyReco
   if (!s.isFile() || s.nlink !== 1 || (s.mode & 0o7777) !== 0o600 || s.size > 32_768) fail('CUSTODY_RECORD');
   const record = JSON.parse(readFileSync(path, 'utf8')) as CodeToolsLiveCustodyRecord;
   if (record.schema !== CODE_TOOLS_LIVE_CUSTODY_SCHEMA || ![CODE_TOOLS_LIVE_CONTEXT_FORMAT_SHA256, CODE_TOOLS_INLINE_CONTEXT_FORMAT_SHA256].includes(record.contextFormatSha256)
-    || record.qualificationSha256 !== CODE_TOOLS_QUALIFIED_ANTHROPIC.sha256) fail('CUSTODY_RECORD');
+    || !Object.values(CODE_TOOLS_QUALIFICATION_PINS).some(pin => pin.sha256 === record.qualificationSha256)) fail('CUSTODY_RECORD');
   return record;
 }
 
 export interface CodeToolsLiveInput {
   readonly plan: ScienceCodeToolsPlan; readonly spec: GoalCodeToolsHostSpec; readonly capture: CapturedExecutionInputs;
   readonly definition: GoalExecutionAuthority; readonly definitionHash: string; readonly operationId: string; readonly runId: string;
+  readonly approvedInputs: CodeToolsCampaignInputs;
   readonly generation: number;
   /** Fresh absolute path under the Goal run directory (created here, 0700). */
   readonly custodyRoot: string;
@@ -175,10 +183,11 @@ export async function runWorkflowGoalCodeToolsLive(input: CodeToolsLiveInput): P
   const { plan, capture, definition, spec } = input;
   assertCodeToolsLiveSpec(spec);
   if (failedEndpoints.has(input.docker.endpoint)) fail('DOCKER_FENCED');
+  const envelope = codeToolsLiveEnvelope(spec.qualification!.model);
   const committed = goalExecutionDockerInputs(capture).commitment, snapshot = goalExecutionCapturedSnapshot(capture);
   if (!committed.codeToolsPlan || committed.codeToolsPlan.planSha256 !== plan.planSha256 || goalJson(committed.codeToolsPlan.spec) !== goalJson(spec)
-    || committed.codeToolsPlan.definitionHash !== input.definitionHash || plan.profile.provider !== CODE_TOOLS_LIVE_ENVELOPE.provider
-    || plan.profile.model !== CODE_TOOLS_LIVE_ENVELOPE.model || !plan.shard) fail('PLAN_BINDING');
+    || committed.codeToolsPlan.definitionHash !== input.definitionHash || plan.profile.provider !== envelope.provider
+    || plan.profile.model !== envelope.model || !plan.shard) fail('PLAN_BINDING');
   const disclose = input.disclose ?? codeToolsLiveDisclosure;
   const live = async () => {
     input.signal.throwIfAborted();
@@ -192,6 +201,13 @@ export async function runWorkflowGoalCodeToolsLive(input: CodeToolsLiveInput): P
   codeToolsPlanBudgetCurrent(plan, initial.used, initial.limit!);
   const manifestBytes = await readGoalExecutionCapturedFile(capture, spec.manifestPath, 2 * 1024 * 1024);
   const nativeBytes = await readGoalExecutionCapturedFile(capture, definition.planPath, 256 * 1024);
+  assertCodeToolsInputPin(input.approvedInputs.nativePlan, definition.planPath, nativeBytes);
+  const oracleBytes = await readGoalExecutionCapturedFile(capture, definition.offlineTestPath, 256 * 1024);
+  assertCodeToolsInputPin(input.approvedInputs.oracle, definition.offlineTestPath, oracleBytes);
+  for (const pin of input.approvedInputs.oracleData) {
+    const bytes = pin.path === spec.manifestPath ? manifestBytes : await readGoalExecutionCapturedFile(capture, pin.path, 2 * 1024 * 1024);
+    assertCodeToolsInputPin(pin, pin.path, bytes);
+  }
   const manifest = parseCodeToolsManifest(manifestBytes, plan.task.candidateManifestSha256);
   qualifyCodeToolsNativePlan(parseGoalCampaignNativePlan(goalWorkflowInput(new TextDecoder('utf-8', { fatal: true }).decode(nativeBytes))),
     definition, plan, manifest);
@@ -223,7 +239,7 @@ export async function runWorkflowGoalCodeToolsLive(input: CodeToolsLiveInput): P
   if (!(await broker.supportCheckCodeTools()).ok) fail('DOCKER_SUPPORT');
   const ledger = await createOfflineCodeToolsSettlement(attemptPath, scope, input.rootBudget);
   const evidence = createGoalPaidToolEvidence(join(attemptPath, 'evidence'), scope);
-  const binding = createLiveCodeToolsBinding({ planSha256: plan.planSha256, profile: plan.profile, spec }, CODE_TOOLS_LIVE_ENVELOPE,
+  const binding = createLiveCodeToolsBinding({ planSha256: plan.planSha256, profile: plan.profile, spec }, envelope,
     codeToolsLiveModel(plan, input.lane));
   let summary: CodeToolsSummary;
   try {

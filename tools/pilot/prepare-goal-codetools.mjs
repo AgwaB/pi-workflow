@@ -1,11 +1,10 @@
 #!/usr/bin/env node
-// Real 07h code-tools v2 smoke table: claude-sonnet-5-5 high · S0/M0/FR/CP · B30, for the ONE qualified
-// Anthropic binding. Deterministic: every file is re-derived from pinned 07h-claude-v1 inputs; --verify compares bytes.
+// 07h code-tools v2 main/smoke kit. The seeded compiler fixes ordering and --verify re-derives bytes.
 // No model, network or Docker effect. The TLS key/certificate fixtures are excluded without being opened.
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CODE_TOOLS_ANTHROPIC_BINDING, CODE_TOOLS_HELPER_SHA256, CODE_TOOLS_IMAGE_ID, CODE_TOOLS_QUALIFIED_ANTHROPIC, CODE_TOOLS_TOOL_SHA256,
   codeToolsPrice, codeToolsSha256, verifyCodeToolsQualificationDocument } from '../../.tmp/unit/goal-execution-code-tools-contract.js';
@@ -16,11 +15,16 @@ import { formatGoalExecutionConsent } from '../../.tmp/unit/goal-consent-summary
 import { parseGoalWorkflowSpec } from '../../.tmp/unit/goal-workflow-schema.js';
 import { SCIENCE_CODE_TOOLS_CONTEXT_BYTES, SCIENCE_CODE_TOOLS_INLINE_RESULT_BYTES, isScienceCodeToolsStructure } from '../../.tmp/unit/goal-execution-science-request-plan.js';
 import { codeToolsApprovalRecord } from '../../.tmp/unit/goal-code-tools-campaign-authority.js';
+import { CODE_TOOLS_ANTHROPIC_MODELS, CODE_TOOLS_QUALIFICATION_PINS } from '../../.tmp/unit/goal-code-tools-qualification-pins.js';
+import { MAIN_CATALOG, mainBoundRates, mainCostEstimate } from './code-main-07h-cost.mjs';
 
 const checkout = realpathSync(fileURLToPath(new URL('../../', import.meta.url)));
 // Earlier pilot workspaces are consumed evidence. New workspace creation is create-only.
 export const SMOKE_CONFIG = Object.freeze({ workspace: join(homedir(), 'goal-code-smoke-01'), tableId: 'code-smoke-07h-01',
   structures: Object.freeze(['S0', 'M0', 'FR', 'CP']), repetitions: 1 });
+export const MAIN_CONFIG = Object.freeze({ workspace: join(homedir(), 'goal-code-main-01'), tableId: 'code-main-07h-01',
+  structures: Object.freeze(['S0', 'M0']), repetitions: 3, stopLineUsd: 60 });
+export const MAIN_APPROVED_BY = 'owner 2026-12-03 (A안 18회, 예상 $30~50, 중지선 $60)';
 const R = '/Users/toby/pi/pi-workflow-analyze/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1';
 const PINNED = Object.freeze({
   [`${R}/runtime/inputs/packet-B30.json`]: '6f3d2e535032962d98c7e8f2ba640b4150ceffb697d78e462105a339c8133b2d',
@@ -45,10 +49,10 @@ const ORCHESTRATION = Object.freeze({ model: 'anthropic/claude-opus-5-5', thinki
   source: 'a9r science orchestration (parallel-im-smoke; goal-science-09 COST-ESTIMATE.json)' });
 const PER_RUN_CEILING = 80, RESERVE = 16;
 const RATES = Object.freeze({ inputNanoUsd: 4000, outputNanoUsd: 10000 });
-const hostForTurns = turns => ({ binding: CODE_TOOLS_ANTHROPIC_BINDING, qualification: CODE_TOOLS_QUALIFIED_ANTHROPIC,
+const hostForTurns = (turns, qualification = CODE_TOOLS_QUALIFIED_ANTHROPIC, rates = RATES) => ({ binding: CODE_TOOLS_ANTHROPIC_BINDING, qualification,
   helperSha256: CODE_TOOLS_HELPER_SHA256, toolSha256: CODE_TOOLS_TOOL_SHA256, manifestPath: '07h/public/candidate-manifest.json',
   candidateRoot: '07h/candidate', retention: { scope: 'run-private', retainDays: 30, maxBytes: 256 * 1024 * 1024 },
-  price: { ...RATES, goalWorkWorstMicros: Math.ceil((PER_RUN_CEILING - turns) * 3 * ORCHESTRATION.measuredUsdPerRequest * 1e6) } });
+  price: { ...rates, goalWorkWorstMicros: Math.ceil((PER_RUN_CEILING - turns) * 3 * ORCHESTRATION.measuredUsdPerRequest * 1e6) } });
 const HOST = hostForTurns(31);
 const LIMITS_AUTHORITY = Object.freeze({ jobs: 1, jobTimeoutMs: 3_600_000, memoryMiB: 512, pids: 128, scratchMiB: 64, inputBytes: 8 * 1024 * 1024,
   outputBytes: 33_554_432, campaignRequests: PER_RUN_CEILING, outputTokensPerRequest: LIMITS.maxOutputTokens, campaignConcurrency: 1, trials: 1 });
@@ -82,7 +86,21 @@ function candidateFiles() {
   });
 }
 
+export function readQualification(model) {
+  const pin = CODE_TOOLS_QUALIFICATION_PINS[model];
+  if (!pin) fail(`qualification missing or not reviewed/allowlisted for ${model}; run the fixed probe, then commit its document and exact SHA-256 pin`);
+  const at = join(checkout, pin.path);
+  if (!existsSync(at) || realpathSync(at) !== at || !lstatSync(at).isFile()) fail(`qualification document missing or aliased for ${model}: ${pin.path}`);
+  const bytes = readFileSync(at), qualification = verifyCodeToolsQualificationDocument(bytes, model);
+  return { bytes, qualification, path: basename(pin.path) };
+}
+
 export function buildPilot({ tableId = SMOKE_CONFIG.tableId, structures = SMOKE_CONFIG.structures, repetitions = SMOKE_CONFIG.repetitions } = {}) {
+  const main = tableId === MAIN_CONFIG.tableId;
+  if (main && (canonical(structures) !== canonical(MAIN_CONFIG.structures) || repetitions !== MAIN_CONFIG.repetitions)) fail('main campaign geometry is fixed');
+  const profiles = main ? CODE_TOOLS_ANTHROPIC_MODELS.map(model => ({ ...PROFILE, model, id: `${model.split('-')[1]}55-high` })) : [PROFILE];
+  const quals = new Map(profiles.map(p => [p.model, readQualification(p.model)]));
+  const hostFor = (turns, model) => hostForTurns(turns, quals.get(model).qualification, main ? mainBoundRates(model) : RATES);
   if (!/^[a-z0-9][a-z0-9.-]{0,47}$/.test(tableId) || !structures.length || new Set(structures).size !== structures.length
     || !structures.every(isScienceCodeToolsStructure) || !Number.isSafeInteger(repetitions) || repetitions < 1) fail('bad table configuration');
   const approvalId = `${tableId}:owner-record-required`;
@@ -101,14 +119,12 @@ export function buildPilot({ tableId = SMOKE_CONFIG.tableId, structures = SMOKE_
   add('07h/public/ANSWER-SCHEMA.json', schemaBytes);
   add(HOST.manifestPath, json(manifest));
   for (const f of candidates) add(`${HOST.candidateRoot}/${f.path}`, f.bytes);
-  const qualification = readFileSync(join(checkout, 'docs/qualification/QUALIFICATION-20261202.json'));
-  verifyCodeToolsQualificationDocument(qualification);
-  add('QUALIFICATION-20261202.json', qualification);
+  for (const q of quals.values()) add(q.path, q.bytes);
   add('work/run.py', '# Code-tools v2: no runner is executed. The paid lane is the host sandbox_exec loop; this file only satisfies the native plan input set.\n');
   const task = { id: 'code-python-07h', kind: 'code-packet', packetPath: '07h/public/packet-B30-v2.json', packetSha256: codeToolsSha256(packetText),
     answerSchemaPath: '07h/public/ANSWER-SCHEMA.json', answerSchemaSha256: codeToolsSha256(schemaBytes), candidateManifestSha256: codeToolsInputManifestSha256(manifest) };
   const protocol = { kind: 'code-tools-v1', limits: LIMITS, resultRule: 'code-tools-trial-terminal-v1', retentionRule: 'goal-paid-tools-v1' };
-  const table = compileScienceCodeToolsShardTableV2({ ...protocol, tableId, approvalId, profiles: [PROFILE], tasks: [task],
+  const table = compileScienceCodeToolsShardTableV2({ ...protocol, tableId, approvalId, profiles, tasks: [task],
     structures: [...structures], repetitions, seed: 70701, perRunRequestCeiling: PER_RUN_CEILING, orchestrationReserve: RESERVE });
   if (!table.ok) fail(`table refused: ${table.code}`);
   const sources = [{ path: task.packetPath, bytes: Buffer.from(packetText), sha256: task.packetSha256 },
@@ -122,17 +138,17 @@ export function buildPilot({ tableId = SMOKE_CONFIG.tableId, structures = SMOKE_
     if (!plan.ok) fail(`shard ${sealed.index} plan refused: ${plan.code}`);
     const inputPaths = [planPath, 'work/run.py', testPath, task.packetPath, task.answerSchemaPath, HOST.manifestPath, ...candidatePaths];
     const turnTokens = LIMITS.maxContextTokens + LIMITS.maxOutputTokens;
-    const cellId = `07h-${sealed.structure.toLowerCase()}`;
-    const native = { schema: 'goal-campaign-native-plan-v1', campaign: { schema: 'goal-campaign-plan-v1', inputPaths, profiles: [PROFILE],
+    const cellId = `07h-${sealed.structure.toLowerCase()}`, profile = profiles.find(p => p.id === sealed.profileId);
+    const native = { schema: 'goal-campaign-native-plan-v1', campaign: { schema: 'goal-campaign-plan-v1', inputPaths, profiles: [profile],
       cells: [{ id: cellId, task: task.id, taskKind: 'code', structure: sealed.structure, repeats: 1, requestsPerTrial: plan.totals.maxModelTurns,
         tokensPerTrial: plan.totals.maxModelTurns * turnTokens, toolsPerTrial: 30, secondsPerTrial: 3500,
-        agents: plan.frames.map(f => ({ id: f.role, role: f.role, after: f.handoffsFrom, profileId: PROFILE.id, requests: f.maxModelTurns,
+        agents: plan.frames.map(f => ({ id: f.role, role: f.role, after: f.handoffsFrom, profileId: profile.id, requests: f.maxModelTurns,
           tools: f.toolSlots, tokens: f.maxModelTurns * turnTokens, seconds: 3500 })) }],
       protocol: { seed: String(sealed.seed), trialOrder: [`${cellId}-r1`], trialsPerJob: 1, concurrency: 1, scorerPath: testPath,
         primaryScore: '07h-primary-defect-credit (post-hoc execution scoring, tools/release/score-code-tools-07h.mjs)',
         secondaryScore: 'none', formatFailure: 'format-failure', infrastructureFailure: 'infra', dataDisclosure: `public 07h packet/schema/candidate; table ${table.tableSha256} shard ${sealed.index}/${table.shards.length}`,
         tokenAccounting: 'input-output-cache', unknown: 'stop-without-retry', replay: 'forbidden' } },
-      sdkOptions: [{ profileId: PROFILE.id, maxTokens: LIMITS.maxOutputTokens, temperature: { kind: 'omitted' } }] };
+      sdkOptions: [{ profileId: profile.id, maxTokens: LIMITS.maxOutputTokens, temperature: { kind: 'omitted' } }] };
     const nativeText = json(native);
     add(planPath, nativeText);
     const pins = Object.fromEntries([[task.packetPath, task.packetSha256], [task.answerSchemaPath, task.answerSchemaSha256],
@@ -140,7 +156,7 @@ export function buildPilot({ tableId = SMOKE_CONFIG.tableId, structures = SMOKE_
     const test = ['import hashlib, json',
       `plan = json.load(open(${JSON.stringify(planPath)}))`,
       'assert plan["schema"] == "goal-campaign-native-plan-v1"',
-      `assert plan["campaign"]["profiles"] == ${JSON.stringify([PROFILE])}`,
+      `assert plan["campaign"]["profiles"] == ${JSON.stringify([profile])}`,
       `assert plan["sdkOptions"][0]["maxTokens"] == ${LIMITS.maxOutputTokens}`,
       `assert ${JSON.stringify(`${table.tableSha256} shard ${sealed.index}/${table.shards.length}`)} in plan["campaign"]["protocol"]["dataDisclosure"]`,
       `PINS = ${JSON.stringify(pins)}`,
@@ -150,14 +166,14 @@ export function buildPilot({ tableId = SMOKE_CONFIG.tableId, structures = SMOKE_
       `for f in manifest["files"]: assert hashlib.sha256(open(${JSON.stringify(HOST.candidateRoot + '/')} + f["path"], "rb").read()).hexdigest() == f["sha256"], f["path"]`,
       `print("${tableId} shard ${sealed.index} integrity PASS")`, ''].join('\n');
     add(testPath, test);
-    const requestPlan = { ...protocol, approvalId: plan.approvalId, structure: sealed.structure, profile: PROFILE, task, goalHeadroomRequests: RESERVE,
-      generationLimit: 3, plannedGenerations: 1, shard: plan.shard, host: hostForTurns(sealed.maxModelTurns) };
+    const requestPlan = { ...protocol, approvalId: plan.approvalId, structure: sealed.structure, profile, task, goalHeadroomRequests: RESERVE,
+      generationLimit: 3, plannedGenerations: 1, shard: plan.shard, host: hostFor(sealed.maxModelTurns, profile.model) };
     const definition = { schemaVersion: 1, name: `${tableId}-s${n}`, defaults: { maxRuntimeMs: 900000 },
       executionProfiles: { 'code-pilot-orchestration-opus-medium': Object.fromEntries(['goal.$planner', 'goal.$worker', 'goal.$verifier', 'goal.$synthesis', 'goal.$judge']
         .map(role => [role, { model: ORCHESTRATION.model, thinking: ORCHESTRATION.thinking }])) },
       defaultExecutionProfile: 'code-pilot-orchestration-opus-medium',
-      goal: { objective: `Code-tools smoke ${tableId} (table ${table.tableSha256.slice(0, 12)}) shard ${sealed.index}/${table.shards.length}: claude-sonnet-5-5 effort high, `
-        + `07h x ${sealed.structure} one trial, B30 (at most ${plan.totals.maxModelTurns} paid model turns, 30 sandbox_exec calls). A pilot, not a scientific result. UNKNOWN is never retried. `
+      goal: { objective: `Code-tools ${main ? 'main' : 'smoke'} ${tableId} (table ${table.tableSha256.slice(0, 12)}) shard ${sealed.index}/${table.shards.length}: ${profile.model} effort high, `
+        + `07h x ${sealed.structure} one trial, B30 (at most ${plan.totals.maxModelTurns} paid model turns, 30 sandbox_exec calls). UNKNOWN is never retried. `
         + `The workspace kit is complete and hash-pinned by SHARD-PLAN.json: ${planPath}, work/run.py, ${testPath} and the 07h inputs are already in place. `
         + `Change no file (zero writes). The only required source is ${testPath}: read it to EOF, then finish. Do not read any other path; the oracle checks the plan and source pins itself.`,
         criteria: [{ id: 'shard-integrity', verifier: { kind: 'deterministic', producerId: 'command-exit-v1', target: 'candidate',
@@ -175,20 +191,24 @@ export function buildPilot({ tableId = SMOKE_CONFIG.tableId, structures = SMOKE_
     const pin = path => ({ path, sha256: codeToolsSha256(files.get(path)) });
     shards.push({ index: sealed.index, repetition: sealed.repetition, seed: sealed.seed, approvalId: sealed.approvalId, profileId: sealed.profileId,
       taskId: sealed.taskId, structure: sealed.structure, maxModelTurns: sealed.maxModelTurns, toolSlots: sealed.toolSlots, roleFrames: sealed.roleFrames,
-      planSha256: plan.planSha256, goalDefinition: pin(defPath), nativePlan: pin(planPath), oracleTest: pin(testPath), packet: pin(task.packetPath),
+      planSha256: plan.planSha256, goalDefinition: pin(defPath), nativePlan: pin(planPath), oracleTest: pin(testPath), nativeRunner: pin('work/run.py'), packet: pin(task.packetPath),
       answerSchema: pin(task.answerSchemaPath), candidateManifest: pin(HOST.manifestPath) });
   }
+  const qualifications = Object.fromEntries([...quals].map(([model, q]) => [model, { path: q.path, sha256: q.qualification.sha256 }]));
+  const cost = main ? mainCostEstimate(table, LIMITS, ORCHESTRATION, s =>
+    codeToolsPrice({ limits: LIMITS }, s.structure, hostFor(s.maxModelTurns, profiles.find(p => p.id === s.profileId).model))) : costEstimate(table);
+  add('COST-ESTIMATE.json', json(cost));
   const shardPlan = { schema: 'science-shard-plan-v2', generatedBy: 'tools/pilot/prepare-goal-codetools.mjs (no model calls)', modelCalls: 0,
-    qualification: { path: 'QUALIFICATION-20261202.json', sha256: CODE_TOOLS_QUALIFIED_ANTHROPIC.sha256 },
+    ...(main ? { qualifications } : { qualification: qualifications[PROFILE.model] }),
+    costEstimate: { path: 'COST-ESTIMATE.json', sha256: codeToolsSha256(files.get('COST-ESTIMATE.json')) },
     parameters: { perRunRequestCeiling: PER_RUN_CEILING, campaignConcurrency: 1 }, table, tableSha256: table.tableSha256, shards };
   add('SHARD-PLAN.json', json(shardPlan));
-  const cost = costEstimate(table);
-  add('COST-ESTIMATE.json', json(cost));
-  add('PRICES.json', json({ schema: 'code-tools-pilot-prices-v1', sdkCatalogUsdPerMillion: CATALOG, source: 'pi-ai dist/providers/data/anthropic.json chat:claude-sonnet-5-5 (local SDK catalog, not an OAuth quote or invoice)',
-    boundRatesNanoUsdPerToken: { input: RATES.inputNanoUsd, output: RATES.outputNanoUsd, rule: 'input = max(2 x input, cacheWrite, cacheRead); output = output' },
-    orchestration: ORCHESTRATION }));
-  add('REQUESTED-TABLE.json', json({ task: 'code-python-07h', profile: PROFILE, tableId, structures: [...structures], repetitions, toolSlotsPerTrial: 30,
-    maxModelTurnsTotal: table.totals.maxModelTurns, binding: HOST.binding, qualificationSha256: CODE_TOOLS_QUALIFIED_ANTHROPIC.sha256,
+  add('PRICES.json', json({ schema: 'code-tools-prices-v2', sdkCatalogUsdPerMillion: main ? MAIN_CATALOG : { [PROFILE.model]: CATALOG },
+    source: 'pi-ai dist/providers/data/anthropic.json (local SDK catalog, not an OAuth quote or invoice)',
+    boundRatesNanoUsdPerToken: Object.fromEntries(profiles.map(p => [p.model, hostFor(31, p.model).price])),
+    inputRule: 'max over all tiers of (2 × input, cacheWrite, cacheRead)', orchestration: ORCHESTRATION }));
+  add('REQUESTED-TABLE.json', json({ task: 'code-python-07h', profiles, tableId, structures: [...structures], repetitions, toolSlotsPerTrial: 30,
+    maxModelTurnsTotal: table.totals.maxModelTurns, binding: HOST.binding, qualifications,
     status: 'admissible-after-owner-consent', scoring: '07h execution scoring (tools/release/score-code-tools-07h.mjs)', inputsStaged: true }));
   add('.gitignore', '.pi/\n');
   return { files, table, shardPlan, cost };
@@ -212,16 +232,20 @@ function costEstimate(table) {
 }
 const round = n => Math.round(n * 1e6) / 1e6;
 
-export async function consentPreview(workspace) {
+export async function consentPreview(workspace, approved = false) {
   const plan = await readGoalCampaignPlan(join(workspace, 'SHARD-PLAN.json'));
   if (!goalCampaignCodeToolsQualified(plan.shards)) fail('pilot shards are not the qualified live binding');
-  const terms = { stopLineMicros: 30_000_000, perRunCeiling: PER_RUN_CEILING, pin: 'preview (live pin recorded at launch)', launchFactsSha256: '0'.repeat(64) };
+  const main = plan.tableId === MAIN_CONFIG.tableId, stop = main ? MAIN_CONFIG.stopLineUsd : 30;
+  const approval = main ? json(codeToolsApprovalRecord(plan, workspace, MAIN_APPROVED_BY)) : undefined;
+  const approvalSha256 = approved ? assertGoalCampaignCodeToolsApproval(plan, workspace) : approval ? codeToolsSha256(approval) : undefined;
+  const terms = { stopLineMicros: stop * 1e6, perRunCeiling: PER_RUN_CEILING, pin: 'offline preview (recorded at launch)',
+    signIn: 'offline preview (observed at launch)', launchFactsSha256: '0'.repeat(64), approvalSha256 };
   const campaignText = formatGoalCampaignConsent(plan, terms, 110);
   const definition = JSON.parse(readFileSync(join(workspace, plan.shards[0].definitionPath), 'utf8'));
   const goalText = formatGoalExecutionConsent({ definition }, 110);
-  return { plan, text: ['# Consent preview (generated offline; the live screen adds the pin, sign-in and launch facts)', '',
-    `Table SHA-256: \`${plan.tableSha256}\``, `Shard list SHA-256: \`${plan.shardListSha256}\``, '',
-    '## Campaign screen (`/workflow goal campaign SHARD-PLAN.json --stop-line 30`)', '', '```text', campaignText, '```', '',
+  return { plan, approval, campaignText, terms, text: ['# Consent preview (same body as live; session pin, sign-in, launch facts and binding digest change at launch)', '',
+    ...(main ? ['Approval SHA-256 assumes the exact candidate bytes are installed in the checkout; generation is not consent.', ''] : []),
+    `## Campaign screen (\`/workflow goal campaign SHARD-PLAN.json --stop-line ${stop}\`)`, '', '```text', campaignText, '```', '',
     '## One shard Goal consent (answered by the campaign confirm, shown for review)', '', '```text', goalText, '```', ''].join('\n') };
 }
 
@@ -237,9 +261,13 @@ async function main() {
   const [mode, workspace = SMOKE_CONFIG.workspace, id, structureList, reps, ...extra] = process.argv.slice(2);
   if (!['--create', '--verify'].includes(mode) || extra.length || !workspace.startsWith('/') || realpathSync(dirname(workspace)) !== dirname(workspace))
     fail('usage: prepare-goal-codetools.mjs --create|--verify [/absolute/workspace [table-id [S0,M0,FR,CP [repetitions]]]]');
-  let config = SMOKE_CONFIG;
-  if (mode === '--verify' && id === undefined) {
+  const mainWorkspace = workspace === MAIN_CONFIG.workspace;
+  if (mainWorkspace && (id !== undefined || structureList !== undefined || reps !== undefined)) fail('main workspace must use the fixed configuration');
+  if (id === MAIN_CONFIG.tableId && !mainWorkspace) fail('main campaign requires its fixed workspace');
+  let config = mainWorkspace ? MAIN_CONFIG : SMOKE_CONFIG;
+  if (!mainWorkspace && mode === '--verify' && id === undefined) {
     const { table } = JSON.parse(readFileSync(join(workspace, 'SHARD-PLAN.json'), 'utf8'));
+    if (table.tableId === MAIN_CONFIG.tableId) fail('main campaign requires its fixed workspace');
     config = table;
   }
   const { files, cost, table } = buildPilot({ tableId: id ?? config.tableId, structures: structureList?.split(',') ?? config.structures,
@@ -248,27 +276,29 @@ async function main() {
     mkdirSync(workspace, { mode: 0o755 }); // create-only; a consumed table is never rewritten
     writeAll(workspace, files);
     const preview = await consentPreview(workspace);
+    if (preview.approval) writeFileSync(join(workspace, 'OWNER-APPROVAL-CANDIDATE.json'), preview.approval, { flag: 'wx', mode: 0o644 });
     writeFileSync(join(workspace, 'CONSENT-PREVIEW.md'), preview.text, { flag: 'wx', mode: 0o644 });
     const git = (...args) => execFileSync('/usr/bin/git', args, { cwd: workspace, stdio: ['ignore', 'pipe', 'pipe'],
       env: { PATH: '/usr/bin:/bin', HOME: workspace, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
     if (!existsSync(join(workspace, '.git'))) git('init', '-q');
     git('add', '-A');
-    git('-c', 'user.name=code-pilot', '-c', 'user.email=code-pilot@localhost', 'commit', '-q', '-m', `${table.tableId}: real 07h smoke kit (offline-generated)`);
+    git('-c', 'user.name=code-pilot', '-c', 'user.email=code-pilot@localhost', 'commit', '-q', '-m', `${table.tableId}: 07h kit (offline-generated)`);
   }
   // --verify (also after --create): every derived byte, file modes, campaign admission and consent preview.
   for (const [rel, bytes] of files) {
     const path = join(workspace, rel), s = lstatSync(path);
     if (realpathSync(path) !== path || !s.isFile() || s.nlink !== 1 || (s.mode & 0o777) !== 0o644 || !readFileSync(path).equals(bytes)) fail(`pilot file drift: ${rel}`);
   }
-  const preview = await consentPreview(workspace);
+  const preview = await consentPreview(workspace, mainWorkspace && mode === '--verify');
+  if (preview.approval && readFileSync(join(workspace, 'OWNER-APPROVAL-CANDIDATE.json'), 'utf8') !== preview.approval) fail('approval candidate drift');
   const previewPath = join(workspace, 'CONSENT-PREVIEW.md');
   if (realpathSync(previewPath) !== previewPath || readFileSync(previewPath, 'utf8') !== preview.text) fail('consent preview drift');
   if (mode === '--verify') assertGoalCampaignCodeToolsApproval(preview.plan, workspace);
   console.log(JSON.stringify({ workspace, offlinePlan: 'verified', tableId: preview.plan.tableId, tableSha256: preview.plan.tableSha256,
     shardListSha256: preview.plan.shardListSha256, shards: preview.plan.runs, files: files.size + 1,
-    costExpectedUsd: cost.expected.totalUsd, costWorstUsd: cost.worst.totalUsd,
-    approval: mode === '--verify' ? 'matched' : codeToolsApprovalRecord(preview.plan, workspace, 'OWNER RECORD REQUIRED'),
-    binding: HOST.binding, qualificationSha256: CODE_TOOLS_QUALIFIED_ANTHROPIC.sha256 }));
+    costExpectedUsd: [cost.expected.lowUsd, cost.expected.totalUsd], costWorstUsd: cost.worst.totalUsd,
+    approval: mode === '--verify' ? 'matched' : preview.approval ? 'candidate written; install exact bytes in docs/approvals before launch' : 'owner record required',
+    binding: HOST.binding }));
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {

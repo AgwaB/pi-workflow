@@ -10490,13 +10490,17 @@ export async function executeWorkflowEngineGoalPolicy(input: PolicyPreparation &
       const control = matching.length === 1 ? matching[0].control as { schema?: unknown; candidate?: unknown } | undefined : undefined;
       if (control?.schema !== "goal-candidate-evidence-v1" || control.candidate === undefined)
         throw new Error("Goal command verifier subject candidate unavailable");
-      const engine = preparedPolicies.get(prepared)?.engine;
-      if (!engine?.workspace) throw new Error("Goal command verifier requires the original candidate workspace");
+      const state = preparedPolicies.get(prepared), engine = state?.engine;
+      if (!state || !engine?.workspace) throw new Error("Goal command verifier requires the original candidate workspace");
       const workspace = await engine.workspace;
+      const decl = definition.goal.authority.execution?.requestPlan;
+      const approvedInputs = decl && 'kind' in decl
+        ? assertCodeToolsCampaignAuthority(state.host.confirm, goalHash(definition), input.cwd, input.ancestryRootRunId ?? input.parentRunId).inputs
+        : undefined;
       await input.assertCurrent(); assertPreparedWorkflowGoalPolicyCurrent(input, prepared);
       const verification = await runGoalCommandVerifier({ originRoot: input.cwd, workspace,
         config: criterion.verifier.config as unknown as GoalCommandVerifierConfig, signal: input.stopSignal,
-        expectedCandidateHash: goalHash(control.candidate) });
+        expectedCandidateHash: goalHash(control.candidate), ...(approvedInputs ? { approvedInputs } : {}) });
       await input.assertCurrent(); assertPreparedWorkflowGoalPolicyCurrent(input, prepared);
       commandResults.set(criterion.id, { verdict: goalCommandVerdict(verification), reason: null, verification });
     } catch (error) {
