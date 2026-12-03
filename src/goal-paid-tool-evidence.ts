@@ -77,7 +77,14 @@ export type GoalPaidToolEvent =
       readonly containerId: string | null; readonly disposition: 'confirmed' | 'uncertain' };
 export interface GoalPaidToolBlobInput { readonly ref: GoalPaidToolBlob; readonly data: Uint8Array }
 export function goalPaidToolBlob(bytes: Uint8Array): GoalPaidToolBlobInput {
-  check(bytes instanceof Uint8Array && bytes.byteLength <= MAX_BLOB, 'cap');
+  return makeBlob(bytes, 512 * KiB);
+}
+/** Only model-intent context may use the expanded bound; event validation also applies the sealed plan's cap. */
+export function goalPaidToolContextBlob(bytes: Uint8Array): GoalPaidToolBlobInput {
+  return makeBlob(bytes, MAX_BLOB);
+}
+function makeBlob(bytes: Uint8Array, cap: number): GoalPaidToolBlobInput {
+  check(bytes instanceof Uint8Array && bytes.byteLength <= cap, 'cap');
   const data = Buffer.from(bytes);
   return { ref: Object.freeze({ sha256: goalPaidToolSha256(data), bytes: data.byteLength }), data };
 }

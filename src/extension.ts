@@ -5127,6 +5127,10 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 		const legacy = await campaign.goalCampaignStartedUnknownBoundMicros(ctx.cwd, runId, { ...boundInput, legacyKq: true });
 		return campaign.goalCampaignBoundedUnknownOutcome(outcome, bound, legacy);
 	};
+	const shardForOutcome = async (id: string) => {
+		const index = campaign.goalCampaignLedgerIndexOfRun((await store.readLedger()).runs, id);
+		return store.shards.find(s => s.index === index);
+	};
 	const outcomeOf = async (runId: string) => {
 		const { run, tasks } = await commands.resolveOrdinaryWorkflowGoal(ctx.cwd, runId, true);
 		// LA (a8 runs 238/249, reboot): a run still marked running that this process did not admit, with no live supervisor and
@@ -5135,8 +5139,7 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 		if (run.status === 'running' && (!orphaned || !store.consent.binding.codeTools)) return orphaned
 			? { status: 'unknown' as const, requests: null, settledCostMicros: null, orphaned: true as const } : null;
 		if (store.consent.binding.codeTools) {
-			const index = campaign.goalCampaignLedgerIndexOfRun((await store.readLedger()).runs, runId);
-			const shard = store.shards.find(s => s.index === index);
+			const shard = await shardForOutcome(runId);
 			if (!shard?.codeTools) return null;
 			const status = await commands.readOrdinaryWorkflowGoal(ctx.cwd, 'status', run, tasks)
 				.then(campaign.goalCampaignOutcomeFromStatus).catch(() => ({ status: 'unknown' as const, requests: null, settledCostMicros: null }));

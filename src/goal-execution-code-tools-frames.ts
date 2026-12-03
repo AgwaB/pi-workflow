@@ -7,7 +7,7 @@ import { codeToolsPlanBudgetCurrent } from './goal-execution-code-tools-host.js'
 import { runSealedCodeTool, type CodeToolsDockerRole, type CodeToolsExecResult, type CodeToolsCleanup } from './goal-execution-code-tools-docker.js';
 import { goalJson } from './goal-json.js';
 import type { ScienceCodeToolsPlan } from './goal-execution-science-request-plan.js';
-import { goalPaidToolRequestId, type GoalPaidToolBlobInput, type GoalPaidToolEvent, type GoalPaidToolOutcome,
+import { goalPaidToolContextBlob, goalPaidToolRequestId, type GoalPaidToolBlobInput, type GoalPaidToolEvent, type GoalPaidToolOutcome,
   type GoalPaidToolPosition, type GoalPaidToolScope, type GoalPaidToolUsage, type GoalPaidToolWriter } from './goal-paid-tool-evidence.js';
 import { CodeToolsReservationRefused, type CodeToolsSettlement } from './goal-execution-code-tools-settlement.js';
 import type { GoalCodeToolsEvidencePointer } from './goal-code-tools-scoring.js';
@@ -174,7 +174,7 @@ export async function runWorkflowGoalPaidCodeToolFrames(input: CodeToolsRunnerIn
         if (!permitted(input.disclose, 'context', Buffer.from(wire))) return local('context-quarantined', 'quarantined');
         if (requests >= plan.totals.maxModelTurns || initial.used + requests + 1 + plan.budgetCheck.headroom > initial.limit)
           return local('root-ledger-cap');
-        const context = data(wire), position: GoalPaidToolPosition = { frame: frame.index, role: frame.role, turn, requestId: goalPaidToolRequestId(scope, frame.index, turn) };
+        const context = goalPaidToolContextBlob(Buffer.from(wire)), position: GoalPaidToolPosition = { frame: frame.index, role: frame.role, turn, requestId: goalPaidToolRequestId(scope, frame.index, turn) };
         const key = { id: position.requestId, contextSha256: context.ref.sha256, frame: position.frame, turn };
         append({ kind: 'model-intent', ...position, context: context.ref, toolsEnabled }, context);
         const abandon = () => {
