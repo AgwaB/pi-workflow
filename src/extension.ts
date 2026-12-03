@@ -5021,7 +5021,7 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 		// A run in flight is bounded by its own request ceiling (and the runner's JD deadline), so letting it finish is safe.
 		if (sub === 'pause') {
 			const going = (await store.readLedger()).runs.filter((run) => run.status === 'running' && run.goalRunId);
-			emit(ctx, `Campaign ${store.campaignId} pauses: no next run starts${going.length ? `; ${going.length} in-flight run(s) may finish first` : ''}.`, 'info');
+			emit(ctx, `Campaign ${store.campaignId} pauses: no next run starts${going.length ? `; ${going.length} run${going.length === 1 ? '' : 's'} going finish${going.length === 1 ? 'es' : ''} first (each limited by its own request ceiling)` : ''}.`, 'info');
 			return;
 		}
 		emit(ctx, `Campaign ${store.campaignId}: cancel recorded.`, 'info');
