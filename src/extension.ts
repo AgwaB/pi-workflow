@@ -5230,7 +5230,7 @@ async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, 
 				launch = await startWorkflowRunFromRequest({ workflow: definitionPath, task: request, detach: false,
 					...profileSelection, executionProfileResolved: true }, ctx, api, launchSignal,
 					workflowSlashLaunchCapture("run", "named-workflow", "off", request, `goal campaign ${store.campaignId} run ${shard.index}`),
-					undefined, undefined, host);
+					undefined, authority.signal ? launchSignal : undefined, host);
 			} catch (error) {
 				// JL: the session ended during the launch: the campaign module releases the shard only when its confirm never said yes.
 				if (runSignal.aborted) throw new campaign.GoalCampaignDetachedError();

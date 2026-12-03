@@ -1020,9 +1020,15 @@ async function recordCodeToolsCleanupFence(store: GoalCampaignStore, index: numb
 // Keyed by directory because the cancel command opens its own store handle. A durable read also covers other sessions.
 const codeToolsStarts = new Map<string, AbortController>();
 const codeToolsApprovedPlans = new WeakMap<GoalCampaignStore, GoalCampaignPlan>();
+const codeToolsCancelPath = (dir: string) => join(dir, 'code-tools-cancel.json');
+function codeToolsCancelFenced(dir: string): boolean {
+	try { lstatSync(codeToolsCancelPath(dir)); return true; }
+	catch (error) { return (error as NodeJS.ErrnoException).code !== 'ENOENT'; }
+}
 function assertCodeToolsControlCurrent(store: GoalCampaignStore, existingRun = false) {
 	if (!existingRun && codeToolsCleanupFenced(store)) return refuse('code-tools cleanup unconfirmed');
 	codeToolsStarts.get(store.dir)?.signal.throwIfAborted();
+	if (codeToolsCancelFenced(store.dir)) return refuse('code-tools campaign cancelled');
 	try {
 		const data: unknown = JSON.parse(readFileSync(join(store.dir, 'control.json'), 'utf8'));
 		if (!isRecord(data) || data.cancel !== false) return refuse('code-tools campaign cancelled');
@@ -1758,16 +1764,20 @@ function storeFor(dir: string, consent: GoalCampaignConsentRecord, shards: reado
 			trustedLedger.set(store, canonical(ledger));
 		},
 		async readControl() {
+			const cancelFenced = () => !!consent.binding.codeTools && codeToolsCancelFenced(dir);
 			try {
 				const control = await readJson(controlPath);
-				return { pause: isRecord(control) && control.pause === true, cancel: isRecord(control) && control.cancel === true };
+				return { pause: isRecord(control) && control.pause === true, cancel: cancelFenced() || (isRecord(control) && control.cancel === true) };
 			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code === "ENOENT") return { pause: false, cancel: false };
-				return { pause: true, cancel: false }; // Unreadable control: hold, never run on.
+				return { pause: (error as NodeJS.ErrnoException).code !== 'ENOENT', cancel: cancelFenced() };
 			}
 		},
 		async requestControl(action) {
-			if (action === "cancel") codeToolsStarts.get(dir)?.abort();
+			if (action === 'cancel' && consent.binding.codeTools) {
+				codeToolsStarts.get(dir)?.abort();
+				// A concurrent pause/resume cannot clobber a durable v2 cancel.
+				await writeJsonExclusive(codeToolsCancelPath(dir), { schema: 'goal-code-tools-cancel-v1' });
+			}
 			const current = await this.readControl();
 			await writeJsonAtomicDurable(controlPath, action === "cancel" ? { pause: current.pause, cancel: true }
 				: { pause: action === "pause", cancel: current.cancel });

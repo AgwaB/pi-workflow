@@ -100,11 +100,15 @@ export function codeToolsLiveModel(plan: Pick<ScienceCodeToolsPlan, 'profile' | 
  * sealed effort and maxTokens, and the sealed host spec is the qualified live binding. Throws otherwise. */
 export function assertCodeToolsObservationQualified(observation: unknown, decl: { readonly host?: unknown;
   readonly profile: { readonly provider: string; readonly model: string; readonly effort: string };
-  readonly limits: { readonly maxOutputTokens: number } }): void {
-  const o = observation as { provenance?: unknown; dto?: { model?: { id?: unknown; provider?: unknown }; options?: { reasoning?: unknown; maxTokens?: unknown } } } | undefined;
+  readonly limits: { readonly maxOutputTokens: number; readonly maxContextTokens?: number; readonly maxToolResultBytes?: number } }): void {
+  const o = observation as { provenance?: unknown; dto?: { model?: { id?: unknown; provider?: unknown; contextWindow?: unknown; maxTokens?: unknown }; options?: { reasoning?: unknown; maxTokens?: unknown } } } | undefined;
   if (!isCodeToolsLiveSpec(decl.host) || !o || !codeToolsProvenanceQualified(o.provenance, o.dto?.model?.id)
     || o.dto?.model?.provider !== decl.profile.provider || o.dto?.model?.id !== decl.profile.model
-    || o.dto?.options?.reasoning !== decl.profile.effort || o.dto?.options?.maxTokens !== decl.limits.maxOutputTokens)
+    || o.dto?.options?.reasoning !== decl.profile.effort || o.dto?.options?.maxTokens !== decl.limits.maxOutputTokens
+    || (decl.limits.maxToolResultBytes !== undefined && codeToolsInline({ maxToolResultBytes: decl.limits.maxToolResultBytes })
+      && (typeof o.dto.model.contextWindow !== 'number' || typeof o.dto.model.maxTokens !== 'number' || decl.limits.maxContextTokens === undefined
+        || decl.limits.maxContextTokens + decl.limits.maxOutputTokens > Math.min(o.dto.model.contextWindow, SCIENCE_CODE_TOOLS_SONNET_WINDOW)
+        || decl.limits.maxOutputTokens > o.dto.model.maxTokens)))
     throw new Error('GOAL_NATIVE_FACTORY_PAID_CODE_TOOLS_QUALIFICATION_MISMATCH');
 }
 /** Gate (pure): the sealed lane profile has exactly one binding with the plan's provider/model/effort/maxTokens. */
