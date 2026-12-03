@@ -519,7 +519,7 @@ async function run07hFakeLane(t, { main, prepare, campaign, runner, scorer, conf
   const { collectPilotAnswer, scoreRaw07h } = scorer ?? await import('../../tools/release/score-code-tools-07h.mjs');
   await mkdir(localTmp, { recursive: true });
   const ws = main ? join(isolated, 'goal-code-main-01') : await realpath(await mkdtemp(join(localTmp, 'code-pilot-run-')));
-  t.after(async () => {
+  if (!main) t.after(async () => {
     const unlock = async dir => { await chmod(dir, 0o700); for (const e of await readdir(dir, { withFileTypes: true })) if (e.isDirectory()) await unlock(join(dir, e.name)); };
     await unlock(ws); await rm(ws, { recursive: true, force: true });
   });
@@ -618,7 +618,11 @@ test('all four smoke structures: B30 streams, handoffs, runner custody and scori
 
 test('main: 18 seeded shards, admission, shared consent and six fake-lane evidence/bridge collections', { skip: !existsSync(REF) }, async t => {
   const isolated = await realpath(await mkdtemp(join(localTmp, 'code-main-test-only-')));
-  t.after(() => rm(isolated, { recursive: true, force: true }));
+  t.after(async () => {
+    const unlock = async dir => { await chmod(dir, 0o700); for (const e of await readdir(dir, { withFileTypes: true })) if (e.isDirectory()) await unlock(join(dir, e.name)); };
+    await unlock(isolated);
+    await rm(isolated, { recursive: true, force: true });
+  });
   const root = fileURLToPath(new URL('../../', import.meta.url));
   for (const rel of ['.tmp/unit', 'tools/pilot']) await cp(join(root, rel), join(isolated, rel), { recursive: true });
   await mkdir(join(isolated, 'tools/release'), { recursive: true });
