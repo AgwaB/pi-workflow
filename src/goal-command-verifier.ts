@@ -382,8 +382,10 @@ export async function runGoalCommandVerifier(input: {
 			throw new Error(`Goal command verifier cwd leaves the working tree copy: ${input.config.cwd}`);
 		const approved = input.approvedInputs;
 		if (approved) {
-			if (input.config.cwd !== undefined || input.config.argv.length !== 2 || input.config.argv[0] !== '/usr/bin/python3'
-				|| input.config.argv[1] !== approved.oracle.path) throw new Error('GOAL_CODE_TOOLS_APPROVED_VERIFIER_ARGV_DRIFT');
+			// Isolated interpreter (-I -S): unpinned files in the copy cannot shadow modules the approved oracle imports.
+			if (input.config.cwd !== undefined || input.config.argv.length !== 4 || input.config.argv[0] !== '/usr/bin/python3'
+				|| input.config.argv[1] !== '-I' || input.config.argv[2] !== '-S'
+				|| input.config.argv[3] !== approved.oracle.path) throw new Error('GOAL_CODE_TOOLS_APPROVED_VERIFIER_ARGV_DRIFT');
 			// Check what this process is about to execute/read, not the (possibly different) origin epoch.
 			for (const pin of [approved.oracle, approved.nativePlan, ...approved.oracleData]) {
 				goalWorkspacePathCheck(pin.path);

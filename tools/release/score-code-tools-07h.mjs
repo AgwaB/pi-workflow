@@ -101,6 +101,9 @@ async function main() {
     const rows = [];
     for (const run of ledger.runs ?? []) {
       if (typeof run.goalRunId !== 'string') { rows.push({ index: run.index, status: run.status, scored: false }); continue; }
+      // r4: only runs the campaign settled as finished are scored; UNKNOWN, cancelled or open rows stay unscored even when
+      // solver evidence exists (their outcome is not an accepted trial).
+      if (!['achieved', 'not-achieved', 'format-failure'].includes(run.status)) { rows.push({ index: run.index, campaignStatus: run.status, runId: run.goalRunId, status: 'not-scored', scored: false }); continue; }
       try { rows.push({ index: run.index, campaignStatus: run.status, ...await scoreRun(workspace, run.goalRunId) }); }
       catch (error) { rows.push({ index: run.index, campaignStatus: run.status, runId: run.goalRunId, status: 'scoring-refused', error: String(error?.message ?? error).slice(0, 200) }); }
     }

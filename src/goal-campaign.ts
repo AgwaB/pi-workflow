@@ -468,7 +468,9 @@ async function readGoalCampaignCodeToolsPlan(path: string, root: string, raw: Re
 			|| task.packetPath !== pack.path || task.answerSchemaPath !== schema.path || decl.host.manifestPath !== manifestFile.path
 			|| (isCodeToolsLiveSpec(decl.host) && (definition.goal.criteria.length !== 1 || verifier?.kind !== 'deterministic' || verifier.target !== 'candidate'
 				|| verifier.producerId !== 'command-exit-v1' || config?.cwd !== undefined
-				|| canonical(config?.argv ?? null) !== canonical(['/usr/bin/python3', oracle.path]))))
+				|| canonical(config?.argv ?? null) !== canonical(['/usr/bin/python3', '-I', '-S', oracle.path]))))
+			// r4 S1: the oracle runs in isolated mode (-I: no script directory, cwd or user site on sys.path; -S: no site),
+			// so no unpinned module in the verifier copy can shadow the standard library it imports.
 			return refuse('code-tools definition plan, oracle or verifier argv input path differs from shard pins');
 		const pin = ({ path, sha256 }: { path: string; sha256: string }) => Object.freeze({ path, sha256 });
 		const inputs = Object.freeze({ nativePlan: pin(native), oracle: pin(oracle), oracleData: Object.freeze([...(runner ? [runner] : []), pack, schema, manifestFile].map(pin)) });

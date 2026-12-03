@@ -177,7 +177,7 @@ export function buildPilot({ tableId = SMOKE_CONFIG.tableId, structures = SMOKE_
         + `The workspace kit is complete and hash-pinned by SHARD-PLAN.json: ${planPath}, work/run.py, ${testPath} and the 07h inputs are already in place. `
         + `Change no file (zero writes). The only required source is ${testPath}: read it to EOF, then finish. Do not read any other path; the oracle checks the plan and source pins itself.`,
         criteria: [{ id: 'shard-integrity', verifier: { kind: 'deterministic', producerId: 'command-exit-v1', target: 'candidate',
-          subject: { resultSlot: 'result', artifact: 'control' }, config: { argv: ['/usr/bin/python3', testPath], timeoutMs: 60000 } } }],
+          subject: { resultSlot: 'result', artifact: 'control' }, config: { argv: ['/usr/bin/python3', '-I', '-S', testPath], timeoutMs: 60000 } } }],
         limits: { requests: PER_RUN_CEILING, generations: 3 },
         // W = the kit files plus packet/schema/manifest (the policy requires these admitted as W); R = the 90-file candidate tree
         // (read-only references). Writable scope is observed byte-for-byte before consent and is bounded by the Goal JSON limit (256 KiB).

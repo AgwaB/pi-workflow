@@ -59,7 +59,9 @@ test('qualification document, host spec and provenance gates admit only the one 
   assert.throws(() => parseGoalCodeToolsHostSpec({ ...offline, qualification: liveHost.qualification }), /HOST_SPEC/);
   assert.equal(codeToolsProvenanceQualified(provenance, 'claude-sonnet-5-5'), true);
   assert.equal(codeToolsProvenanceQualified({ ...provenance, identityHash: 'f'.repeat(64) }, 'claude-sonnet-5-5'), false);
-  assert.equal(codeToolsProvenanceQualified(provenance, 'claude-haiku-5-5'), false);
+  // Opus/Haiku 5.5 became qualified when their reviewed documents were pinned (078b362); a model outside the allowlist never is.
+  assert.equal(codeToolsProvenanceQualified(provenance, 'claude-haiku-5-5'), true);
+  assert.equal(codeToolsProvenanceQualified(provenance, 'claude-haiku-4-5'), false);
   const decl = { host: liveHost, profile, limits };
   const observation = { provenance, dto: { model: { id: 'claude-sonnet-5-5', provider: 'anthropic' }, options: { reasoning: 'high', maxTokens: 4096 } } };
   assertCodeToolsObservationQualified(observation, decl);

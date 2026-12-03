@@ -79,8 +79,10 @@ test('S1: command verifier checks argv and staged oracle, native plan and data b
   const [oracle, nativePlan, runner] = await Promise.all([['test/oracle.py', 'raise SystemExit(0)\n'], ['test/PLAN.json', '{}\n'], ['test/run.py', '# data\n']]
     .map(async ([path, contents]) => { await writeFile(join(f.origin, path), contents); return { path, sha256: hash(contents) }; }));
   const approvedInputs = { oracle, nativePlan, oracleData: [runner] };
-  const input = { originRoot: f.origin, workspace: f.workspace, approvedInputs, config: { argv: ['/usr/bin/python3', oracle.path] } };
-  await assert.rejects(runGoalCommandVerifier({ ...input, config: { argv: ['/usr/bin/python3', runner.path] } }), /APPROVED_VERIFIER_ARGV_DRIFT/);
+  const input = { originRoot: f.origin, workspace: f.workspace, approvedInputs, config: { argv: ['/usr/bin/python3', '-I', '-S', oracle.path] } };
+  await assert.rejects(runGoalCommandVerifier({ ...input, config: { argv: ['/usr/bin/python3', '-I', '-S', runner.path] } }), /APPROVED_VERIFIER_ARGV_DRIFT/);
+  // r4 S1: the non-isolated form (script directory first on sys.path) is refused for approved code-tools oracles.
+  await assert.rejects(runGoalCommandVerifier({ ...input, config: { argv: ['/usr/bin/python3', oracle.path] } }), /APPROVED_VERIFIER_ARGV_DRIFT/);
   for (const pin of [oracle, nativePlan, runner]) {
     const at = join(f.origin, pin.path), original = await readFile(at);
     await writeFile(at, Buffer.concat([original, Buffer.from('\n')]));
