@@ -84,6 +84,7 @@ def main():
     parser.add_argument('--verdicts')
     parser.add_argument('--trial')
     parser.add_argument('--jobs', type=int)
+    parser.add_argument('--result-out')  # review export: the full scorer result (per-finding rows), create-only
     args = parser.parse_args()
     raw_bytes = sys.stdin.buffer.read(MAX + 1)
     if len(raw_bytes) > MAX:
@@ -124,6 +125,11 @@ def main():
     build_dir = scoring.stage_build(plan, work / 'build')
     module = scoring.load_scorer()
     result = scoring.score_answer(module, build_dir, payload, work, plan, verdicts, None, args.jobs)
+    if args.result_out:
+        target = Path(args.result_out)
+        if not target.is_absolute() or target.exists() or target.resolve().is_relative_to(RUNTIME.parent):
+            raise ValueError('result-out must be a new absolute path outside the 07h tree')
+        target.write_text(json.dumps(result, sort_keys=True, indent=1) + '\n')
     metrics = scoring.subset(result['metrics'])
     out.update(status='scored', metrics=metrics, credited=sorted(result.get('credited') or {}),
                judgeCredited=sorted(result.get('judge_credited') or {}), dockerRuns=result.get('docker_runs_this_invocation'),

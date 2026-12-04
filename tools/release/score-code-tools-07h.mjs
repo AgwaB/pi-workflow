@@ -30,14 +30,14 @@ export const COMPARED_METRICS = ['findings_total', 'primary_credited', 'primary_
   'human_skim_pending', 'provisional', 'n_defects', 'n_decoys'];
 
 /** Runs the pinned Python bridge with a private empty Docker CLI config (the user's Docker config is never read). */
-export function scoreRaw07h(raw, { verdicts, trial } = {}) {
+export function scoreRaw07h(raw, { verdicts, trial, resultOut } = {}) {
   mkdirSync(scratchRoot, { recursive: true });
   const work = realpathSync(mkdtempSync(join(scratchRoot, 'score-07h-')));
   const dockerConfig = join(work, 'docker-config'), job = join(work, 'job');
   mkdirSync(dockerConfig, { mode: 0o700 }); writeFileSync(join(dockerConfig, 'config.json'), '{}\n', { mode: 0o600 });
   mkdirSync(job, { mode: 0o700 });
   try {
-    const out = execFileSync(PYTHON, ['-I', '-S', '-B', bridge, '--work', job, ...(verdicts ? ['--verdicts', verdicts, '--trial', trial] : [])], {
+    const out = execFileSync(PYTHON, ['-I', '-S', '-B', bridge, '--work', job, ...(verdicts ? ['--verdicts', verdicts, '--trial', trial] : []), ...(resultOut ? ['--result-out', resultOut] : [])], {
       input: raw, maxBuffer: 4 * 1024 * 1024, timeout: 3 * 3600_000, stdio: ['pipe', 'pipe', 'pipe'],
       env: { PATH: '/opt/homebrew/bin:/usr/bin:/bin', HOME: work, LANG: 'C.UTF-8', DOCKER_CONFIG: dockerConfig,
         DOCKER_HOST: `unix://${join(homedir(), '.docker/run/docker.sock')}`, TMPDIR: work } });
@@ -108,6 +108,26 @@ async function main() {
       catch (error) { rows.push({ index: run.index, campaignStatus: run.status, runId: run.goalRunId, status: 'scoring-refused', error: String(error?.message ?? error).slice(0, 200) }); }
     }
     console.log(JSON.stringify({ campaign: b, runs: rows }, null, 1));
+    return;
+  }
+  // Review (07h-claude-v1 answer-review protocol): --review-export writes the full scorer result for one run (no verdicts);
+  // --rescore-run re-scores with reviewed verdict files <dir>/{skim,extras,judge}/<runId>.json into SCORE-reviewed.json.
+  if ((mode === '--review-export' || mode === '--rescore-run') && a && b && process.argv.length === 6) {
+    const workspace = realpathSync(a), target = process.argv[5];
+    const answer = await collectPilotAnswer(workspace, b);
+    if (answer.status !== 'collected') fail(`run ${b} has no collected answer (${answer.status})`);
+    if (mode === '--review-export') {
+      const resultOut = join(realpathSync(join(target, '..')), target.split('/').pop());
+      const score = scoreRaw07h(answer.text, { resultOut });
+      console.log(JSON.stringify({ runId: b, status: score.status, credited: score.credited, pending: score.pending ?? null, resultOut }));
+      return;
+    }
+    const score = scoreRaw07h(answer.text, { verdicts: realpathSync(target), trial: b });
+    const out = join(workspace, 'code-pilot-scores', b, 'SCORE-reviewed.json');
+    writeCreateOnly(out, { schema: 'goal-code-tools-07h-run-score-v1', runId: b, shard: answer.index, planSha256: answer.planSha256,
+      finalSha256: answer.finalSha256, modelTurns: answer.modelTurns, toolSlots: answer.toolSlots, verdictsDir: realpathSync(target), score });
+    console.log(JSON.stringify({ runId: b, status: score.status, primary: score.metrics?.primary_score ?? null, credited: score.credited,
+      verdictInputs: score.verdictInputs, pending: score.pending ?? null, out }));
     return;
   }
   if (mode === '--run' && a && b && process.argv.length === 5) {
