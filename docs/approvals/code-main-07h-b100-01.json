@@ -1,6 +1,23 @@
 {
- "schema": "code-tools-campaign-approval-pending-v1",
+ "schema": "code-tools-campaign-approval-v1",
  "tableId": "code-main-07h-b100-01",
- "status": "pending",
- "note": "Not executable. Install the exact owner-approved record only after review of the B100 table, costs, time and stop line."
+ "workspaceSha256": "3ca609444e86c8b5693fc2eb4973369d86f6792be302f5cf44a50f70cd1b6ce3",
+ "tableSha256": "ab2d0f2e69c1436c7056c997644bf147e77f30382d495e643817f917ffc4b5f5",
+ "shardListSha256": "f18846c37a83640bd30f65bc08783bfea4cfbf1f290f88a9ddb60ab9e9f58be1",
+ "structures": [
+  "S0",
+  "M0"
+ ],
+ "models": [
+  "claude-opus-5-5",
+  "claude-sonnet-5-5",
+  "claude-haiku-5-5"
+ ],
+ "efforts": [
+  "high"
+ ],
+ "repetitions": 3,
+ "runs": 18,
+ "perRunCeiling": 150,
+ "approvedBy": "owner 2026-12-04 (B100 18회 재실측 승인: 예상 $62~79, 약 24~25시간, 중지선 $120)"
 }
