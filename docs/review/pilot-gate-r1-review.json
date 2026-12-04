@@ -109,7 +109,7 @@
         "id": "D1",
         "severity": "major",
         "consequence": "display-only",
-        "fileLine": "[extension.ts:5039–5047](file://$HOME/pi/piwf-a9r-codetools/src/extension.ts#L5039); [goal-campaign.ts:458–473, 634–638](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L458); [prepare-goal-codetools.mjs:39–46](file://$HOME/pi/piwf-a9r-codetools/tools/release/prepare-goal-codetools.mjs#L39)",
+        "fileLine": "[extension.ts:5039–5047](file://$HOME/pi/piwf-a9r-codetools/src/extension.ts#L5039); [goal-campaign.ts:458–473, 634–638](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L458); [prepare-goal-codetools.mjs:39–46](file://$HOME/pi/piwf-a9r-codetools/tools/pilot/prepare-goal-codetools.mjs#L39)",
         "scenario": "실제 TUI는 v2 포맷의 첫 줄과 마지막 두 줄을 잘라 일반 캠페인 제목에 붙인다. 그런데 v2 포맷에는 제거할 버튼 행이 없고, 일반 포맷의 세션 pin·sign-in 표기도 추가하지 않는다.",
         "impact": "제공 미리보기의 paid 제목·마지막 중단/바인딩 문구가 실제 화면과 다르다. 유료 Opus 5.5 medium Goal 작업, 기대치 $5.70의 근거, 한 run이 진행 중에는 $30이 지출을 끊지 않는다는 점이 충분히 드러나지 않는다. 'worst/up to'의 Goal 비용 부분은 측정 평균의 3배이지 요청별 최대 요금이 아니다.",
         "minimalFix": "실제 다이얼로그를 만드는 동일 경로에서 미리보기를 생성한다. 정확한 표·solver·Goal 작업 프로필·pin과 62 solver/160 Root 슬롯 총합을 표시하고, $5.70·$197.68은 시나리오 추정, $30은 다음 run 시작 기준임을 분리해 명시한다."

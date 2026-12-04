@@ -24,7 +24,7 @@
         "id": "D1",
         "severity": "major",
         "consequence": "spend-risk",
-        "fileLine": "[prepare-goal-codetools.mjs:19–53](file://$HOME/pi/piwf-a9r-codetools/tools/release/prepare-goal-codetools.mjs#L19); [goal-pi-codetools.sh:11](file://$HOME/pi/piwf-a9r-codetools/tools/release/goal-pi-codetools.sh#L11); [goal-campaign.ts:989–1040](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L989)",
+        "fileLine": "[prepare-goal-codetools.mjs:19–53](file://$HOME/pi/piwf-a9r-codetools/tools/pilot/prepare-goal-codetools.mjs#L19); [goal-pi-codetools.sh:11](file://$HOME/pi/piwf-a9r-codetools/tools/pilot/goal-pi-codetools.sh#L11); [goal-campaign.ts:989–1040](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L989)",
         "scenario": "표 04 run 1이 유료 작업 후 UNKNOWN이 되자 고정 diff가 표 05에 다시 2회를 배정했다. 표 05 run 1도 유료로 끝난 뒤 현재 HEAD는 표 06에 다시 2회를 배정한다. 중복 방지 claim은 작업공간과 표 digest별로 분리돼 이전 시행을 보지 않는다.",
         "impact": "로그가 맞다면 표 05의 남은 shard나 표 06의 첫 shard를 시작하는 것만으로 세 번째 유료 시행이 된다. 별도 진단 호출을 제외해도 승인된 2회를 넘는다. 이는 같은 SDK 호출 안에서의 이중 청구 여부와 무관하다.",
         "minimalFix": "추가 시작을 막고 기존 시행을 승인 단위로 합산한다. 표를 교체하더라도 UNKNOWN을 포함해 유료 작업이 시작된 시행은 차감하고, 미전송이 입증된 경우에만 잔여 횟수를 유지한다."

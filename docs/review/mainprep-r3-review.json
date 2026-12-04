@@ -83,7 +83,7 @@
         "id": "COST",
         "severity": "moderate",
         "consequence": "spend-risk",
-        "fileLine": "[prepare-goal-codetools.mjs:194–209](file://$HOME/pi/piwf-a9r-codetools/tools/release/prepare-goal-codetools.mjs#L194); [goal-campaign.ts:827–837](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L827)",
+        "fileLine": "[prepare-goal-codetools.mjs:194–209](file://$HOME/pi/piwf-a9r-codetools/tools/pilot/prepare-goal-codetools.mjs#L194); [goal-campaign.ts:827–837](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L827)",
         "scenario": "$4.30–5.26 예측은 이전 S0 비용에 턴 수만 비례 적용한다. 네 구조가 모두 슬롯을 쓰고 결과가 매번 24 KiB라면, 역할별 이력을 다시 보내는 횟수를 합산했을 때 결과 텍스트만 약 24.6 MB가 누적 입력된다. 4 B/token·캐시 미적중을 가정하면 결과 재입력만 약 $12.28이다.",
         "impact": "이는 실제 청구 예측이 아니라 민감도 예시다. 다만 Goal 작업·명령·thinking·출력까지 합치면 장애나 추가 SDK 호출 없이도 $15를 넘을 수 있다. $30 중지선은 진행 중 요청이나 shard를 끊지 않는다.",
         "minimalFix": "역할별 누적 입력과 캐시 적중률을 나눈 비용 시나리오를 실제 Run 화면에 제시한다. $15를 강제하려면 지금의 다음-shard 중지선과 별개인 전송 전 예산 가드가 필요하다."
