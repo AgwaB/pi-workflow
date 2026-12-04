@@ -428,6 +428,7 @@ test('v1 research capture bytes, snapshot and Goal/campaign consent golden', asy
     '1d03c49399a9cd462336711ea2096d5c7142b529b29bd1d9404269707bbdc7d2',
     'ca1101440e5290eac82cca476e1a74bf5a909ff2284ced89768b29cf1e400c97',
     '6b784ce847bedd37d027bc9fd3d432b1f0161861df2ebd7ef3cb9e90305f4b92',
-    '2a6132c201aa23e11cc1f91012bccc0251914b15b39fd99322cd362ea17f90a1',
+    // The parallel branch adds the single-run pause/resume and cancel terms to this v1 screen.
+    '4d5f9a95444a3478a6cebdb56a419350e577e0fa1de359c265ac98211856d64c',
   ]);
 });

@@ -191,5 +191,7 @@ test('A9-9 (review RUN-01) a restarted attempt id resolves to its shard (current
   assert.equal(goalCampaignLedgerIndexOfRun(runs, 'none'), undefined);
   const ext = await readFile(new URL('../../src/extension.ts', import.meta.url), 'utf8');
   assert.doesNotMatch(ext, /\.runs\.find\(\(entry\) => entry\.goalRunId === runId\)\?\.index/, 'no observer lookup by the current id only');
-  assert.equal(ext.match(/campaign\.goalCampaignLedgerIndexOfRun\(\(await store\.readLedger\(\)\)\.runs, runId\)/g)?.length, 3);
+  assert.equal(ext.match(/campaign\.goalCampaignLedgerIndexOfRun\(\(await store\.readLedger\(\)\)\.runs, runId\)/g)?.length, 2,
+    'UNKNOWN bound lookup and the shared paid/blocked outcome lookup both resolve prior attempts');
+  assert.match(ext, /const outcomeOf = async \(runId: string\) => \{[^]*?goalCampaignLedgerIndexOfRun[^]*?if \(store\.consent\.binding\.codeTools\)[^]*?if \(run\.status === "blocked"\)/);
 });

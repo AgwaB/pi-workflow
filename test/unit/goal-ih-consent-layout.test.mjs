@@ -78,7 +78,10 @@ test("IH-4 no request plan: no paid-trial promise; offline-only says so once", (
   assert.match(offline, /never sends paid trial requests\. Pause or cancel any time\./);
 });
 
-test("IH-5 every Goal consent offers Run / Change / Cancel; Change outside the draft tool starts nothing and keeps the change", async t => {
+test("IH-5 required Goal consent offers Run / Change / Cancel; Change outside the draft tool starts nothing and keeps the change", async t => {
+  const priorApproval = process.env.PI_WORKFLOW_GOAL_APPROVAL;
+  process.env.PI_WORKFLOW_GOAL_APPROVAL = "required";
+  t.after(() => { if (priorApproval === undefined) delete process.env.PI_WORKFLOW_GOAL_APPROVAL; else process.env.PI_WORKFLOW_GOAL_APPROVAL = priorApproval; });
   assert.deepEqual([GOAL_CONSENT_RUN, GOAL_CONSENT_CHANGE, GOAL_CONSENT_CANCEL], ["Run", "Change", "Cancel"]);
   const cwd = await mkdtemp(join(tmpdir(), "goal-ih-change-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));

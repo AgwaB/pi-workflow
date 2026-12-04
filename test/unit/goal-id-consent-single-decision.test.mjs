@@ -2,6 +2,9 @@
 // must not promise a second paid approval screen and must not show internal hashes.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { formatGoalExecutionConsent, describeGoalEffects } from "../../.tmp/unit/goal-consent-summary.js";
 
 const flat = text => text.replace(/\n +/g, " ");
@@ -52,7 +55,7 @@ test("ID: paid consent shows cost and requires explicit Run even with optional o
     checks: [{ kind: "rubric", statement: "ok" }], maxTries: 10, maxRequests: 15, execution }, () => "missing").definition;
   const render = () => flat(formatGoalExecutionConsent({ definition, generationLimit: 10, exclusions: ["deployment", "credentials"],
     profile: { roles: [{ role: "planning", model: "anthropic/claude-haiku-5-5", thinking: "low" }] } }, 200));
-  const { confirmGoalPreview } = await import("../../.tmp/unit/extension.js");
+  const { default: extension, confirmGoalPreview } = await import("../../.tmp/unit/extension.js");
   const prior = process.env.PI_WORKFLOW_GOAL_APPROVAL;
   process.env.PI_WORKFLOW_GOAL_APPROVAL = "optional";
   t.after(() => { if (prior === undefined) delete process.env.PI_WORKFLOW_GOAL_APPROVAL; else process.env.PI_WORKFLOW_GOAL_APPROVAL = prior; });
@@ -71,6 +74,28 @@ test("ID: paid consent shows cost and requires explicit Run even with optional o
   const noRunAction = context("Run");
   delete noRunAction.ui.select;
   assert.equal(await confirmGoalPreview(noRunAction, shown), false);
+  const ordinary = goalDefinitionFromDraft({ name: "ordinary", objective: "Check", checks: [{ kind: "human", statement: "ok" }] }).definition;
+  const withPaidDescendant = { ...shown, definition: ordinary, workflows: [{ definition, workflows: [] }] };
+  assert.equal(await confirmGoalPreview(context("Cancel"), withPaidDescendant), false);
+
+  // A second admission cannot be smuggled in via the generic workflow resume command.
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), "paid-goal-resume-")));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const runId = "workflow_paid_resume", dir = join(cwd, ".pi", "workflows", runId);
+  await mkdir(dir, { recursive: true });
+  const priorRun = JSON.stringify({ schemaVersion: 1, cwd, runId, name: "paid-smoke", status: "interrupted",
+    goalParticipation: { schemaVersion: 1, resumeRequired: false, goalPaths: ["goal"] }, tasks: [] });
+  await writeFile(join(dir, "run.json"), priorRun);
+  await writeFile(join(dir, "compiled.json"), JSON.stringify({ tasks: [{ kind: "goal", goal: { definition } }] }));
+  const commands = new Map(), notices = [], resumeChoices = [];
+  extension({ on() {}, registerTool() {}, registerCommand: (name, command) => commands.set(name, command) });
+  await commands.get("workflow").handler(`resume ${runId}`, { cwd, hasUI: true, mode: "tui", ui: {
+    notify: message => notices.push(message), select: async (title, actions) => { resumeChoices.push({ title, actions }); return "Cancel"; },
+  } });
+  assert.match(resumeChoices[0]?.title ?? notices.join("\n"), /^Resume this paid Goal\?/);
+  assert.deepEqual(resumeChoices.map(row => row.actions), [["Run", "Cancel"]]);
+  assert.match(notices.join("\n"), /Paid Goal not resumed/);
+  assert.equal(await readFile(join(dir, "run.json"), "utf8"), priorRun);
   try {
     // IH true bound: 2 x ((1000 prompt bytes + 8192 framing) x max(2 x top-tier input $2) + 256 x top-tier output $10)
     // = 2 x (9192 x 4 + 2560 = 39328 micros) = 78656 micros, rounded up to $0.08

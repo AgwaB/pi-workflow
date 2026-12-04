@@ -4468,6 +4468,7 @@ export async function confirmGoalPreview(ctx: ExtensionContext, preview: Paramet
 		: consent.formatGoalExecutionConsent(preview, width);
 	const accept = exception ? consent.GOAL_CONSENT_APPLY_EXCEPTION : consent.GOAL_CONSENT_RUN;
 	const paid = "definition" in preview && (goalHasPaidExecution(preview.definition) || preview.workflows.some(goalChildHasPaidExecution));
+	if (paid && (!ctx.hasUI || ctx.mode !== "tui")) return false;
 	if (!paid && !goalApprovalRequired()) {
 		// Approval is optional: the same summary is shown, and nothing waits for a click.
 		ctx.ui.notify(`${exception ? "Applying this model change" : "Starting this Goal"}\n${summary}\n\n${GOAL_APPROVAL_OPTIONAL_NOTE}`, "info");
@@ -5198,19 +5199,21 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 		const legacy = await campaign.goalCampaignStartedUnknownBoundMicros(ctx.cwd, runId, { ...boundInput, legacyKq: true });
 		return campaign.goalCampaignBoundedUnknownOutcome(outcome, bound, legacy);
 	};
+	const deadlineAccounting = new Set<string>();
 	// A historical launch ID is not liveness. Only a currently installed watcher, live
 	// supervisor lease or live task can keep an otherwise orphaned run in flight.
 	const runningOutcomeOf = async (run: WorkflowRunRecord) =>
 		await campaign.goalCampaignRunOrphaned(ctx.cwd, run.runId, run, hasWorkflowRunWatcher(ctx.cwd, run.runId))
 			? { status: "unknown" as const, requests: null, settledCostMicros: null, orphaned: true as const } : { status: "running" as const };
-	const outcomeOf = async (runId: string, forceCodeToolsUnknown = false) => {
+	const outcomeOf = async (runId: string) => {
+		const forceCodeToolsUnknown = deadlineAccounting.has(runId);
 		const { run, tasks } = await commands.resolveOrdinaryWorkflowGoal(ctx.cwd, runId, true);
 		const running = run.status === "running" ? await runningOutcomeOf(run) : undefined;
 		if (running && (!store.consent.binding.codeTools || (running.status === "running" && !forceCodeToolsUnknown))) return running;
 		const orphaned = running?.status === "unknown";
+		const index = campaign.goalCampaignLedgerIndexOfRun((await store.readLedger()).runs, runId);
+		const shard = store.shards.find(entry => entry.index === index);
 		if (store.consent.binding.codeTools) {
-			const index = campaign.goalCampaignLedgerIndexOfRun((await store.readLedger()).runs, runId);
-			const shard = store.shards.find(entry => entry.index === index);
 			if (!shard?.codeTools) return null;
 			const status = await commands.readOrdinaryWorkflowGoal(ctx.cwd, 'status', run, tasks)
 				.then(campaign.goalCampaignOutcomeFromStatus).catch(() => ({ status: 'unknown' as const, requests: null, settledCostMicros: null }));
@@ -5225,8 +5228,6 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 		// JV-C5: a blocked (host-work UNKNOWN) run is still UNKNOWN, but its cost is bounded: known orchestration + known paid
 		// frames + the worst case of its unknown frames (goal-paid-unknown evidence). Unreadable -> null (unknown cost, stops).
 		if (run.status === "blocked") {
-			const index = campaign.goalCampaignLedgerIndexOfRun((await store.readLedger()).runs, runId); // A9 review RUN-01: also restarted attempts
-			const shard = store.shards.find((entry) => entry.index === index);
 			const plan = await campaign.readGoalCampaignPlan(store.consent.planPath).catch(() => null);
 			if (!shard || !plan?.cost) return null;
 			let orchestration: number | null = null;
@@ -5253,8 +5254,6 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 			: status.status === "unknown" && await campaign.goalCampaignUnsentOnlyFailure(ctx.cwd, runId) ? { ...status, unsentOnly: true as const } : status;
 		// JT: the settled cost includes the run's paid frames (its own paid receipts at the host catalogue price, the registry the
 		// consent bound uses); a paid cost that is not known counts at one run's worst case (the consent's in-flight bound).
-		const index = campaign.goalCampaignLedgerIndexOfRun((await store.readLedger()).runs, runId); // A9 review RUN-01: also restarted attempts
-		const shard = store.shards.find((entry) => entry.index === index);
 		const paidFrames = shard?.paidFrames;
 		const paid = shard && paidFrames !== undefined
 			? await campaign.goalCampaignRunPaidCost(ctx.cwd, runId, goalHostModelCost(shard.provider, shard.model), paidFrames, outcome.orchestrationOnly === true || outcome.unsentOnly === true)
@@ -5299,8 +5298,11 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 			emit(ctx, `Campaign ${store.campaignId}: run ${runId} is still running after ${Math.round(deadlineMs / 60_000)} min; ` +
 				"Pi cancels it and the campaign stops as UNKNOWN.", "warning");
 			await controlWorkflowGoal("cancel", record, ctx, api, goalProduct, runSignal).catch(() => undefined);
-			const observed = store.consent.binding.codeTools ? await outcomeOf(runId, true).catch(() => null) : null;
-			return { requests: null, settledCostMicros: null, ...observed, status: "unknown" as const };
+			deadlineAccounting.add(runId);
+			try {
+				const observed = store.consent.binding.codeTools ? await outcomeOf(runId).catch(() => null) : null;
+				return { requests: null, settledCostMicros: null, ...observed, status: "unknown" as const };
+			} finally { deadlineAccounting.delete(runId); }
 		}
 	};
 	const port: import("./goal-campaign.js").GoalCampaignRunPort = {
@@ -5616,7 +5618,11 @@ async function controlWorkflowGoal(
 			const campaign = await import("./goal-campaign.js");
 			if (!commitReset || !campaign.isGoalCampaignResumeGate(ctx.cwd, run.runId, commitReset)) {
 				await campaign.assertNotGoalCampaignShard(ctx.cwd, run.runId);
-				if (!await confirmPaidGoalResume(run, ctx, operationSignal)) return "Paid Goal not resumed; Run was not chosen.";
+				if (!await confirmPaidGoalResume(run, ctx, operationSignal)) {
+					const message = "Paid Goal not resumed; Run was not chosen.";
+					emit(ctx, message, "info");
+					return message;
+				}
 			}
 			updated = (await resumeRun(ctx.cwd, run.runId, { dynamicUi: dynamicUiFromContext(ctx), goalPolicyHost: host },
 				commitReset, operationSignal)).run;
