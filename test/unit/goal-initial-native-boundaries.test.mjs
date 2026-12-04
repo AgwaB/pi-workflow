@@ -49,7 +49,7 @@ initialSdkTest('unowned existing public auth callback is preserved but explicitl
  assert.throws(()=>composeInitialNativeRequestBridge({agent:f.agent,declaredModel:'openai/gpt-4o',exchange(){reservations++;},createAssistantMessageEventStream:f.errors}),/Goal initial SDK request refused/);
  assert.equal(f.agent.getApiKey,callback);assert.equal(f.agent.streamFunction,originalStream);assert.equal(lookups,0);assert.equal(reservations,0);
 });
-for(const kind of ['abort','deadline','late']) test('bounded bridge '+kind+' fences late auth without native send or raw-source join',async()=>{
+for(const kind of ['abort','deadline','late']) initialSdkTest('bounded bridge '+kind+' fences late auth without native send or raw-source join',async()=>{
  const f=actualAgentFixture(), actions=[];let entered,resolveAuth;
  const ready=new Promise(r=>entered=r), raw=new Promise(r=>resolveAuth=r);
  const bridge=composeInitialNativeRequestBridge({agent:f.agent,declaredModel:'openai/gpt-4o',createAssistantMessageEventStream:f.errors,timeoutMs:30,
