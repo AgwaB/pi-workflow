@@ -569,6 +569,7 @@ test('A9R-02: reattached v2 watchdog keeps the exact Goal open until its origina
   assert.ok(done);
   try {
     await within(() => notices.some(text => /still running; waiting/.test(text)));
+    hostObservations.length = 0; // Ignore the initial resume dialog's registry lookup.
     elapsed = Math.max(...plan.shards.map(shard => shard.codeTools.jobTimeoutMs)) + 900_001;
     await within(() => attempts >= 2);
     assert.deepEqual(hostObservations, [], 'failed intent never reached host validation');
@@ -588,7 +589,7 @@ test('A9R-02: reattached v2 watchdog keeps the exact Goal open until its origina
     await done;
   }
   assert.equal(selections, 1);
-  const ledger = await store.readLedger();
+  const ledger = await (await openGoalCampaign(root, store.campaignId)).readLedger();
   const worst = plan.shards[0].codeTools.price.runWorstMicros;
   assert.deepEqual([ledger.stopReason, ledger.runs[0].goalRunId, ledger.runs[0].status, ledger.settledCostMicros], ['unknown', runId, 'unknown', worst]);
   const journal = await goalCampaignTableJournal(store);
