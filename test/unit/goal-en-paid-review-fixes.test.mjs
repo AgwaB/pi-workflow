@@ -44,7 +44,7 @@ test('EN-F4 stop before any wire attempt is "stopped" (not UNKNOWN); known-witho
   assert.match(driverText, /frames\.kind === "stopped"/);
 });
 
-initialSdkTest('EN-F5 single-pass handoff fill, sent-prompt sha/bytes recorded, plan limits enforced at runtime, limits sealed in plan', async () => {
+test('EN-F5 single-pass handoff fill, sent-prompt sha/bytes recorded, plan limits enforced at runtime', async () => {
   const sent = [];
   const p = plan([{ role: 'a', prompt: prompt('A') }, { role: 'b', prompt: prompt('B') },
     { role: 'c', prompt: prompt('[{{HANDOFF:a}}|{{HANDOFF:b}}]', ['{{HANDOFF:a}}', '{{HANDOFF:b}}']) }]);
@@ -59,6 +59,9 @@ initialSdkTest('EN-F5 single-pass handoff fill, sent-prompt sha/bytes recorded, 
   const edge = plan(p.frames.map(({ index, ...f }) => f), { maxPromptBytes: 1 << 20, maxHandoffBytesPerEdge: 2 });
   const e = await run(args(edge, async () => known('long-output')));
   assert.equal(e.progress.attempted, 2); assert.equal(e.progress.stopped, 'handoff-too-large');
+});
+
+initialSdkTest('EN-F5 plan limits are sealed using the CT fixture', () => {
   const compiled = compileScienceRequestPlanV1({ approvalId: 'smoke:x', mode: 'smoke', seed: 1, maxPromptBytes: 1 << 20, maxHandoffBytesPerEdge: 64, repetitions: 1, structures: ['CP'],
     profiles: [{ id: 'p', provider: 'openai-codex', model: 'm', effort: 'low' }], tasks: [{ id: 't', kind: 'code-packet', packetPath: 'p.json' }],
     sources: [{ path: 'p.json', sha256: pkSha, bytes: PK }],
