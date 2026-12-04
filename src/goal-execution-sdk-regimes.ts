@@ -24,7 +24,7 @@ export interface GoalSdkSyntheticRegimes {
   readonly actualCredentialKind: "unresolved-not-observed";
   readonly regimes: readonly Readonly<GoalSdkSyntheticRegime>[];
 }
-const API_KEY = "sk-synthetic-sdk-observation-not-a-provider-credential";
+const SYNTHETIC_KEY_LIKE = "sk-synthetic-sdk-observation-not-a-provider-credential";
 const ANTHROPIC_OAUTH = "sk-ant-oat-synthetic-sdk-observation-not-a-provider-credential";
 const OPENAI_SIGN_IN = "synthetic-sdk-observation-not-a-provider-credential";
 const CODEX_JWT = `${Buffer.from('{"alg":"none"}').toString("base64url")}.${Buffer.from('{"https://api.openai.com/auth":{"chatgpt_account_id":"offline-account"}}').toString("base64url")}.synthetic-not-a-credential`;
@@ -49,10 +49,10 @@ export function goalSdkSyntheticRegimes(value: unknown): Readonly<GoalSdkSynthet
       // PUBLIC anthropic-messages.js:964-965 uses includes("sk-ant-oat").
       // Some provider-specific paths may produce equal wires for both fixtures;
       // this is a list of synthetic inputs, NOT proof of distinct/valid auth.
-      regimes = [row("api-key-like", API_KEY), row("anthropic-oauth-like", ANTHROPIC_OAUTH)];
+      regimes = [row("api-key-like", SYNTHETIC_KEY_LIKE), row("anthropic-oauth-like", ANTHROPIC_OAUTH)];
       break;
     case "openai-responses":
-      regimes = [row("api-key-like", API_KEY)];
+      regimes = [row("api-key-like", SYNTHETIC_KEY_LIKE)];
       // PUBLIC openai-responses.js:26-30: do NOT normalize a slash/host alias
       // into this exact predicate or infer actual kind from metadata alone.
       if (data.provider === "openai" && data.baseUrl === "https://api.openai.com/v1")
@@ -64,7 +64,7 @@ export function goalSdkSyntheticRegimes(value: unknown): Readonly<GoalSdkSynthet
     case "google-generative-ai":
       // The inspected adapter receives an explicit apiKey; no OAuth refresh or
       // alternate Google API/provider is invented or substituted here.
-      regimes = [row("api-key-like", API_KEY)];
+      regimes = [row("api-key-like", SYNTHETIC_KEY_LIKE)];
       break;
     default:
       throw new Error("Goal SDK synthetic regime API unsupported");

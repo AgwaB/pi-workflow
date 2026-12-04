@@ -13,9 +13,15 @@ const OPENSSH_HOST_KEY_ARMOR = [
 	"\\n-----END OPENSSH PRIVATE KEY-----\\n`",
 ];
 
+// The code-tools lane refuses to disclose tool output that looks like a credential. Its detector holds the PEM
+// armor as a regular-expression literal, not key material.
+const CODE_TOOLS_PEM_DETECTOR = ["/-----BEGIN [A-Z ]*PRIVATE KEY-----/"];
+
 export const ALLOWED_SECRET_LIKE_TEXT = new Map([
 	["src/goal-authenticated-local-channel.ts", OPENSSH_HOST_KEY_ARMOR],
 	["dist/goal-authenticated-local-channel.js", OPENSSH_HOST_KEY_ARMOR],
+	["src/goal-execution-code-tools-live.ts", CODE_TOOLS_PEM_DETECTOR],
+	["dist/goal-execution-code-tools-live.js", CODE_TOOLS_PEM_DETECTOR],
 ]);
 
 /** The first secret-like match in a package file, or undefined when clean. */

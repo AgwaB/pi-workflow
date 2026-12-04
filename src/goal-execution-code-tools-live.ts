@@ -40,11 +40,11 @@ export const CODE_TOOLS_LIVE_CUSTODY_SCHEMA = 'goal-code-tools-live-custody-v1' 
 
 /** Conservative secret screen for source, context, responses and tool output (not provider-grade DLP). A hit stops
  * the trial as quarantined; nothing is printed. */
-const SECRET = [/sk-ant-[A-Za-z0-9_-]{8,}/, /-----BEGIN [A-Z ]*PRIVATE KEY-----/, /\bAKIA[0-9A-Z]{16}\b/, /\bgh[pousr]_[A-Za-z0-9]{30,}/,
+const CREDENTIAL_SHAPES = [/sk-ant-[A-Za-z0-9_-]{8,}/, /-----BEGIN [A-Z ]*PRIVATE KEY-----/, /\bAKIA[0-9A-Z]{16}\b/, /\bgh[pousr]_[A-Za-z0-9]{30,}/,
   /\bxox[baprs]-[A-Za-z0-9-]{10,}/, /\bsk-(?:proj-)?[A-Za-z0-9]{32,}/];
 export const codeToolsLiveDisclosure: Disclosure = (_kind, bytes) => {
   const text = Buffer.from(bytes).toString('latin1');
-  return !SECRET.some(rx => rx.test(text));
+  return !CREDENTIAL_SHAPES.some(rx => rx.test(text));
 };
 
 const plain = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
