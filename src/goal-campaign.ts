@@ -331,9 +331,10 @@ export interface GoalCampaignStore {
 
 interface GoalCampaignControlReport {
 	readonly inventoryUnreadable?: true;
-		readonly going: readonly string[];
-		readonly approvedStarting: readonly number[];
-		readonly releaseHeld: boolean;
+	readonly successionUnreadable?: true;
+	readonly going: readonly string[];
+	readonly approvedStarting: readonly number[];
+	readonly releaseHeld: boolean;
 }
 
 const HEX = /^[0-9a-f]{64}$/u;
@@ -2650,25 +2651,37 @@ function storeFor(dir: string, consent: GoalCampaignConsentRecord, shards: reado
 		},
 		async requestControl(action) {
 			return await withCampaignControlLease(store, async () => {
-				let releaseHeld = false;
-				if (action === "cancel") {
-					const successor = await goalCampaignSuccessor(store);
-					if (successor !== null) return refuse(`cancel was not applied: campaign ${store.campaignId} has a continuation to ${successor}; cancel the successor(s) instead`);
-					const journal = await readJournal(journalDirOf(store), consent.binding.tableSha256);
-					const release = journal.entries.find(e => e.type === "table-stop-release" && e.campaignId === store.campaignId);
-					if (release && !interruptedRelease(journal.entries, release))
-						return refuse(`cancel was not applied: campaign ${store.campaignId} already recorded a restart release; finish its continuation and cancel the successor`);
-					// A KI release without an intent has no child to cancel. Keep the
-					// original release (and its table-wide hold), but veto publication.
-					releaseHeld = !!release;
-				}
-				if (action === "cancel" && consent.binding.codeTools) {
-					// The marker cannot be clobbered by resume, and survives a missing plan, ledger or control file.
+				const cancelV2 = action === "cancel" && !!consent.binding.codeTools;
+				if (cancelV2) {
+					// Fence this exact campaign before reading succession or inventory. Resume cannot clear this marker.
 					const marker = codeToolsCancelPath(dir);
 					await writeJsonExclusive(marker, { schema: "goal-code-tools-cancel-v1" }, undefined, campaignCommitFence());
 					await syncFileAndDirectory(marker);
 					codeToolsStarts.get(dir)?.abort();
-				} else {
+				}
+				let releaseHeld = false;
+				let successionUnreadable: true | undefined;
+				if (action === "cancel") {
+					let guidance: string | undefined;
+					try {
+						const successor = await goalCampaignSuccessor(store);
+						if (successor !== null) guidance = `has a continuation to ${successor}; cancel the successor(s) instead`;
+						else {
+							const journal = await readJournal(journalDirOf(store), consent.binding.tableSha256);
+							const release = journal.entries.find(e => e.type === "table-stop-release" && e.campaignId === store.campaignId);
+							if (release && !interruptedRelease(journal.entries, release))
+								guidance = "already recorded a restart release; finish its continuation and cancel the successor";
+							// A KI release without an intent has no child to cancel. Keep the release on hold, but veto publication.
+							releaseHeld = !!release;
+							if (cancelV2 && !journal.ok) successionUnreadable = true;
+						}
+					} catch (error) {
+						if (!cancelV2) throw error;
+						successionUnreadable = true;
+					}
+					if (guidance) return refuse(`${cancelV2 ? "cancel was recorded for this campaign only" : "cancel was not applied"}: campaign ${store.campaignId} ${guidance}`);
+				}
+				if (!cancelV2) {
 					const current = await store.readControl();
 					await writeJsonAtomicDurable(controlPath, action === "cancel" ? { pause: current.pause, cancel: true }
 						: { pause: action === "pause", cancel: current.cancel }, undefined, campaignCommitFence());
@@ -2683,8 +2696,8 @@ function storeFor(dir: string, consent: GoalCampaignConsentRecord, shards: reado
 						if (run.status === "starting" && !run.goalRunId && await readOptionalJson(join(store.dir, "runs", runConsentName(run.index, attemptOf(run)))))
 							approvedStarting.push(run.index);
 					}
-					return { going, approvedStarting, releaseHeld };
-				} catch { return { going: [], approvedStarting: [], releaseHeld, inventoryUnreadable: true }; }
+					return { going, approvedStarting, releaseHeld, ...(successionUnreadable && { successionUnreadable }) };
+				} catch { return { going: [], approvedStarting: [], releaseHeld, inventoryUnreadable: true, ...(successionUnreadable && { successionUnreadable }) }; }
 			});
 		},
 	};

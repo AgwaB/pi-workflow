@@ -98,6 +98,7 @@ import {
 	readFreshIndex,
 	readJson,
 	readRunRecord,
+	readWorkflowStopIntent,
 	requestWorkflowStop,
 	type RunFileLease,
 	workflowRunDir,
@@ -5059,7 +5060,7 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 			const store = await campaign.openGoalCampaign(ctx.cwd, rest[0]!);
 			return { store, report: await store.requestControl("pause") };
 		})();
-		const { going, approvedStarting, releaseHeld, inventoryUnreadable } = report;
+		const { going, approvedStarting, releaseHeld, inventoryUnreadable, successionUnreadable } = report;
 		// Pause lets admitted runs finish. Cancelling known runs can race with settlement;
 		// an already approved launch without an ID is handled by the runner once it has one.
 		const requested: string[] = [], unconfirmed: string[] = [];
@@ -5083,11 +5084,12 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 		const starting = approvedStarting.length ? ` Already approved shard(s) ${approvedStarting.join(", ")} had no Goal run ID at the time of the request; they may still start or dispatch within their existing request ceilings${sub === "cancel" ? " before the runner can stop them" : ""}.` : "";
 		const pending = (requested.length ? ` Stop requested for Goal(s) ${requested.join(", ")} (including any resuming in place).` : "") +
 			(unconfirmed.length ? ` Could not confirm stop for ${unconfirmed.join(", ")}; check Goal status.` : "") +
-			(inventoryUnreadable ? " Could not read the in-flight run inventory." : "");
+			(inventoryUnreadable ? " Could not read the in-flight run inventory." : "") +
+			(successionUnreadable ? " Could not verify campaign succession; cancel any successor separately." : "");
 		emit(ctx, sub === "pause" ? `Campaign ${store.campaignId} pauses: ${approvedStarting.length ? "no further run approvals" : "no next run starts"}${going.length ? `; ${going.length} run${going.length === 1 ? "" : "s"} going finish${going.length === 1 ? "es" : ""} first (each limited by its own request ceiling)` : ""}.${starting}`
 			: `Cancellation recorded for campaign ${store.campaignId}; no further run approvals.${releaseHeld ? " The recorded restart release stays on hold; no successor can start from it." : ""}${starting}${pending}`,
-			unconfirmed.length || approvedStarting.length || inventoryUnreadable ? "warning" : "info");
-		if (sub === "pause" || !store.consent.binding.codeTools || goalCampaignRunners.get(ctx.cwd)?.campaignId === store.campaignId) return;
+			unconfirmed.length || approvedStarting.length || inventoryUnreadable || successionUnreadable ? "warning" : "info");
+		if (sub === "pause" || !store.consent.binding.codeTools || successionUnreadable || goalCampaignRunners.get(ctx.cwd)?.campaignId === store.campaignId) return;
 		// No local v2 runner owns settlement; reopen the pinned plan and use the observation-only path below.
 	}
 	// JD (F1): one campaign runner per project in this Pi session; pause / cancel / status work while it runs.
@@ -5199,17 +5201,20 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 		const legacy = await campaign.goalCampaignStartedUnknownBoundMicros(ctx.cwd, runId, { ...boundInput, legacyKq: true });
 		return campaign.goalCampaignBoundedUnknownOutcome(outcome, bound, legacy);
 	};
-	const deadlineAccounting = new Set<string>();
+	const v2DeadlineStops = new Map<string, boolean>(); // exact run ID -> stop intent published
 	// A historical launch ID is not liveness. Only a currently installed watcher, live
 	// supervisor lease or live task can keep an otherwise orphaned run in flight.
 	const runningOutcomeOf = async (run: WorkflowRunRecord) =>
 		await campaign.goalCampaignRunOrphaned(ctx.cwd, run.runId, run, hasWorkflowRunWatcher(ctx.cwd, run.runId))
 			? { status: "unknown" as const, requests: null, settledCostMicros: null, orphaned: true as const } : { status: "running" as const };
 	const outcomeOf = async (runId: string) => {
-		const forceCodeToolsUnknown = deadlineAccounting.has(runId);
+		const forceCodeToolsUnknown = v2DeadlineStops.has(runId);
 		const { run, tasks } = await commands.resolveOrdinaryWorkflowGoal(ctx.cwd, runId, true);
 		const running = run.status === "running" ? await runningOutcomeOf(run) : undefined;
-		if (running && (!store.consent.binding.codeTools || (running.status === "running" && !forceCodeToolsUnknown))) return running;
+		if (running && (!store.consent.binding.codeTools || running.status === "running")) return running;
+		// A timeout does not prove a stop. A running record or pending cleanup still owns its claim.
+		if (store.consent.binding.codeTools && ((forceCodeToolsUnknown && running) || await readWorkflowStopIntent(ctx.cwd, runId)))
+			return { status: "running" as const };
 		const orphaned = running?.status === "unknown";
 		const index = campaign.goalCampaignLedgerIndexOfRun((await store.readLedger()).runs, runId);
 		const shard = store.shards.find(entry => entry.index === index);
@@ -5295,14 +5300,24 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 				emit(ctx, `Campaign cancellation recorded, but stop for Goal ${runId} is unconfirmed; check Goal status.`, "warning");
 			});
 		} else if (deadlineMs !== null && Date.now() - wait.since > deadlineMs) {
+			if (store.consent.binding.codeTools) {
+				if (!v2DeadlineStops.has(runId)) emit(ctx, `Campaign ${store.campaignId}: run ${runId} exceeded its deadline; ` +
+					"requesting cancellation and waiting for confirmed stop before UNKNOWN settlement.", "warning");
+				if (!v2DeadlineStops.get(runId)) {
+					v2DeadlineStops.set(runId, false);
+					// As with explicit campaign cancel, only cleanup requires the original host.
+					try { await requestWorkflowStop(ctx.cwd, runId); }
+					catch { return; } // Keep the open row and retry on the next observation.
+					v2DeadlineStops.set(runId, true);
+					await controlWorkflowGoal("cancel", record, ctx, api, goalProduct, runSignal).catch(() => undefined);
+				}
+				const observed = await boundedOutcomeOf(runId).catch(() => null);
+				return observed?.status === "running" ? undefined : observed ?? undefined;
+			}
 			emit(ctx, `Campaign ${store.campaignId}: run ${runId} is still running after ${Math.round(deadlineMs / 60_000)} min; ` +
 				"Pi cancels it and the campaign stops as UNKNOWN.", "warning");
 			await controlWorkflowGoal("cancel", record, ctx, api, goalProduct, runSignal).catch(() => undefined);
-			deadlineAccounting.add(runId);
-			try {
-				const observed = store.consent.binding.codeTools ? await outcomeOf(runId).catch(() => null) : null;
-				return { requests: null, settledCostMicros: null, ...observed, status: "unknown" as const };
-			} finally { deadlineAccounting.delete(runId); }
+			return { requests: null, settledCostMicros: null, status: "unknown" as const };
 		}
 	};
 	const port: import("./goal-campaign.js").GoalCampaignRunPort = {
@@ -5389,10 +5404,20 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 			}
 		},
 		// A confirmed live run keeps its existing claim; only an orphaned or unreadable run follows UNKNOWN handling.
-		observe: boundedOutcomeOf,
+		async observe(runId) {
+			try { return await boundedOutcomeOf(runId); }
+			catch (error) {
+				if (v2DeadlineStops.has(runId) || (store.consent.binding.codeTools &&
+					await readWorkflowStopIntent(ctx.cwd, runId).catch(() => undefined))) return { status: "running" as const };
+				throw error;
+			}
+		},
 		async checkObservedLiveRun(runId) {
-			const record = await readRunRecord(ctx.cwd, runId);
-			if (record.status === "running") return await checkLiveRun(record);
+			const record = await readRunRecord(ctx.cwd, runId).catch(error => {
+				if (store.consent.binding.codeTools) return null; // The preceding observation kept this row open.
+				throw error;
+			});
+			if (record?.runId === runId && record.status === "running") return await checkLiveRun(record);
 		},
 		// KB (v3): an infra-restart backoff waits here; the Pi session ending detaches the campaign (held paused, wait kept).
 		async idle(ms) {

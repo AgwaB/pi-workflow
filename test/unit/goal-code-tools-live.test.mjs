@@ -22,8 +22,8 @@ import { collectGoalCodeToolsAnswer } from '../../.tmp/unit/goal-code-tools-scor
 import { createGoalRequestBudget } from '../../.tmp/unit/workflow-goal-workspace-tools.js';
 import { compileScienceCodeToolsShardPlanV2, compileScienceCodeToolsShardTableV2 } from '../../.tmp/unit/goal-execution-science-shard-table.js';
 import { parseGoalWorkflowSpec } from '../../.tmp/unit/goal-workflow-schema.js';
-import { GoalCampaignDetachedError, requestGoalCampaignCancel, assertGoalCampaignCodeToolsApproval, createGoalCampaign, formatGoalCampaignConsent, goalCampaignBindingNow, goalCampaignCodeToolsQualified,
-  goalCampaignCodeToolsSettlement, goalCampaignRunConfirm, goalCampaignShardRequest, openGoalCampaign, readGoalCampaignPlan, stepGoalCampaign } from '../../.tmp/unit/goal-campaign.js';
+import { GoalCampaignDetachedError, requestGoalCampaignCancel, requestGoalCampaignCancelWithReport, assertGoalCampaignCodeToolsApproval, createGoalCampaign, formatGoalCampaignConsent, goalCampaignBindingNow, goalCampaignCodeToolsQualified,
+  goalCampaignCodeToolsSettlement, goalCampaignRunConfirm, goalCampaignShardRequest, goalCampaignTableJournal, openGoalCampaign, readGoalCampaignPlan, stepGoalCampaign } from '../../.tmp/unit/goal-campaign.js';
 import { observeGoalWorkspaceReferences } from '../../.tmp/unit/goal-workspace-host.js';
 import { goalInvocationRequest } from '../../.tmp/unit/goal-workflow-generated-template.js';
 import { collectWorkflowProfileStageSlots, workflowDefinitionFingerprint } from '../../.tmp/unit/execution-profile.js';
@@ -491,7 +491,7 @@ test('CANCEL-DRIFT/S5: durable cancel ignores missing plan and status, then sett
   assert.equal(ledger.settledCostMicros, plan.shards[0].codeTools.price.runWorstMicros);
 });
 
-test('campaign starting cancel aborts the launch and cancels a run handed off after the durable stop', { skip: !existsSync(REF) }, async t => {
+test('A9R-01: unreadable journal cannot block starting cancel and a late run handoff is still stopped', { skip: !existsSync(REF) }, async t => {
   const { root, plan, terms, approve } = await campaignFixture(t);
   await approve();
   const store = await createGoalCampaign(root, plan, terms, Date.now());
@@ -503,8 +503,20 @@ test('campaign starting cancel aborts the launch and cancels a run handed off af
       const ledger = await control.readLedger();
       assert.equal(ledger.runs[0].status, 'starting');
       assert.equal(ledger.runs[0].goalRunId, undefined);
-      await control.requestControl('cancel');
-      assert.equal(signal.aborted, true);
+      const entries = join(root, '.pi', 'workflow-campaign-journal', `table-${plan.tableSha256}`, 'entries');
+      const entry = join(entries, (await readdir(entries)).sort()[0]);
+      const moved = join(entries, '.held');
+      await rename(entry, moved);
+      await mkdir(entry); // Listed journal entry, but readFile fails with EISDIR even as root.
+      try {
+        const { report } = await requestGoalCampaignCancelWithReport(root, store.campaignId);
+        assert.equal(report.successionUnreadable, true);
+        assert.equal((await control.readControl()).cancel, true);
+        assert.equal(signal.aborted, true);
+      } finally {
+        await rm(entry, { recursive: true });
+        await rename(moved, entry);
+      }
       return 'late-run';
     },
     async cancel(id) { actions.push(`cancel:${id}`); },
@@ -513,6 +525,74 @@ test('campaign starting cancel aborts the launch and cancels a run handed off af
   assert.deepEqual(await stepGoalCampaign(store, port), { kind: 'stopped', reason: 'cancelled' });
   assert.deepEqual(actions, ['cancel:late-run', 'wait:late-run']);
   assert.equal((await store.readLedger()).settledCostMicros, plan.shards[0].codeTools.price.runWorstMicros);
+});
+
+test('A9R-02: reattached v2 watchdog keeps the exact Goal open until its original host confirms stop', { skip: !existsSync(REF), timeout: 20_000 }, async t => {
+  const { workflowGoalCampaignCommand, goalCampaignRunnerForTests } = await import('../../.tmp/unit/extension.js');
+  const { clearWorkflowStopIntent, readWorkflowStopIntent, setRunLeaseTestHooksForTests, workflowRunPath, workflowStopIntentPath } = await import('../../.tmp/unit/store.js');
+  const { root, plan, terms, approve } = await campaignFixture(t);
+  await approve();
+  const store = await createGoalCampaign(root, plan, terms, Date.now());
+  const runId = 'workflow_reattached', runPath = workflowRunPath(root, runId), stopPath = workflowStopIntentPath(root, runId);
+  await mkdir(dirname(runPath), { recursive: true });
+  const writeRun = status => writeFile(runPath, JSON.stringify({ cwd: root, runId, goalParticipation: {}, tasks: [
+    { taskId: 'goal', specId: 'goal', kind: 'goal', status, pid: process.pid },
+  ] }));
+  await writeRun('running');
+  assert.deepEqual(await stepGoalCampaign(store, {
+    currentBindingSha256: () => goalCampaignBindingNow(plan.planPath, terms),
+    async start() { return runId; }, async wait() { throw new GoalCampaignDetachedError(); },
+  }), { kind: 'paused' });
+  const notices = [], hostObservations = [], now = Date.now;
+  let elapsed = 0, attempts = 0, failing = true, selections = 0;
+  t.mock.method(Date, 'now', () => now() + elapsed);
+  setRunLeaseTestHooksForTests({ onBeforeExclusiveLink({ file }) {
+    if (file !== stopPath) return;
+    ++attempts;
+    if (failing) throw new Error('offline stop-intent publication failure');
+  } });
+  t.after(() => setRunLeaseTestHooksForTests());
+  const ctx = { cwd: root, mode: 'tui', hasUI: true, model: { provider: profile.provider, id: profile.model },
+    get modelRegistry() { hostObservations.push(existsSync(stopPath)); return { getAvailable: () => [] }; },
+    ui: { notify: text => notices.push(text), select: async () => { ++selections; return 'Run'; } } };
+  const api = { getThinkingLevel: () => 'high' };
+  const within = async predicate => {
+    for (let i = 0; i < 250 && !predicate(); ++i) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.ok(predicate(), notices.join('\n'));
+  };
+  const assertOpen = async () => {
+    const ledger = await store.readLedger();
+    assert.deepEqual([ledger.runs[0].goalRunId, ledger.runs[0].status, ledger.settledCostMicros], [runId, 'running', 0]);
+  };
+  await workflowGoalCampaignCommand(`resume ${store.campaignId}`, ctx, api, { runtime: {} });
+  const done = goalCampaignRunnerForTests(root);
+  assert.ok(done);
+  try {
+    await within(() => notices.some(text => /still running; waiting/.test(text)));
+    elapsed = Math.max(...plan.shards.map(shard => shard.codeTools.jobTimeoutMs)) + 900_001;
+    await within(() => attempts >= 2);
+    assert.deepEqual(hostObservations, [], 'failed intent never reached host validation');
+    assert.equal(await readWorkflowStopIntent(root, runId), undefined);
+    await assertOpen();
+    failing = false;
+    await within(() => hostObservations.length > 0);
+    assert.ok(hostObservations.every(Boolean), 'original host checks happen after exact-ID stop intent');
+    assert.equal((await readWorkflowStopIntent(root, runId)).runId, runId);
+    await assertOpen(); // This observing Pi cannot stop the original host.
+    await writeRun('interrupted');
+    await new Promise(resolve => setTimeout(resolve, 550));
+    await assertOpen(); // A terminal record alone does not confirm pending cleanup.
+  } finally {
+    await writeRun('interrupted');
+    await clearWorkflowStopIntent(root, runId);
+    await done;
+  }
+  assert.equal(selections, 1);
+  const ledger = await store.readLedger();
+  const worst = plan.shards[0].codeTools.price.runWorstMicros;
+  assert.deepEqual([ledger.stopReason, ledger.runs[0].goalRunId, ledger.runs[0].status, ledger.settledCostMicros], ['unknown', runId, 'unknown', worst]);
+  const journal = await goalCampaignTableJournal(store);
+  assert.equal(journal.filter(e => e.type === 'run' && e.status === 'unknown' && e.goalRunId === runId).length, 1);
 });
 
 test('cleanup uncertainty durably stops even a new campaign, with known usage billed once', { skip: !existsSync(REF) }, async t => {
