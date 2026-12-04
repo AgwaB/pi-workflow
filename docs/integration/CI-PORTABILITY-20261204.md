@@ -93,6 +93,10 @@ All four fixtures passed `/private/tmp/...` to `mkdtemp`, which failed with `ENO
 | `goal-iu-campaign-runtime.test.mjs` | R4-02: committed reset hands a thrown first schedule to the same admitted watcher (macOS) | `Promise resolution is still pending but the event loop has already resolved`: the only timer for retry is the engine's unref'ed watcher. Add a cleared, ref'ed 10-second test-side deadline for observing the existing retry. Still requires the same watcher/ID and exactly one eligible dispatch; does not change the production timer. |
 | same | R4-04: campaign per-shard consent refuses a human criterion before publication; R4-01: exact new run-consent ID is a veto even before the runner can publish its Goal ID; R4-01: legacy consent without run ID is found through journal and then through pre-publication claim; R5-02: damaged unrelated campaigns do not veto a known ordinary launch or hide an exact shard ID | Cancelled behind the unresolved previous test, not four independently observed failures. Same R4-02 fix; the first two remain unconditionally portable. |
 
+### Additional failure on the configured macOS lane (not in public CI)
+
+In `goal-initial-native-ancestor-release.test.mjs`, all four `T06 child release/lineage JSON grants no initial auth` cases (`ancestor-held`, `ancestor-release-failed`, `foreign-root`, `both-released`) and `T06 actual supplier after controlled child release refuses before SDK import/auth` reached the real bootstrap materializer but failed with `Goal initial SDK source unavailable or changed`. The stack led to the materialized bootstrap file check (`safePath`), not to unavailable SDK assets: the lease fixture passed a temp directory through the macOS `/var` alias. Resolve `leaseFixture` with `realpath`; retain all real lease, SSH, and negative assertions. The other T06 tests did not need a change.
+
 ## Verification and remaining risks
 
 Ubuntu was not run locally; a platform-branch check on macOS is not a Linux kernel or filesystem test.
