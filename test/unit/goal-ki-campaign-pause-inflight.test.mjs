@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { realCommandVerifierOnly } from './helpers/goal-command-verifier-platform.mjs';
 import { compileScienceShardTableV1 } from '../../.tmp/unit/goal-execution-science-shard-table.js';
 import { parseGoalWorkflowSpec } from '../../.tmp/unit/goal-workflow-schema.js';
 import { goalInvocationRequest } from '../../.tmp/unit/goal-workflow-generated-template.js';
@@ -82,7 +83,7 @@ async function session(t, made) {
 }
 
 
-test('KI-1: campaign pause (one run at a time) lets the Goal run in flight finish by itself; it is never stopped/paused', { timeout: 120_000 }, async t => {
+test('KI-1: campaign pause (one run at a time) lets the Goal run in flight finish by itself; it is never stopped/paused', { ...realCommandVerifierOnly, timeout: 120_000 }, async t => {
   const made = makePlan();
   const s = await session(t, made);
   await s.within(s.command('goal campaign SHARD-PLAN.json --stop-line 1000'), 15_000, 'campaign command');

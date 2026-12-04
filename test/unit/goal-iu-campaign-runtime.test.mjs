@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { realCommandVerifierOnly } from './helpers/goal-command-verifier-platform.mjs';
 import { compileScienceShardTableV1 } from '../../.tmp/unit/goal-execution-science-shard-table.js';
 import { parseGoalWorkflowSpec } from '../../.tmp/unit/goal-workflow-schema.js';
 import { collectWorkflowProfileStageSlots, workflowDefinitionFingerprint } from '../../.tmp/unit/execution-profile.js';
@@ -314,7 +315,7 @@ async function realStoppedCampaign(t) {
     counts: () => [starts, confirmations], record: join(dir, '.pi', 'workflows', id, 'run.json') };
 }
 
-test('R4-01/03/04: cancelled real campaign Goal rejects both resume commands, continue, recover and judge without changes', { timeout: 20_000 }, async t => {
+test('R4-01/03/04: cancelled real campaign Goal rejects both resume commands, continue, recover and judge without changes', { ...realCommandVerifierOnly, timeout: 20_000 }, async t => {
   const f = await realStoppedCampaign(t);
   const [{ default: extension, workflowGoalCampaignCommand }, { resumeRun }, { claimWorkflowGoalRecovery, planWorkflowGoalRecovery }] = await Promise.all([
     import('../../.tmp/unit/extension.js'), import('../../.tmp/unit/engine.js'), import('../../.tmp/unit/goal-workflow-recovery.js')]);
@@ -349,7 +350,7 @@ test('R4-01/03/04: cancelled real campaign Goal rejects both resume commands, co
   assert.deepEqual(f.counts(), [1, 1]);
 });
 
-test('R4-02: committed reset hands a thrown first schedule to the same admitted watcher', { timeout: 20_000 }, async t => {
+test('R4-02: committed reset hands a thrown first schedule to the same admitted watcher', { ...realCommandVerifierOnly, timeout: 20_000 }, async t => {
   const f = await realStoppedCampaign(t);
   const { resumeRun, hasWorkflowRunWatcher } = await import('../../.tmp/unit/engine.js');
   const { readRunRecord } = await import('../../.tmp/unit/store.js');
@@ -376,7 +377,14 @@ test('R4-02: committed reset hands a thrown first schedule to the same admitted 
     : { status: 'unknown', requests: 0, settledCostMicros: 0 };
   f.port.checkObservedLiveRun = async id => {
     assert.equal(id, f.id); ++checks;
-    await retry.promise;
+    // The production watcher is unref'ed. Keep the event loop alive only
+    // while expecting its retry, and fail explicitly if it never arrives.
+    let timer;
+    try {
+      await Promise.race([retry.promise, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('watcher did not retry the first schedule')), 10_000);
+      })]);
+    } finally { clearTimeout(timer); }
     await f.stopRun(f.cwd, id, f.host);
     return { status: 'unknown', requests: 0, settledCostMicros: 0 };
   };
@@ -415,7 +423,7 @@ test('R4-01: exact new run-consent ID is a veto even before the runner can publi
   await assert.rejects(assertNotGoalCampaignShard(join(store.dir, '../../..'), id), new RegExp(`shard of campaign ${store.campaignId}`));
 });
 
-test('R4-01: legacy consent without run ID is found through journal and then through pre-publication claim', async t => {
+test('R4-01: legacy consent without run ID is found through journal and then through pre-publication claim', realCommandVerifierOnly, async t => {
   const f = await realStoppedCampaign(t);
   const engine = await import('../../.tmp/unit/engine.js');
   const { readdirSync, unlinkSync } = await import('node:fs');
@@ -457,7 +465,7 @@ test('R4-01: legacy consent without run ID is found through journal and then thr
   assert.equal(dispatched, 1);
 });
 
-test('R5-02: damaged unrelated campaigns do not veto a known ordinary launch or hide an exact shard ID', { timeout: 20_000 }, async t => {
+test('R5-02: damaged unrelated campaigns do not veto a known ordinary launch or hide an exact shard ID', { ...realCommandVerifierOnly, timeout: 20_000 }, async t => {
   const f = await realStoppedCampaign(t);
   const { resumeRun, runWorkflowSpec } = await import('../../.tmp/unit/engine.js');
   const { readdirSync } = await import('node:fs');

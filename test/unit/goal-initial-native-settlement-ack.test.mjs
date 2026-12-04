@@ -9,8 +9,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 test("initial settlement ACK: original ledger and authenticated callback regressions", () => {
-  const base = process.platform === "darwin" ? "/private/tmp" : tmpdir();
-  const root = realpathSync(mkdtempSync(join(base, "gn1-"))), home = join(root, "home"), agent = join(root, "agent");
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "gn1-"))), home = join(root, "home"), agent = join(root, "agent");
   mkdirSync(home, { mode: 0o700 }); mkdirSync(agent, { mode: 0o700 });
   try {
     const result = spawnSync(process.execPath, ["--experimental-test-module-mocks", "--unhandled-rejections=strict", "--test",

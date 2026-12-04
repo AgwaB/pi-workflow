@@ -135,8 +135,17 @@ const recoverOffline = (cwd, id, mode) => spawnSync(process.execPath, ['--input-
   encoding: 'utf8', env: { ...process.env, PI_CODING_AGENT_DIR: join(cwd, 'offline-agent') }, timeout: 15000,
 });
 
+// The publication fixtures stop before scheduling and never evaluate the
+// oracle. Use a human criterion so only the receipt fixtures require command
+// evidence, and the real recovery launches do not require sandbox-exec.
+const recoveryPublicationDefinition = definition => {
+  definition.goal.criteria = [{ id: 'accept', verifier: { kind: 'human', producerId: 'human-acceptance-v1', target: 'artifact',
+    subject: { resultSlot: 'result', artifact: 'control' }, config: { condition: { statement: 'Check the recovered result.' } } } }];
+  return definition;
+};
+
 test('R3-02: crash after durable winner, reject dirty staging, then replay exactly that ID after fresh consent', async () => {
-  const { cwd } = await interruptedRun({ receipts: false });
+  const { cwd } = await interruptedRun({ receipts: false, definitionPatch: recoveryPublicationDefinition });
   const { readGoalRecoveryWinner, commitGoalRecoveryWinner } = await import(unit + 'goal-recovery-winner.js');
   const cut = recoverOffline(cwd, RUN, 'cut');
   assert.equal(cut.status, 73, cut.stdout + cut.stderr);
@@ -175,7 +184,7 @@ test('R3-02: crash after durable winner, reject dirty staging, then replay exact
 });
 
 test('R3-04: ordinary Goal recovery resolves dotted source IDs by prefix and cannot reinitialize', async () => {
-  const dotted = 'custom-root.v1', { cwd } = await interruptedRun({ runId: dotted, receipts: false });
+  const dotted = 'custom-root.v1', { cwd } = await interruptedRun({ runId: dotted, receipts: false, definitionPatch: recoveryPublicationDefinition });
   const { readGoalRecoveryWinner } = await import(unit + 'goal-recovery-winner.js');
   assert.equal(await readGoalRecoveryWinner(cwd, dotted), undefined);
   const first = recoverOffline(cwd, 'custom-root', 'retry');

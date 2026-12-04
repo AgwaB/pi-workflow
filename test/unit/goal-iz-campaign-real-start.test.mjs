@@ -82,11 +82,18 @@ test('IZ-RT: the real start path (startWorkflowRunFromRequest + Goal policy host
   const report = { asked, notices, ledger: ledger.runs.map(r => [r.index, r.status, r.goalRunId ?? null]), state: ledger.state, stopReason: ledger.stopReason,
     stopDetail: ledger.stopDetail, fetches };
   assert.deepEqual(asked.map(a => a.title), ['Run this campaign?'], `exactly one prompt (the campaign consent): ${JSON.stringify(report)}`);
-  assert.equal(existsSync(join(dir, 'runs', '1.consent.json')), true, `the campaign confirm said yes to the real preview: ${JSON.stringify(report)}`);
-  const record = JSON.parse(readFileSync(join(dir, 'runs', '1.consent.json'), 'utf8'));
+  const consentFile = join(dir, 'runs', '1.consent.json');
+  assert.deepEqual(fetches, [], 'no network request of any kind');
+  if (process.platform !== 'darwin') {
+    assert.match(ledger.stopDetail ?? '', /Goal command verifier requires the macOS sandbox/);
+    assert.equal(existsSync(consentFile), false, 'command preflight failed before shard consent');
+    assert.ok(ledger.runs.every(run => run.goalRunId === undefined), 'no shard run was started');
+    return;
+  }
+  assert.equal(existsSync(consentFile), true, `the campaign confirm said yes to the real preview: ${JSON.stringify(report)}`);
+  const record = JSON.parse(readFileSync(consentFile, 'utf8'));
   const sealed = parseGoalWorkflowSpec(definitionFor(1));
   assert.equal(record.requestSha256, sha(goalInvocationRequest(sealed, goalCampaignShardRequest(plan.tableId, plan.shards[0]))));
   assert.equal(typeof ledger.runs[0].goalRunId, 'string', `a Goal run was created for shard 1: ${JSON.stringify(report)}`);
-  assert.deepEqual(fetches, [], 'no network request of any kind');
   t.diagnostic(JSON.stringify(report));
 });

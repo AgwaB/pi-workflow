@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { realCommandVerifierOnly } from './helpers/goal-command-verifier-platform.mjs';
 import { compileScienceShardTableV1 } from '../../.tmp/unit/goal-execution-science-shard-table.js';
 import { parseGoalWorkflowSpec } from '../../.tmp/unit/goal-workflow-schema.js';
 import { goalInvocationRequest } from '../../.tmp/unit/goal-workflow-generated-template.js';
@@ -76,7 +77,7 @@ async function session(t, made) {
   return { asked, notices, sent, ledger, command, within, untilRunning, shutdown, runner: () => goalCampaignRunnerForTests?.(made.dir) };
 }
 
-test('JD-F1: the campaign command returns right after the consent while run 1 is in progress; status and pause act during the run', { timeout: 120_000 }, async t => {
+test('JD-F1: the campaign command returns right after the consent while run 1 is in progress; status and pause act during the run', { ...realCommandVerifierOnly, timeout: 120_000 }, async t => {
   const made = makePlan();
   const s = await session(t, made);
   await s.within(s.command('goal campaign SHARD-PLAN.json --stop-line 1000'), 15_000, 'campaign command');
@@ -102,7 +103,7 @@ test('JD-F1: the campaign command returns right after the consent while run 1 is
   assert.equal(s.runner(), undefined, 'the runner ended');
 });
 
-test('JD-F1: Pi session shutdown while a run is in progress holds the campaign as paused (run kept for resume), never UNKNOWN', { timeout: 120_000 }, async t => {
+test('JD-F1: Pi session shutdown while a run is in progress holds the campaign as paused (run kept for resume), never UNKNOWN', { ...realCommandVerifierOnly, timeout: 120_000 }, async t => {
   const made = makePlan();
   const s = await session(t, made);
   await s.within(s.command('goal campaign SHARD-PLAN.json --stop-line 1000'), 15_000, 'campaign command');
@@ -117,7 +118,7 @@ test('JD-F1: Pi session shutdown while a run is in progress holds the campaign a
   assert.equal(s.runner(), undefined);
 });
 
-test('JD-TUI: a campaign run\'s completion notice never starts a session-model turn', { timeout: 120_000 }, async t => {
+test('JD-TUI: a campaign run\'s completion notice never starts a session-model turn', { ...realCommandVerifierOnly, timeout: 120_000 }, async t => {
   const made = makePlan();
   const s = await session(t, made);
   await s.within(s.command('goal campaign SHARD-PLAN.json --stop-line 1000'), 15_000, 'campaign command');

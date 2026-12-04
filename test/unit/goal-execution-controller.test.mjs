@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mkdtemp, rm, readFile, realpath, readdir, lstat, chmod } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createWorkflowGoalExecutionController } from '../../.tmp/unit/goal-execution-controller.js';
@@ -22,7 +23,7 @@ const submission = (id = 'op-one', kind = 'offline') => ({ operationId: id, prof
 const identity = value => ({ operationId: value.operationId, requestFingerprint: goalExecutionRequestFingerprint({
   operationId: value.operationId, profileId: value.profileId, expectedCandidateHash: value.expectedCandidateHash }) });
 async function fixture(t, ports = {}) {
-  const f = await goalHostWorkFixture(t), parent = await realpath(await mkdtemp('/private/tmp/g-native-'));
+  const f = await goalHostWorkFixture(t), parent = await realpath(await mkdtemp(join(tmpdir(), 'g-native-')));
   t.after(async () => {
     // New disposable fixture only, after original lifetime retirement. Unseal
     // directories before ONE removal; no rm retry or historical-root cleanup.

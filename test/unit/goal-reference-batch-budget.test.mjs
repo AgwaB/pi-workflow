@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { channel as diagnosticsChannel } from "node:diagnostics_channel";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -18,7 +18,7 @@ import {
 } from "../../.tmp/unit/workflow-goal-workspace-tools.js";
 
 async function fixture(t, observePage) {
-  const root = await mkdtemp(join(tmpdir(), "goal-reference-budget-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "goal-reference-budget-")));
   const origin = join(root, "origin");
   await mkdir(origin);
   const bytes = Buffer.alloc(53_310, 97);
