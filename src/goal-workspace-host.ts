@@ -26,13 +26,14 @@ import {
 	sep,
 } from "node:path";
 
-import { frozen, goalHash } from "./goal-json.js";
+import { arr, digest, frozen, goalHash, parse, unique } from "./goal-json.js";
 import {
 	initialGoalCandidate,
 	parseGoalWorkspaceBaseline,
 	parseGoalWorkspaceCandidate,
 	parseGoalReferenceManifest,
 	goalFileContentIdentity,
+	goalWorkspacePathCheck,
 	type GoalReferenceManifest,
 	type GoalWorkspacePath,
 	type GoalFileBytes,
@@ -72,7 +73,7 @@ interface PhysicalIdentity {
 interface FileObservation {
 	value: GoalFileValue | null;
 	mode: number | null;
-/** Private observed path/ancestor identities, never serialized permission. */
+	/** Private observed path/ancestor identities, never serialized permission. */
 	version?: string;
 }
 
@@ -115,6 +116,25 @@ export interface GoalWorkspaceWriteGuard {
 	assertLive(): void;
 }
 
+/** Separate original-host restriction, never an issuer of candidate-write authority.
+ * The future original runtime/factory must independently prove original admission,
+ * the candidate-write effect, settled original Core outcome and producer drain.
+ * This primitive supplies none of those authorities or production enablement.
+ */
+export interface GoalWorkspacePublicationGuard {
+	assertCurrent(): void | Promise<void>;
+	assertLive(): void;
+}
+
+/** Original-host copied bytes only. Never an actor read/launch capability. */
+export interface GoalWorkspaceExecutionInputs {
+	readonly candidateHash: string;
+	readonly files: readonly Readonly<{
+		path: string;
+		bytes: Buffer;
+		mode: number;
+	}>[];
+}
 /**
  * Nonserializable host-owned handle. Serialized paths, baselines, candidates,
  * and digests are evidence only and cannot reconstruct this authority.
@@ -122,10 +142,35 @@ export interface GoalWorkspaceWriteGuard {
 export interface GoalWorkspaceHostHandle {
 	readonly baseline: GoalWorkspaceBaseline;
 	readonly workspaceRoot: string | null;
-	readonly sourceCatalog: { readonly digest: string; readonly files: number; readonly bytes: number };
+	readonly sourceCatalog: {
+		readonly digest: string;
+		readonly files: number;
+		readonly bytes: number;
+	};
 	inspectCandidate(): Promise<GoalWorkspaceCandidate>;
 	/** Host-only metadata observation, like inspectCandidate; content reads still require a live actor. */
 	resolveReadableSource?(path: string): Promise<GoalWorkspacePath>;
+	/** Private host input capture after original producers drain; never installs a
+	 * live actor or reuses its retired write guard. P alone grants no reads. */
+	captureExecutionInputs?(
+		paths: readonly string[],
+		expectedCandidateHash: string,
+		maximumBytes: number,
+	): Promise<GoalWorkspaceExecutionInputs>;
+	/** Host-only, one bounded UTF-8 file per explicit whole-candidate/file CAS.
+	 * Uses a separate pinned original-host restriction, never the retired actor.
+	 * Busy operations/uploads deny without joining. Any failure permanently fences
+	 * publication on this handle (including an UNKNOWN post-write outcome).
+	 * Failed private staging/parent creation is retained, never rolled back.
+	 * This is not an atomic whole-apply primitive.
+	 */
+	publishExecutionOutput?(
+		path: string,
+		expectedCandidateHash: string,
+		expectedDigest: string,
+		content: string,
+		guard?: GoalWorkspacePublicationGuard,
+	): Promise<GoalWorkspaceCandidate>;
 	/** Observation only, with no serialized queue or authority-callback recursion. */
 	assertReferencesCurrent?(): Promise<void>;
 	readSourcePage(path: string, cursor?: string): Promise<GoalSourcePage>;
@@ -136,26 +181,43 @@ export interface GoalWorkspaceHostHandle {
 		expectedDigest: string,
 		content: string,
 	): Promise<GoalWorkspaceCandidate>;
-	beginCandidateReplacement(input: GoalCandidateReplacementBegin): Promise<GoalCandidateReplacementReceipt>;
-	appendCandidateReplacement(input: GoalCandidateReplacementAppend): Promise<GoalCandidateReplacementReceipt>;
-	commitCandidateReplacement(input: GoalCandidateReplacementCommit): Promise<GoalWorkspaceCandidate>;
+	beginCandidateReplacement(
+		input: GoalCandidateReplacementBegin,
+	): Promise<GoalCandidateReplacementReceipt>;
+	appendCandidateReplacement(
+		input: GoalCandidateReplacementAppend,
+	): Promise<GoalCandidateReplacementReceipt>;
+	commitCandidateReplacement(
+		input: GoalCandidateReplacementCommit,
+	): Promise<GoalWorkspaceCandidate>;
 	cleanup(): Promise<GoalWorkspaceCleanupResult>;
 }
 
 export interface GoalCandidateReplacementBegin {
-	readonly path: string; readonly expectedDigest: string; readonly attemptKey: string;
-	readonly operationId: string; readonly bytes: number; readonly sha256?: string;
+	readonly path: string;
+	readonly expectedDigest: string;
+	readonly attemptKey: string;
+	readonly operationId: string;
+	readonly bytes: number;
+	readonly sha256?: string;
 }
 export interface GoalCandidateReplacementAppend {
-	readonly path: string; readonly uploadId: string; readonly attemptKey: string;
-	readonly operationId: string; readonly offset: number; readonly hex: string;
+	readonly path: string;
+	readonly uploadId: string;
+	readonly attemptKey: string;
+	readonly operationId: string;
+	readonly offset: number;
+	readonly hex: string;
 }
 export interface GoalCandidateReplacementCommit {
-	readonly path: string; readonly uploadId: string; readonly attemptKey: string;
+	readonly path: string;
+	readonly uploadId: string;
+	readonly attemptKey: string;
 	readonly operationId: string;
 }
 export interface GoalCandidateReplacementReceipt {
-	readonly uploadId: string; readonly receivedBytes: number;
+	readonly uploadId: string;
+	readonly receivedBytes: number;
 }
 
 export interface GoalSourcePage {
@@ -179,7 +241,7 @@ interface PreparedConfiguration {
 	scope: string[];
 	referencePaths: string[];
 	protectedPaths: string[];
-referenceSnapshot?: {
+	referenceSnapshot?: {
 		manifest: GoalReferenceManifest;
 		observations: ProtectedObservation[];
 	};
@@ -206,25 +268,45 @@ interface MutationWorkspaceState {
  * capability is created. Cold inspection and pre-consent comparison must not
  * manufacture a workspace owner merely to observe an origin's current bytes. */
 export async function observeGoalWorkspaceOrigin(
-	request: Pick<GoalWorkspaceHostRequest, "originRoot" | "repository" | "scope" | "referencePaths"
-		| "protectedPaths" | "controlRoots">,
+	request: Pick<
+		GoalWorkspaceHostRequest,
+		| "originRoot"
+		| "repository"
+		| "scope"
+		| "referencePaths"
+		| "protectedPaths"
+		| "controlRoots"
+	>,
 ): Promise<GoalOriginObservation> {
 	if (process.platform === "win32" || NOFOLLOW === 0)
 		throw new Error("Goal workspace secure no-follow observation is unavailable");
 	const configuration = validateConfiguration({
-		...request, workspaceId: "origin-observation", mode: "read-only",
+		...request,
+		workspaceId: "origin-observation",
+		mode: "read-only",
 	});
-	const originRoot = await canonicalExistingDirectory(request.originRoot, "origin");
+	const originRoot = await canonicalExistingDirectory(
+		request.originRoot,
+		"origin",
+	);
 	const originIdentity = await directoryIdentity(originRoot);
-	const controlRoots = await Promise.all((request.controlRoots ?? []).map(root =>
-		canonicalExistingDirectory(root, "control root")));
-	for (const path of [...configuration.scope, ...configuration.referencePaths,
-		...configuration.protectedPaths]) {
+	const controlRoots = await Promise.all(
+		(request.controlRoots ?? []).map((root) =>
+			canonicalExistingDirectory(root, "control root"),
+		),
+	);
+	for (const path of [
+		...configuration.scope,
+		...configuration.referencePaths,
+		...configuration.protectedPaths,
+	]) {
 		const physical = resolve(originRoot, ...path.split("/"));
-		if (controlRoots.some(root => pathsOverlap(physical, root)))
+		if (controlRoots.some((root) => pathsOverlap(physical, root)))
 			throw new Error(`Goal manifest overlaps a host control root: ${path}`);
 	}
-	const protectedObservation = await observeProtectedPaths(originRoot, configuration.protectedPaths,
+	const protectedObservation = await observeProtectedPaths(
+		originRoot,
+		configuration.protectedPaths,
 	);
 	if (configuration.referencePaths.length)
 		configuration.referenceSnapshot = await observeReferences(
@@ -238,17 +320,34 @@ export async function observeGoalWorkspaceOrigin(
 		origin = git.observation;
 	} else {
 		await assertNotGitRoot(originRoot);
-		origin = await observeNonGitOrigin(originRoot, originIdentity, configuration.scope);
+		origin = await observeNonGitOrigin(
+			originRoot,
+			originIdentity,
+			configuration.scope,
+		);
 	}
-	await assertOriginUnchanged(originRoot, originIdentity, configuration, origin, git, protectedObservation);
-	return frozen(parseGoalWorkspaceBaseline({
-		schemaVersion: configuration.referenceSnapshot ? 2 : 1, workspaceId: configuration.workspaceId, mode: configuration.mode,
+	await assertOriginUnchanged(
+		originRoot,
+		originIdentity,
+		configuration,
+		origin,
+		git,
+		protectedObservation,
+	);
+	return frozen(
+		parseGoalWorkspaceBaseline({
+			schemaVersion: configuration.referenceSnapshot ? 2 : 1,
+			workspaceId: configuration.workspaceId,
+			mode: configuration.mode,
 			...(configuration.referenceSnapshot
 				? { referenceManifest: configuration.referenceSnapshot.manifest }
 				: {}),
-		scope: configuration.scope, protectedPaths: configuration.protectedPaths,
-		inputManifest: configuration.scope, origin,
-	}).origin);
+			scope: configuration.scope,
+			protectedPaths: configuration.protectedPaths,
+			inputManifest: configuration.scope,
+			origin,
+		}).origin,
+	);
 }
 
 /**
@@ -269,7 +368,9 @@ export async function prepareGoalWorkspaceHost(
 	let writeRevoked = false;
 	const assertWriteLive = (): void => {
 		if (!current || !live || writeRevoked)
-			throw new Error("Goal workspace candidate write guard unavailable or revoked");
+			throw new Error(
+				"Goal workspace candidate write guard unavailable or revoked",
+			);
 		try {
 			live();
 		} catch (error) {
@@ -279,7 +380,9 @@ export async function prepareGoalWorkspaceHost(
 	};
 	const assertWriteCurrent = async (): Promise<void> => {
 		if (!current || !live || writeRevoked)
-			throw new Error("Goal workspace candidate write guard unavailable or revoked");
+			throw new Error(
+				"Goal workspace candidate write guard unavailable or revoked",
+			);
 		try {
 			live();
 			await current();
@@ -316,23 +419,41 @@ export async function prepareGoalWorkspaceHost(
 	);
 	await assertPreparationCurrent();
 	const requestedArtifactRoot = resolve(request.artifactRoot);
-	const requestedWorkspaceRoot = request.workspaceRoot ? resolve(request.workspaceRoot) : null;
-	for (const path of [...configuration.scope, ...configuration.referencePaths,
-		...configuration.protectedPaths]) {
+	const requestedWorkspaceRoot = request.workspaceRoot
+		? resolve(request.workspaceRoot)
+		: null;
+	for (const path of [
+		...configuration.scope,
+		...configuration.referencePaths,
+		...configuration.protectedPaths,
+	]) {
 		const physical = resolve(originRoot, ...path.split("/"));
 		if (pathsOverlap(requestedArtifactRoot, physical))
 			throw new Error(`Goal artifact root overlaps an origin input: ${path}`);
 	}
-	if (requestedWorkspaceRoot && pathsOverlap(requestedArtifactRoot, requestedWorkspaceRoot))
+	if (
+		requestedWorkspaceRoot &&
+		pathsOverlap(requestedArtifactRoot, requestedWorkspaceRoot)
+	)
 		throw new Error("Goal artifact root overlaps the candidate workspace");
-	if (pathsOverlap(requestedArtifactRoot, originRoot) &&
+	if (
+		pathsOverlap(requestedArtifactRoot, originRoot) &&
 		!controlRoots.some((root) => {
 			const rel = relative(root, requestedArtifactRoot);
-			return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`));
-		}))
-		throw new Error("Goal artifact root inside origin requires a host control root");
-	for (const path of [...configuration.scope, ...configuration.referencePaths,
-		...configuration.protectedPaths]) {
+			return (
+				rel === "" ||
+				(!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`))
+			);
+		})
+	)
+		throw new Error(
+			"Goal artifact root inside origin requires a host control root",
+		);
+	for (const path of [
+		...configuration.scope,
+		...configuration.referencePaths,
+		...configuration.protectedPaths,
+	]) {
 		const physical = resolve(originRoot, ...path.split("/"));
 		if (controlRoots.some((root) => pathsOverlap(physical, root))) {
 			throw new Error(`Goal manifest overlaps a host control root: ${path}`);
@@ -342,7 +463,11 @@ export async function prepareGoalWorkspaceHost(
 		throw new Error(
 			"Goal references require a consent-bound manifest before capture",
 		);
-	const preparedArtifactRoot = await prepareArtifactRoot(request.artifactRoot, assertWriteCurrent, assertWriteLive);
+	const preparedArtifactRoot = await prepareArtifactRoot(
+		request.artifactRoot,
+		assertWriteCurrent,
+		assertWriteLive,
+	);
 	const artifactRoot = preparedArtifactRoot.identity.root;
 	const artifactIdentity = preparedArtifactRoot.identity;
 	assertArtifactCurrent = preparedArtifactRoot.assertCurrent;
@@ -351,7 +476,9 @@ export async function prepareGoalWorkspaceHost(
 	await assertPreparationCurrent();
 	await mkdir(join(artifactRoot, "uploads"), { mode: 0o700 });
 	await assertPreparationCurrent();
-	const uploadDirectoryIdentity = await directoryIdentity(join(artifactRoot, "uploads"));
+	const uploadDirectoryIdentity = await directoryIdentity(
+		join(artifactRoot, "uploads"),
+	);
 	await assertPreparationCurrent();
 
 	const protectedObservation = await observeProtectedPaths(
@@ -375,7 +502,12 @@ export async function prepareGoalWorkspaceHost(
 	let git: GitObservation | undefined;
 	let origin: GoalOriginObservation;
 	if (configuration.repository === "git") {
-		git = await observeGitOrigin(originRoot, originIdentity, configuration.scope, artifactRoot);
+		git = await observeGitOrigin(
+			originRoot,
+			originIdentity,
+			configuration.scope,
+			artifactRoot,
+		);
 		await assertPreparationCurrent();
 		origin = git.observation;
 	} else {
@@ -424,7 +556,8 @@ export async function prepareGoalWorkspaceHost(
 		await assertPreparationCurrent();
 	}
 	const committedArtifactRoot = await captureCommittedArtifactReadRoot(
-		artifactIdentity, "Goal source artifact root",
+		artifactIdentity,
+		"Goal source artifact root",
 	);
 	await assertPreparationCurrent();
 	const sourceArtifacts = new Map<string, GoalFileArtifact>();
@@ -466,21 +599,37 @@ export async function prepareGoalWorkspaceHost(
 				});
 	};
 	const sourceCatalog = Object.freeze({
-		digest: goalHash([...sourceArtifacts.entries()].sort(([left], [right]) => left.localeCompare(right))),
+		digest: goalHash(
+			[...sourceArtifacts.entries()].sort(([left], [right]) =>
+				left.localeCompare(right),
+			),
+		),
 		files: sourceArtifacts.size,
-		bytes: [...sourceArtifacts.values()].reduce((sum, value) => sum + value.bytes, 0),
+		bytes: [...sourceArtifacts.values()].reduce(
+			(sum, value) => sum + value.bytes,
+			0,
+		),
 	});
-	const materializeArtifact = async (value: GoalFileArtifact, target: FileHandle): Promise<void> => {
+	const materializeArtifact = async (
+		value: GoalFileArtifact,
+		target: FileHandle,
+	): Promise<void> => {
 		const retained = sourceArtifacts.get(value.locator);
 		if (retained !== value)
-			throw new Error("Goal materialization requires an original source catalog entry");
+			throw new Error(
+				"Goal materialization requires an original source catalog entry",
+			);
 		let offset = 0;
 		for (;;) {
 			await assertPreparationCurrent();
 			const page = await readCommittedArtifactPage({
-				path: join(artifactRoot, retained.locator), containmentRoot: committedArtifactRoot,
-				expectedSha256: retained.sha256, expectedLength: retained.bytes,
-				offset, maximumBytes: 4096, label: "Goal source materialization",
+				path: join(artifactRoot, retained.locator),
+				containmentRoot: committedArtifactRoot,
+				expectedSha256: retained.sha256,
+				expectedLength: retained.bytes,
+				offset,
+				maximumBytes: 4096,
+				label: "Goal source materialization",
 			});
 			await assertPreparationCurrent();
 			if (page.bytes.length === 0 && !page.eof)
@@ -488,7 +637,12 @@ export async function prepareGoalWorkspaceHost(
 			let written = 0;
 			while (written < page.bytes.length) {
 				await assertPreparationCurrent();
-				const result = await target.write(page.bytes, written, page.bytes.length - written, null);
+				const result = await target.write(
+					page.bytes,
+					written,
+					page.bytes.length - written,
+					null,
+				);
 				await assertPreparationCurrent();
 				if (result.bytesWritten <= 0)
 					throw new Error("Goal source materialization write failed to advance");
@@ -507,7 +661,10 @@ export async function prepareGoalWorkspaceHost(
 	if (configuration.mode === "mutation") {
 		if (!request.workspaceRoot)
 			throw new Error("Goal mutation requires a dedicated workspace root");
-		const root = await prepareAbsentWorkspacePath(request.workspaceRoot, assertWriteCurrent);
+		const root = await prepareAbsentWorkspacePath(
+			request.workspaceRoot,
+			assertWriteCurrent,
+		);
 		await assertWriteCurrent();
 		if (pathsOverlap(root, originRoot))
 			throw new Error("Goal workspace must be physically separate from origin");
@@ -612,20 +769,37 @@ export async function prepareGoalWorkspaceHost(
 		goalHash({ path, fingerprint: sourceFingerprint(value) });
 	for (const file of baseline.origin.files) {
 		for (const value of [file.head, file.index, file.worktree])
-			if (value?.kind === "artifact") candidateArtifacts.set(artifactKey(file.path, value), value);
+			if (value?.kind === "artifact")
+				candidateArtifacts.set(artifactKey(file.path, value), value);
 	}
-	const sourceCursors = new Map<string, {
-		path: string; locator: string; digest: string; offset: number;
-	}>();
-	const uploads = new Map<string, {
-		path: string; expectedDigest: string; attemptKey: string; operationId: string;
-		bytes: number; sha256: string | undefined; receivedBytes: number; file: string; mode: "0644" | "0755";
-		contentHash: Hash;
-		version: Stats;
-		chunks: Map<string, { fingerprint: string; receivedBytes: number }>;
-		failed: boolean;
-		committed?: { operationId: string; candidate: GoalWorkspaceCandidate };
-	}>();
+	const sourceCursors = new Map<
+		string,
+		{
+			path: string;
+			locator: string;
+			digest: string;
+			offset: number;
+		}
+	>();
+	const uploads = new Map<
+		string,
+		{
+			path: string;
+			expectedDigest: string;
+			attemptKey: string;
+			operationId: string;
+			bytes: number;
+			sha256: string | undefined;
+			receivedBytes: number;
+			file: string;
+			mode: "0644" | "0755";
+			contentHash: Hash;
+			version: Stats;
+			chunks: Map<string, { fingerprint: string; receivedBytes: number }>;
+			failed: boolean;
+			committed?: { operationId: string; candidate: GoalWorkspaceCandidate };
+		}
+	>();
 	const assertUploadStorage = async () => {
 		await assertPreparationCurrent();
 		await assertDirectoryIdentity(uploadDirectoryIdentity);
@@ -641,25 +815,55 @@ export async function prepareGoalWorkspaceHost(
 		const named = await lstat(upload.file);
 		const held = file ? await file.stat() : named;
 		for (const info of [named, held]) {
-			if (!info.isFile() || info.nlink !== 1 || (info.mode & 0o7777) !== 0o600 ||
-				info.dev !== upload.version.dev || info.ino !== upload.version.ino ||
+			if (
+				!info.isFile() ||
+				info.nlink !== 1 ||
+				(info.mode & 0o7777) !== 0o600 ||
+				info.dev !== upload.version.dev ||
+				info.ino !== upload.version.ino ||
 				info.size !== expectedBytes ||
-				(checkVersion && (info.mtimeMs !== upload.version.mtimeMs || info.ctimeMs !== upload.version.ctimeMs)))
-				throw new Error("Goal candidate upload physical identity or version changed");
+				(checkVersion &&
+					(info.mtimeMs !== upload.version.mtimeMs ||
+						info.ctimeMs !== upload.version.ctimeMs))
+			)
+				throw new Error(
+					"Goal candidate upload physical identity or version changed",
+				);
 		}
 		await assertUploadStorage();
 		return held;
 	};
 	let operationQueue = Promise.resolve();
+	let queuedOperations = 0;
+	let publishing = false;
+	let publicationGuard: GoalWorkspacePublicationGuard | undefined;
+	let publicationCurrent: (() => void | Promise<void>) | undefined;
+	let publicationLive: (() => void) | undefined;
+	let publicationFenced = false;
+	let publicationFailure: unknown;
+	const fencePublication = (error: unknown): void => {
+		if (!publicationFenced) publicationFailure = error;
+		publicationFenced = true;
+	};
 	const enqueueSerialized = <T>(operation: () => Promise<T>): Promise<T> => {
+		if (publishing)
+			return Promise.reject(new Error("Goal host publication is in progress"));
+		queuedOperations++;
 		const result = operationQueue.then(operation, operation);
 		operationQueue = result.then(
-			() => undefined,
-			() => undefined,
+			() => {
+				queuedOperations--;
+			},
+			() => {
+				queuedOperations--;
+			},
 		);
 		return result;
 	};
-	const inspectCandidateNow = async (): Promise<GoalWorkspaceCandidate> => {
+	const inspectCandidateNow = async (
+		captureArtifacts = true,
+		publicationParentPath?: string,
+	): Promise<GoalWorkspaceCandidate> => {
 		if (cleaned) throw new Error("Goal workspace was already cleaned");
 		await assertReferenceArtifacts();
 		await assertOriginUnchanged(
@@ -689,31 +893,48 @@ export async function prepareGoalWorkspaceHost(
 			mutation.root,
 			baseline.scope,
 			Boolean(mutation.git),
+			publicationParentPath,
 		);
-		const files = await Promise.all(baseline.scope.map(async (path) => {
-			const observed = await observeManifestFile(mutation.root, path);
-			if (observed?.kind !== "artifact") return { path, value: observed };
-			let retained = candidateArtifacts.get(artifactKey(path, observed));
-			if (!retained) {
-				await assertWriteCurrent();
-				const captured = await observeManifestFile(
-					mutation.root, path, artifactRoot, `candidate-${randomUUID()}`,
-				);
-				await assertWriteCurrent();
-				if (captured?.kind !== "artifact" || sourceFingerprint(captured) !== sourceFingerprint(observed))
-					throw new Error("Goal candidate changed during artifact publication");
-				retained = captured;
-			}
-			// Metadata from a fresh observation cannot mint artifact authority.
-			// Reuse only an originally captured value and prove its complete bytes.
-			await readCommittedArtifactPage({
-				path: join(artifactRoot, retained.locator), containmentRoot: committedArtifactRoot,
-				expectedSha256: retained.sha256, expectedLength: retained.bytes,
-				offset: 0, maximumBytes: 1, label: `Goal candidate artifact ${path}`,
-			});
-			candidateArtifacts.set(artifactKey(path, retained), retained);
-			return { path, value: retained };
-		}));
+		const files = await Promise.all(
+			baseline.scope.map(async (path) => {
+				const observed = await observeManifestFile(mutation.root, path);
+				if (observed?.kind !== "artifact") return { path, value: observed };
+				let retained = candidateArtifacts.get(artifactKey(path, observed));
+				if (!retained) {
+					if (!captureArtifacts)
+						throw new Error(
+							"Goal host publication requires previously captured candidate artifacts",
+						);
+					await assertWriteCurrent();
+					const captured = await observeManifestFile(
+						mutation.root,
+						path,
+						artifactRoot,
+						`candidate-${randomUUID()}`,
+					);
+					await assertWriteCurrent();
+					if (
+						captured?.kind !== "artifact" ||
+						sourceFingerprint(captured) !== sourceFingerprint(observed)
+					)
+						throw new Error("Goal candidate changed during artifact publication");
+					retained = captured;
+				}
+				// Metadata from a fresh observation cannot mint artifact authority.
+				// Reuse only an originally captured value and prove its complete bytes.
+				await readCommittedArtifactPage({
+					path: join(artifactRoot, retained.locator),
+					containmentRoot: committedArtifactRoot,
+					expectedSha256: retained.sha256,
+					expectedLength: retained.bytes,
+					offset: 0,
+					maximumBytes: 1,
+					label: `Goal candidate artifact ${path}`,
+				});
+				candidateArtifacts.set(artifactKey(path, retained), retained);
+				return { path, value: retained };
+			}),
+		);
 		for (const { value } of files)
 			if (value?.kind === "artifact") sourceArtifacts.set(value.locator, value);
 		await assertDirectoryIdentity(mutation.identity);
@@ -770,12 +991,279 @@ export async function prepareGoalWorkspaceHost(
 			// retires, before a new verifier owns the actual page-read lease.
 			return enqueueSerialized(() => resolveReadableSourceNow(path));
 		},
+		async captureExecutionInputs(
+			inputPaths: readonly string[],
+			expectedCandidateHash: string,
+			maximumBytes: number,
+		): Promise<GoalWorkspaceExecutionInputs> {
+			assertLiveHandle(handle);
+			const paths = parse<string[]>(
+				inputPaths,
+				arr(goalWorkspacePathCheck, 1, 1024),
+			);
+			unique(paths);
+			digest(expectedCandidateHash);
+			if (
+				!Number.isSafeInteger(maximumBytes) ||
+				maximumBytes < 1 ||
+				maximumBytes > 512 * 1024 * 1024
+			)
+				throw new Error("Goal host execution input byte ceiling invalid");
+			for (const path of paths)
+				if (
+					!baseline.scope.includes(path) &&
+					!configuration.referencePaths.includes(path)
+				)
+					throw new Error("Goal host execution input outside exact W/R manifest");
+			return enqueueSerialized(async () => {
+				const before = await inspectCandidateNow();
+				if (goalHash(before) !== expectedCandidateHash)
+					throw new Error("Goal host execution candidate commitment changed");
+				const selected = paths.map((path) => {
+					const writable = baseline.scope.includes(path);
+					const value = writable
+						? before.files.find((file) => file.path === path)?.value
+						: referenceSources.get(path);
+					if (!value)
+						throw new Error("Goal host execution requires present input files");
+					const mode = writable
+						? Number.parseInt(value.mode, 8)
+						: baseline.referenceManifest?.files.find((file) => file.path === path)
+								?.mode;
+					if (mode === undefined)
+						throw new Error("Goal host execution original input mode unavailable");
+					return { path, value, mode };
+				});
+				const total = selected.reduce(
+					(sum, { value }) =>
+						sum + (value.kind === "file" ? value.hex.length / 2 : value.bytes),
+					0,
+				);
+				if (!Number.isSafeInteger(total) || total > maximumBytes)
+					throw new Error(
+						"Goal host execution exact input census exceeds byte ceiling",
+					);
+				const files: Array<
+					Readonly<{ path: string; bytes: Buffer; mode: number }>
+				> = [];
+				for (const { path, value, mode } of selected) {
+					let bytes: Buffer;
+					if (value.kind === "file") bytes = Buffer.from(value.hex, "hex");
+					else {
+						const retained = sourceArtifacts.get(value.locator);
+						if (!retained || sourceFingerprint(retained) !== sourceFingerprint(value))
+							throw new Error("Goal host execution original artifact unavailable");
+						const page = await readCommittedArtifactPage({
+							path: join(artifactRoot, retained.locator),
+							containmentRoot: committedArtifactRoot,
+							expectedSha256: retained.sha256,
+							expectedLength: retained.bytes,
+							offset: 0,
+							maximumBytes: Math.max(1, retained.bytes),
+							label: "Goal host execution input",
+						});
+						if (!page.eof || page.bytes.length !== retained.bytes)
+							throw new Error("Goal host execution input incomplete");
+						bytes = page.bytes;
+					}
+					files.push(Object.freeze({ path, bytes, mode }));
+				}
+				// No callback or actor lease is resurrected by this host read. Verify
+				// the whole original candidate/reference observation after all bytes.
+				if (goalHash(await inspectCandidateNow()) !== expectedCandidateHash)
+					throw new Error("Goal host execution source changed during capture");
+				assertLiveHandle(handle);
+				return Object.freeze({
+					candidateHash: expectedCandidateHash,
+					files: Object.freeze(files),
+				});
+			});
+		},
+		async publishExecutionOutput(
+			path: string,
+			expectedCandidateHash: string,
+			expectedDigest: string,
+			content: string,
+			guard?: GoalWorkspacePublicationGuard,
+		): Promise<GoalWorkspaceCandidate> {
+			assertLiveHandle(handle);
+			if (publishing) {
+				const error = new Error("Goal host concurrent publication refused");
+				fencePublication(error);
+				throw error;
+			}
+			publishing = true;
+			const live = (): void => {
+				if (publicationFenced)
+					throw new Error("Goal host publication permanently fenced", {
+						cause: publicationFailure,
+					});
+				if (!publicationCurrent || !publicationLive || cleaned)
+					throw new Error(
+						"Goal host publication guard unavailable or workspace cleaned",
+					);
+				try {
+					publicationLive();
+				} catch (error) {
+					fencePublication(error);
+					throw error;
+				}
+			};
+			const current = async (): Promise<void> => {
+				live();
+				await publicationCurrent!();
+				live();
+				await assertArtifactCurrent!();
+				live();
+				await assertDirectoryIdentity(uploadDirectoryIdentity);
+				live();
+				await handle.assertReferencesCurrent!();
+				live();
+				await assertDirectoryIdentity(mutation!.identity);
+				live();
+				// W metadata normalizes permissions. Do not silently lose original
+				// special mode bits or accept a mode reconstructed from output JSON.
+				const original = await lstatOptional(
+					resolve(originRoot, ...path.split("/")),
+				);
+				live();
+				const originalValue = baseline.origin.files.find(
+					(file) => file.path === path,
+				)!.worktree;
+				if (
+					originalValue &&
+					(!original ||
+						(original.mode & 0o7777) !== Number.parseInt(originalValue.mode, 8))
+				)
+					throw new Error(
+						"Goal host publication original mode changed or unsupported",
+					);
+			};
+			try {
+				if (publicationFenced) live();
+				if (
+					queuedOperations ||
+					[...uploads.values()].some((upload) => !upload.committed)
+				)
+					throw new Error(
+						"Goal host publication refuses pending operation or unfinished upload",
+					);
+				if (!mutation || baseline.mode !== "mutation")
+					throw new Error("Goal host publication requires mutation mode");
+				goalWorkspacePathCheck(path);
+				digest(expectedCandidateHash);
+				digest(expectedDigest);
+				if (
+					!baseline.scope.includes(path) ||
+					configuration.referencePaths.includes(path) ||
+					configuration.protectedPaths.includes(path)
+				)
+					throw new Error(
+						"Goal host publication requires exact original W scope, never R/P-only",
+					);
+				if (typeof content !== "string" || content.length > MAX_FILE_BYTES)
+					throw new Error(
+						"Goal host publication content exceeds the bounded UTF-8 file limit",
+					);
+				const bytes = Buffer.from(content, "utf8");
+				if (bytes.length > MAX_FILE_BYTES || bytes.toString("utf8") !== content)
+					throw new Error(
+						"Goal host publication content is not exact bounded UTF-8",
+					);
+				if (
+					!guard ||
+					guard === writeGuard ||
+					typeof guard.assertCurrent !== "function" ||
+					typeof guard.assertLive !== "function"
+				)
+					throw new Error(
+						"Goal host publication requires a separate original-host restriction guard",
+					);
+				if (publicationGuard && publicationGuard !== guard)
+					throw new Error(
+						"Goal host publication original restriction guard changed",
+					);
+				if (!publicationGuard) {
+					publicationGuard = guard;
+					publicationCurrent = guard.assertCurrent.bind(guard);
+					publicationLive = guard.assertLive.bind(guard);
+				}
+				await current();
+				const before = await inspectCandidateNow(false);
+				live();
+				const file = before.files.find((file) => file.path === path)!;
+				if (
+					goalHash(before) !== expectedCandidateHash ||
+					goalHash(file.value) !== expectedDigest
+				)
+					throw new Error(
+						"Goal host publication candidate or file commitment changed",
+					);
+				const original = baseline.origin.files.find(
+					(file) => file.path === path,
+				)!.worktree;
+				const mode = original?.mode ?? "0644";
+				if (file.value && file.value.mode !== mode)
+					throw new Error(
+						"Goal host publication target mode differs from original mode",
+					);
+				const value: GoalFileBytes = {
+					kind: "file",
+					links: 1,
+					mode,
+					hex: bytes.toString("hex"),
+				};
+				const expectedAfter = parseGoalWorkspaceCandidate({
+					...before,
+					files: before.files.map((file) =>
+						file.path === path ? { path, value } : file,
+					),
+				});
+				await publishExecutionFile(
+					mutation.root,
+					path,
+					file.value,
+					bytes,
+					mode,
+					artifactRoot,
+					current,
+					live,
+					async () => {
+						const candidate = await inspectCandidateNow(false, path);
+						live();
+						if (goalHash(candidate) !== expectedCandidateHash)
+							throw new Error(
+								"Goal host publication candidate changed at publication seam",
+							);
+					},
+				);
+				await current();
+				const after = await inspectCandidateNow(false);
+				live();
+				if (goalHash(after) !== goalHash(expectedAfter))
+					throw new Error(
+						"Goal host publication result differs from exact candidate commitment",
+					);
+				live();
+				return after;
+			} catch (error) {
+				fencePublication(error);
+				throw error;
+			} finally {
+				publishing = false;
+			}
+		},
 		async readSourcePage(path: string, cursor?: string): Promise<GoalSourcePage> {
 			assertLiveHandle(handle);
 			assertWriteLive();
-			return enqueueSerialized(() => readSourcePageNow(path, cursor, assertWriteCurrent, assertWriteLive));
+			return enqueueSerialized(() =>
+				readSourcePageNow(path, cursor, assertWriteCurrent, assertWriteLive),
+			);
 		},
-		async readReferencePage(path: string, cursor?: string): Promise<GoalSourcePage> {
+		async readReferencePage(
+			path: string,
+			cursor?: string,
+		): Promise<GoalSourcePage> {
 			assertLiveHandle(handle);
 			if (!configuration.referencePaths.includes(path))
 				throw new Error("Goal host reference path outside admitted scope");
@@ -807,7 +1295,9 @@ export async function prepareGoalWorkspaceHost(
 				const current = before.files.find((file) => file.path === path);
 				if (current === undefined || goalHash(current.value) !== expectedDigest)
 					throw new Error("Goal workspace resource digest changed");
-				const baselineFile = baseline.origin.files.find((file) => file.path === path);
+				const baselineFile = baseline.origin.files.find(
+					(file) => file.path === path,
+				);
 				const mode = current.value?.mode ?? baselineFile?.worktree?.mode ?? "0644";
 				await writeCandidateValue(
 					mutation.root,
@@ -826,44 +1316,88 @@ export async function prepareGoalWorkspaceHost(
 		async beginCandidateReplacement(input: GoalCandidateReplacementBegin) {
 			assertLiveHandle(handle);
 			return enqueueSerialized(async () => {
-				if (mutation === null) throw new Error("Goal read-only workspace rejects writes");
+				if (mutation === null)
+					throw new Error("Goal read-only workspace rejects writes");
 				await assertWriteCurrent();
-				if (!baseline.scope.includes(input.path) || !/^[a-f0-9]{64}$/.test(input.expectedDigest) ||
+				if (
+					!baseline.scope.includes(input.path) ||
+					!/^[a-f0-9]{64}$/.test(input.expectedDigest) ||
 					(input.sha256 !== undefined && !/^[a-f0-9]{64}$/.test(input.sha256)) ||
-					!Number.isSafeInteger(input.bytes) || input.bytes < 0 ||
-					!input.attemptKey || !input.operationId)
+					!Number.isSafeInteger(input.bytes) ||
+					input.bytes < 0 ||
+					!input.attemptKey ||
+					!input.operationId
+				)
 					throw new Error("Goal candidate replacement request is invalid");
 				for (const [uploadId, existing] of uploads) {
-					if (existing.attemptKey === input.attemptKey && existing.operationId === input.operationId) {
-						if (existing.path !== input.path || existing.expectedDigest !== input.expectedDigest ||
-							existing.bytes !== input.bytes || existing.sha256 !== input.sha256)
+					if (
+						existing.attemptKey === input.attemptKey &&
+						existing.operationId === input.operationId
+					) {
+						if (
+							existing.path !== input.path ||
+							existing.expectedDigest !== input.expectedDigest ||
+							existing.bytes !== input.bytes ||
+							existing.sha256 !== input.sha256
+						)
 							throw new Error("Goal candidate replacement operation changed");
-						if (existing.failed) throw new Error("Goal candidate replacement retains an uncertain outcome");
+						if (existing.failed)
+							throw new Error(
+								"Goal candidate replacement retains an uncertain outcome",
+							);
 						return { uploadId, receivedBytes: 0 };
 					}
 				}
 				const candidate = await inspectCandidateNow();
-				const current = candidate.files.find(file => file.path === input.path)?.value;
+				const current = candidate.files.find(
+					(file) => file.path === input.path,
+				)?.value;
 				if (current === undefined || goalHash(current) !== input.expectedDigest)
 					throw new Error("Goal workspace resource digest changed");
 				const uploadId = randomUUID();
 				const file = join(artifactRoot, "uploads", uploadId);
-				const mode = current?.mode ?? baseline.origin.files.find(file => file.path === input.path)?.worktree?.mode ?? "0644";
+				const mode =
+					current?.mode ??
+					baseline.origin.files.find((file) => file.path === input.path)?.worktree
+						?.mode ??
+					"0644";
 				await assertUploadStorage();
-				const created = await open(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NOFOLLOW, 0o600);
+				const created = await open(
+					file,
+					constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NOFOLLOW,
+					0o600,
+				);
 				let version: Stats;
 				try {
 					version = await created.stat();
 					await assertUploadStorage();
 					const named = await lstat(file);
-					if (named.dev !== version.dev || named.ino !== version.ino || !version.isFile() ||
-						version.nlink !== 1 || version.size !== 0 || (version.mode & 0o7777) !== 0o600)
+					if (
+						named.dev !== version.dev ||
+						named.ino !== version.ino ||
+						!version.isFile() ||
+						version.nlink !== 1 ||
+						version.size !== 0 ||
+						(version.mode & 0o7777) !== 0o600
+					)
 						throw new Error("Goal candidate upload creation identity changed");
-				} finally { await created.close(); }
+				} finally {
+					await created.close();
+				}
 				uploads.set(uploadId, {
-					path: input.path, expectedDigest: input.expectedDigest, attemptKey: input.attemptKey,
-					operationId: input.operationId, bytes: input.bytes, sha256: input.sha256,
-					receivedBytes: 0, file, mode, version, chunks: new Map(), contentHash: createHash("sha256"), failed: false,
+					path: input.path,
+					expectedDigest: input.expectedDigest,
+					attemptKey: input.attemptKey,
+					operationId: input.operationId,
+					bytes: input.bytes,
+					sha256: input.sha256,
+					receivedBytes: 0,
+					file,
+					mode,
+					version,
+					chunks: new Map(),
+					contentHash: createHash("sha256"),
+					failed: false,
 				});
 				await assertUploadFile(uploads.get(uploadId)!);
 				await assertWriteCurrent();
@@ -874,15 +1408,27 @@ export async function prepareGoalWorkspaceHost(
 			assertLiveHandle(handle);
 			return enqueueSerialized(async () => {
 				const upload = uploads.get(input.uploadId);
-				if (!upload || upload.path !== input.path || upload.attemptKey !== input.attemptKey)
+				if (
+					!upload ||
+					upload.path !== input.path ||
+					upload.attemptKey !== input.attemptKey
+				)
 					throw new Error("Goal candidate replacement upload is foreign or stale");
 				await assertWriteCurrent();
-				if (upload.failed) throw new Error("Goal candidate replacement retains an uncertain outcome");
-				if (typeof input.operationId !== "string" || !input.operationId.length ||
-					input.operationId.length > 256 || input.operationId === upload.operationId ||
-					!Number.isSafeInteger(input.offset) || input.offset < 0 || typeof input.hex !== "string" ||
-					!input.hex.length || input.hex.length > MAX_FILE_BYTES * 2 ||
-					! /^(?:[a-f0-9]{2})+$/.test(input.hex))
+				if (upload.failed)
+					throw new Error("Goal candidate replacement retains an uncertain outcome");
+				if (
+					typeof input.operationId !== "string" ||
+					!input.operationId.length ||
+					input.operationId.length > 256 ||
+					input.operationId === upload.operationId ||
+					!Number.isSafeInteger(input.offset) ||
+					input.offset < 0 ||
+					typeof input.hex !== "string" ||
+					!input.hex.length ||
+					input.hex.length > MAX_FILE_BYTES * 2 ||
+					!/^(?:[a-f0-9]{2})+$/.test(input.hex)
+				)
 					throw new Error("Goal candidate replacement chunk is invalid");
 				const fingerprint = goalHash(input);
 				const previous = upload.chunks.get(input.operationId);
@@ -891,33 +1437,61 @@ export async function prepareGoalWorkspaceHost(
 						throw new Error("Goal candidate replacement chunk replay changed");
 					return { uploadId: input.uploadId, receivedBytes: previous.receivedBytes };
 				}
-				if (upload.committed) throw new Error("Goal candidate replacement is already committed");
+				if (upload.committed)
+					throw new Error("Goal candidate replacement is already committed");
 				const bytes = Buffer.from(input.hex, "hex");
 				if (input.offset !== upload.receivedBytes)
 					throw new Error("Goal candidate replacement chunk is out of order");
-				if (bytes.length > MAX_FILE_BYTES || upload.receivedBytes + bytes.length > upload.bytes)
+				if (
+					bytes.length > MAX_FILE_BYTES ||
+					upload.receivedBytes + bytes.length > upload.bytes
+				)
 					throw new Error("Goal candidate replacement chunk exceeds its commitment");
 				await assertWriteCurrent();
 				try {
 					await assertUploadFile(upload);
-					const file = await open(upload.file, constants.O_WRONLY | constants.O_APPEND | NOFOLLOW);
+					const file = await open(
+						upload.file,
+						constants.O_WRONLY | constants.O_APPEND | NOFOLLOW,
+					);
 					try {
 						await assertUploadFile(upload, file);
 						let written = 0;
 						while (written < bytes.length) {
-							await assertUploadFile(upload, file, upload.receivedBytes + written, written === 0);
+							await assertUploadFile(
+								upload,
+								file,
+								upload.receivedBytes + written,
+								written === 0,
+							);
 							const result = await file.write(bytes, written, bytes.length - written);
-							if (!result.bytesWritten) throw new Error("Goal replacement chunk write made no progress");
+							if (!result.bytesWritten)
+								throw new Error("Goal replacement chunk write made no progress");
 							written += result.bytesWritten;
-							await assertUploadFile(upload, file, upload.receivedBytes + written, false);
+							await assertUploadFile(
+								upload,
+								file,
+								upload.receivedBytes + written,
+								false,
+							);
 						}
 						await file.sync();
-						upload.version = await assertUploadFile(upload, file, upload.receivedBytes + written, false);
-					} finally { await file.close(); }
+						upload.version = await assertUploadFile(
+							upload,
+							file,
+							upload.receivedBytes + written,
+							false,
+						);
+					} finally {
+						await file.close();
+					}
 					upload.contentHash.update(bytes);
 					upload.receivedBytes += bytes.length;
 					await assertWriteCurrent();
-					upload.chunks.set(input.operationId, { fingerprint, receivedBytes: upload.receivedBytes });
+					upload.chunks.set(input.operationId, {
+						fingerprint,
+						receivedBytes: upload.receivedBytes,
+					});
 				} catch (error) {
 					upload.failed = true;
 					throw error;
@@ -929,12 +1503,22 @@ export async function prepareGoalWorkspaceHost(
 			assertLiveHandle(handle);
 			return enqueueSerialized(async () => {
 				const upload = uploads.get(input.uploadId);
-				if (!upload || upload.path !== input.path || upload.attemptKey !== input.attemptKey)
+				if (
+					!upload ||
+					upload.path !== input.path ||
+					upload.attemptKey !== input.attemptKey
+				)
 					throw new Error("Goal candidate replacement upload is foreign or stale");
 				await assertWriteCurrent();
-				if (upload.failed) throw new Error("Goal candidate replacement retains an uncertain outcome");
-				if (typeof input.operationId !== "string" || !input.operationId.length || input.operationId.length > 256 ||
-					input.operationId === upload.operationId || upload.chunks.has(input.operationId))
+				if (upload.failed)
+					throw new Error("Goal candidate replacement retains an uncertain outcome");
+				if (
+					typeof input.operationId !== "string" ||
+					!input.operationId.length ||
+					input.operationId.length > 256 ||
+					input.operationId === upload.operationId ||
+					upload.chunks.has(input.operationId)
+				)
 					throw new Error("Goal candidate replacement commit operation changed");
 				if (upload.committed) {
 					if (upload.committed.operationId !== input.operationId)
@@ -948,16 +1532,32 @@ export async function prepareGoalWorkspaceHost(
 				const stagedSha256 = await sha256File(upload.file);
 				await assertUploadFile(upload);
 				if (stagedSha256 !== upload.contentHash.copy().digest("hex"))
-					throw new Error("Goal candidate replacement bytes differ from admitted chunks");
+					throw new Error(
+						"Goal candidate replacement bytes differ from admitted chunks",
+					);
 				if (upload.sha256 !== undefined && stagedSha256 !== upload.sha256)
-					throw new Error("Goal candidate replacement digest differs from commitment");
+					throw new Error(
+						"Goal candidate replacement digest differs from commitment",
+					);
 				const before = await inspectCandidateNow();
-				const current = before.files.find(file => file.path === upload.path)?.value;
+				const current = before.files.find(
+					(file) => file.path === upload.path,
+				)?.value;
 				if (current === undefined || goalHash(current) !== upload.expectedDigest)
 					throw new Error("Goal workspace resource digest changed");
 				try {
-					await replaceCandidateFromUpload(mutation!.root, upload.path, upload.file, upload.bytes, stagedSha256, upload.mode,
-						async () => { await assertUploadFile(upload); }, assertWriteLive);
+					await replaceCandidateFromUpload(
+						mutation!.root,
+						upload.path,
+						upload.file,
+						upload.bytes,
+						stagedSha256,
+						upload.mode,
+						async () => {
+							await assertUploadFile(upload);
+						},
+						assertWriteLive,
+					);
 					await assertWriteCurrent();
 					const candidate = await inspectCandidateNow();
 					upload.committed = { operationId: input.operationId, candidate };
@@ -1026,38 +1626,73 @@ export async function prepareGoalWorkspaceHost(
 			});
 		},
 	});
-	async function readSourcePageNow(path: string, cursor?: string,
-		current?: () => Promise<void>, live?: () => void): Promise<GoalSourcePage> {
+	async function readSourcePageNow(
+		path: string,
+		cursor?: string,
+		current?: () => Promise<void>,
+		live?: () => void,
+	): Promise<GoalSourcePage> {
 		await current?.();
 		const source = (await resolveReadableSourceNow(path)).value;
 		await current?.();
-		if (source === undefined) throw new Error("Goal source candidate path unavailable");
+		if (source === undefined)
+			throw new Error("Goal source candidate path unavailable");
 		if (source === null) throw new Error("Goal source path is absent");
-		const artifact = source.kind === "artifact" ? source : inlineArtifact(path, source);
+		const artifact =
+			source.kind === "artifact" ? source : inlineArtifact(path, source);
 		const digest = sourceFingerprint(artifact);
-		const state = cursor === undefined
-			? { path, locator: artifact.locator, digest, offset: 0 }
-			: sourceCursors.get(cursor);
+		const state =
+			cursor === undefined
+				? { path, locator: artifact.locator, digest, offset: 0 }
+				: sourceCursors.get(cursor);
 		if (!state || state.path !== path || state.digest !== digest)
-			throw new Error("Goal source cursor is foreign, stale, or malformed");
+			throw new Error(
+				"Goal source cursor is foreign, stale, or malformed. Omit cursor on the first read of a path; afterwards pass only the exact nextCursor returned by the previous goal_candidate_read.",
+			);
 		if (source.kind === "file") {
 			const bytes = Buffer.from(source.hex, "hex");
 			live?.();
-			return sourcePage(path, artifact, bytes.subarray(state.offset, state.offset + 4096),
-				state.offset, sourceCursors, digest, state.offset + 4096 >= bytes.length);
+			return sourcePage(
+				path,
+				artifact,
+				bytes.subarray(state.offset, state.offset + 4096),
+				state.offset,
+				sourceCursors,
+				digest,
+				state.offset + 4096 >= bytes.length,
+			);
 		}
 		const retained = sourceArtifacts.get(state.locator);
 		if (!retained || sourceFingerprint(retained) !== sourceFingerprint(source))
 			throw new Error("Goal source catalog identity changed");
 		const page = await readCommittedArtifactPage({
-			path: join(artifactRoot, retained.locator), containmentRoot: committedArtifactRoot,
-			expectedSha256: retained.sha256, expectedLength: retained.bytes,
-			offset: state.offset, maximumBytes: 4096, label: `Goal source ${path}`,
+			path: join(artifactRoot, retained.locator),
+			containmentRoot: committedArtifactRoot,
+			expectedSha256: retained.sha256,
+			expectedLength: retained.bytes,
+			offset: state.offset,
+			maximumBytes: 4096,
+			label: `Goal source ${path}`,
 		});
 		await current?.();
-		await assertOriginUnchanged(originRoot, originIdentity, configuration, origin, git, protectedObservation);
+		await assertOriginUnchanged(
+			originRoot,
+			originIdentity,
+			configuration,
+			origin,
+			git,
+			protectedObservation,
+		);
 		await current?.();
-		return sourcePage(path, retained, page.bytes, state.offset, sourceCursors, digest, page.eof);
+		return sourcePage(
+			path,
+			retained,
+			page.bytes,
+			state.offset,
+			sourceCursors,
+			digest,
+			page.eof,
+		);
 	}
 	HANDLES.add(handle);
 	return handle;
@@ -1079,7 +1714,9 @@ export async function resolveGoalWorkspaceReadableSource(
 		handle.baseline.referenceManifest?.files.some((file) => file.path === path) ??
 		false;
 	if (handle.baseline.scope.includes(path)) {
-		const file = (await handle.inspectCandidate()).files.find(file => file.path === path);
+		const file = (await handle.inspectCandidate()).files.find(
+			(file) => file.path === path,
+		);
 		if (!file) throw new Error("Goal readable candidate unavailable");
 		return file;
 	}
@@ -1094,8 +1731,15 @@ function assertLiveHandle(value: GoalWorkspaceHostHandle): void {
 }
 
 function validateConfiguration(
-	request: Pick<GoalWorkspaceHostRequest, "scope" | "referencePaths"
-		| "protectedPaths" | "repository" | "workspaceId" | "mode">,
+	request: Pick<
+		GoalWorkspaceHostRequest,
+		| "scope"
+		| "referencePaths"
+		| "protectedPaths"
+		| "repository"
+		| "workspaceId"
+		| "mode"
+	>,
 ): PreparedConfiguration {
 	const scope = [...request.scope];
 	const referencePaths = [...(request.referencePaths ?? [])];
@@ -1157,9 +1801,14 @@ async function prepareArtifactRoot(
 	assertCurrent: () => Promise<void>;
 }> {
 	const root = resolve(input);
-	if (root !== input || !isAbsolute(root)) throw new Error("Goal artifact root must be canonical");
-	const parent = await canonicalExistingDirectory(dirname(root), "artifact parent");
-	if (parent !== dirname(root)) throw new Error("Goal artifact root must be physically canonical");
+	if (root !== input || !isAbsolute(root))
+		throw new Error("Goal artifact root must be canonical");
+	const parent = await canonicalExistingDirectory(
+		dirname(root),
+		"artifact parent",
+	);
+	if (parent !== dirname(root))
+		throw new Error("Goal artifact root must be physically canonical");
 	const parentIdentity = await directoryIdentity(parent);
 	await assertCurrent();
 	await assertDirectoryIdentity(parentIdentity);
@@ -1174,18 +1823,31 @@ async function prepareArtifactRoot(
 	await assertDirectoryIdentity(parentIdentity);
 	await assertCurrent();
 	const info = await lstat(root);
-	if (!info.isDirectory() || info.isSymbolicLink() || info.nlink !== 2 ||
-		info.uid !== process.getuid?.() || (info.mode & 0o022) !== 0)
+	if (
+		!info.isDirectory() ||
+		info.isSymbolicLink() ||
+		info.nlink !== 2 ||
+		info.uid !== process.getuid?.() ||
+		(info.mode & 0o022) !== 0
+	)
 		throw new Error("Goal artifact root is not exclusive private storage");
 	const identity: CommittedArtifactRootIdentity = Object.freeze({
-		root, dev: info.dev, ino: info.ino, uid: info.uid,
+		root,
+		dev: info.dev,
+		ino: info.ino,
+		uid: info.uid,
 	});
 	const assertPreparedCurrent = async (): Promise<void> => {
 		await assertDirectoryIdentity(parentIdentity);
 		const observed = await lstat(root);
-		if (!observed.isDirectory() || observed.isSymbolicLink() ||
-			observed.dev !== identity.dev || observed.ino !== identity.ino ||
-			observed.uid !== identity.uid || observed.mode !== info.mode)
+		if (
+			!observed.isDirectory() ||
+			observed.isSymbolicLink() ||
+			observed.dev !== identity.dev ||
+			observed.ino !== identity.ino ||
+			observed.uid !== identity.uid ||
+			observed.mode !== info.mode
+		)
 			throw new Error("Goal artifact root physical identity changed");
 		await assertDirectoryIdentity(parentIdentity);
 	};
@@ -1200,7 +1862,10 @@ function sourcePage(
 	artifact: GoalFileArtifact,
 	input: Buffer,
 	offset: number,
-	cursors: Map<string, { path: string; locator: string; digest: string; offset: number }>,
+	cursors: Map<
+		string,
+		{ path: string; locator: string; digest: string; offset: number }
+	>,
 	catalogDigest: string,
 	knownEof = false,
 ): GoalSourcePage {
@@ -1208,10 +1873,13 @@ function sourcePage(
 	let encoding: "utf8" | "base64" = "utf8";
 	let content: string;
 	try {
-		content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
-			.decode(bytes, { stream: !knownEof });
+		content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+			bytes,
+			{ stream: !knownEof },
+		);
 		bytes = bytes.subarray(0, Buffer.byteLength(content, "utf8"));
-		if (bytes.length === 0 && input.length > 0) throw new Error("Incomplete UTF-8 source page");
+		if (bytes.length === 0 && input.length > 0)
+			throw new Error("Incomplete UTF-8 source page");
 	} catch {
 		bytes = input;
 		encoding = "base64";
@@ -1220,32 +1888,60 @@ function sourcePage(
 	if (encoding === "utf8" && content.length <= 4096) {
 		let lines = content.split("\n").length - 1;
 		if (lines > 31) {
-			let end = 0, seen = 0;
+			let end = 0,
+				seen = 0;
 			for (let index = 0; index < bytes.length; index += 1) {
-				if (bytes[index] === 10 && ++seen === 32) { end = index + 1; break; }
+				if (bytes[index] === 10 && ++seen === 32) {
+					end = index + 1;
+					break;
+				}
 			}
-			if (end > 0) { bytes = bytes.subarray(0, end); content = bytes.toString("utf8"); lines = 32; }
+			if (end > 0) {
+				bytes = bytes.subarray(0, end);
+				content = bytes.toString("utf8");
+				lines = 32;
+			}
 		}
 	} else if (encoding === "utf8") {
-		encoding = "base64"; content = bytes.toString("base64");
+		encoding = "base64";
+		content = bytes.toString("base64");
 		if (content.length > 8192) {
 			bytes = bytes.subarray(0, Math.floor(8192 / 4) * 3);
 			content = bytes.toString("base64");
 		}
 	}
-	if (bytes.length === 0 && offset < artifact.bytes) throw new Error("Goal source page made no progress");
+	if (bytes.length === 0 && offset < artifact.bytes)
+		throw new Error("Goal source page made no progress");
 	const nextOffset = offset + bytes.length;
 	const eof = knownEof && nextOffset === artifact.bytes;
-	const cursor = eof ? null : goalHash({ catalogDigest, path, locator: artifact.locator, sha256: artifact.sha256, bytes: artifact.bytes, offset: nextOffset });
-	if (cursor) cursors.set(cursor, {
-		path, locator: artifact.locator, digest: sourceFingerprint(artifact), offset: nextOffset,
-	});
+	const cursor = eof
+		? null
+		: goalHash({
+				catalogDigest,
+				path,
+				locator: artifact.locator,
+				sha256: artifact.sha256,
+				bytes: artifact.bytes,
+				offset: nextOffset,
+			});
+	if (cursor)
+		cursors.set(cursor, {
+			path,
+			locator: artifact.locator,
+			digest: sourceFingerprint(artifact),
+			offset: nextOffset,
+		});
 	return Object.freeze({
-		status: "ok", path, artifact,
+		status: "ok",
+		path,
+		artifact,
 		page: Object.freeze({
-			encoding, content, returnedBytes: bytes.length,
+			encoding,
+			content,
+			returnedBytes: bytes.length,
 			returnedLines: byteLines(bytes),
-			nextCursor: cursor, eof,
+			nextCursor: cursor,
+			eof,
 		}),
 	});
 }
@@ -1266,8 +1962,12 @@ function inlineArtifact(path: string, value: GoalFileBytes): GoalFileArtifact {
 function sourceFingerprint(value: GoalFileValue): string {
 	if (value.kind === "file") return goalHash(value);
 	return goalHash({
-		kind: value.kind, links: value.links, mode: value.mode, sha256: value.sha256,
-		bytes: value.bytes, lines: value.lines,
+		kind: value.kind,
+		links: value.links,
+		mode: value.mode,
+		sha256: value.sha256,
+		bytes: value.bytes,
+		lines: value.lines,
 	});
 }
 
@@ -1300,16 +2000,39 @@ async function observeGitOrigin(
 	const index = await inspectGitIndex(originRoot);
 	const pathspecs = scope.map((path) => `:(literal)${path}`);
 	const [headEntries, indexEntries] = await Promise.all([
-		gitManifestEntries(originRoot, ["ls-tree", "-z", headOid, "--", ...pathspecs], scope),
-		gitManifestEntries(originRoot, ["ls-files", "--stage", "-z", "--", ...pathspecs], scope),
+		gitManifestEntries(
+			originRoot,
+			["ls-tree", "-z", headOid, "--", ...pathspecs],
+			scope,
+		),
+		gitManifestEntries(
+			originRoot,
+			["ls-files", "--stage", "-z", "--", ...pathspecs],
+			scope,
+		),
 	]);
 	const files = [];
 	for (const path of scope) {
 		files.push({
 			path,
-			head: await readGitHeadFile(originRoot, path, headEntries.get(path)!, artifactRoot),
-			index: await readGitIndexFile(originRoot, path, indexEntries.get(path)!, artifactRoot),
-			worktree: await observeManifestFile(originRoot, path, artifactRoot, "worktree"),
+			head: await readGitHeadFile(
+				originRoot,
+				path,
+				headEntries.get(path)!,
+				artifactRoot,
+			),
+			index: await readGitIndexFile(
+				originRoot,
+				path,
+				indexEntries.get(path)!,
+				artifactRoot,
+			),
+			worktree: await observeManifestFile(
+				originRoot,
+				path,
+				artifactRoot,
+				"worktree",
+			),
 		});
 	}
 	await assertDirectoryIdentity(originIdentity);
@@ -1339,7 +2062,12 @@ async function observeNonGitOrigin(
 			path,
 			head: null,
 			index: null,
-			worktree: await observeManifestFile(originRoot, path, artifactRoot, "worktree"),
+			worktree: await observeManifestFile(
+				originRoot,
+				path,
+				artifactRoot,
+				"worktree",
+			),
 		})),
 	);
 	await assertDirectoryIdentity(originIdentity);
@@ -1482,7 +2210,7 @@ async function observeProtectedPaths(
 		paths.map(async (path) => ({
 			path,
 			// Protected files are never materialized; preserve their actual permissions for drift checks.
-			...await observeFile(root, path, true),
+			...(await observeFile(root, path, true)),
 		})),
 	);
 }
@@ -1493,7 +2221,8 @@ async function observeManifestFile(
 	artifactRoot?: string,
 	version = "worktree",
 ): Promise<GoalFileValue | null> {
-	return (await observeFile(root, relativePath, false, artifactRoot, version)).value;
+	return (await observeFile(root, relativePath, false, artifactRoot, version))
+		.value;
 }
 
 async function observeFile(
@@ -1508,7 +2237,9 @@ async function observeFile(
 	let temporary: string | undefined;
 	let stagedIdentity: Stats | undefined;
 	let failure: unknown;
-	let stagingParent: { target: string; ancestors: OpenedPath["ancestors"] } | undefined;
+	let stagingParent:
+		| { target: string; ancestors: OpenedPath["ancestors"] }
+		| undefined;
 	try {
 		const before = await opened.file.stat();
 		if (!before.isFile() || before.nlink !== 1)
@@ -1520,16 +2251,24 @@ async function observeFile(
 		const hash = createHash("sha256");
 		const locator = `source/${goalHash({ relativePath, version })}`;
 		const published = artifactRoot ? join(artifactRoot, locator) : undefined;
-		stagingParent = artifactRoot ? await openParentWithPinnedAncestors(artifactRoot, locator) : undefined;
+		stagingParent = artifactRoot
+			? await openParentWithPinnedAncestors(artifactRoot, locator)
+			: undefined;
 		if (stagingParent && stagingParent.target !== published)
 			throw new Error("Goal artifact staging path escaped its private root");
 		temporary = published ? `${published}.stage-${randomUUID()}` : undefined;
 		const destination = temporary
-			? await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NOFOLLOW, 0o600)
+			? await open(
+					temporary,
+					constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NOFOLLOW,
+					0o600,
+				)
 			: undefined;
 		if (destination) stagedIdentity = await destination.stat();
 		const chunk = Buffer.allocUnsafe(64 * 1024);
-		let bytesRead = 0, newlines = 0, lastByte = -1;
+		let bytesRead = 0,
+			newlines = 0,
+			lastByte = -1;
 		try {
 			for (;;) {
 				const read = await opened.file.read(chunk, 0, chunk.length, bytesRead);
@@ -1542,7 +2281,12 @@ async function observeFile(
 				if (destination) {
 					let written = 0;
 					while (written < value.length) {
-						const result = await destination.write(value, written, value.length - written, null);
+						const result = await destination.write(
+							value,
+							written,
+							value.length - written,
+							null,
+						);
 						if (result.bytesWritten <= 0)
 							throw new Error("Goal artifact write made no progress");
 						written += result.bytesWritten;
@@ -1552,7 +2296,9 @@ async function observeFile(
 				bytesRead += read.bytesRead;
 			}
 			await destination?.sync();
-		} finally { await destination?.close(); }
+		} finally {
+			await destination?.close();
+		}
 		if (bytesRead !== before.size)
 			throw new Error(`Goal path changed during observation: ${relativePath}`);
 		const after = await opened.file.stat();
@@ -1566,16 +2312,26 @@ async function observeFile(
 		await revalidateAncestors(opened.ancestors);
 		if (temporary && published) {
 			const staged = await lstat(temporary);
-			if (!staged.isFile() || staged.isSymbolicLink() || staged.nlink !== 1 ||
-				staged.size !== bytesRead || (staged.mode & 0o777) !== 0o600)
+			if (
+				!staged.isFile() ||
+				staged.isSymbolicLink() ||
+				staged.nlink !== 1 ||
+				staged.size !== bytesRead ||
+				(staged.mode & 0o777) !== 0o600
+			)
 				throw new Error("Goal artifact staging descriptor changed");
 			if (!sameIdentity(stagedIdentity!, staged))
 				throw new Error("Goal artifact staging descriptor changed");
-			if (bytesRead > MAX_FILE_BYTES|| version === "reference") {
-				if (await sha256File(temporary) !== hash.copy().digest("hex"))
+			if (bytesRead > MAX_FILE_BYTES || version === "reference") {
+				if ((await sha256File(temporary)) !== hash.copy().digest("hex"))
 					throw new Error("Goal artifact staging bytes changed");
 				await link(temporary, published);
-				await unlinkOwnedTemporary(temporary, staged, stagingParent!.ancestors, true);
+				await unlinkOwnedTemporary(
+					temporary,
+					staged,
+					stagingParent!.ancestors,
+					true,
+				);
 				temporary = undefined;
 			} else {
 				await unlinkOwnedTemporary(temporary, staged, stagingParent!.ancestors);
@@ -1598,17 +2354,28 @@ async function observeFile(
 						})),
 					})
 				: undefined;
-		if (bytesRead <= MAX_FILE_BYTES&& version !== "reference") return {
-			mode: before.mode & 0o7777,
-			value: { kind: "file", links: 1, mode: normalizedMode,
-				hex: Buffer.concat(chunks).toString("hex") },
-		};
+		if (bytesRead <= MAX_FILE_BYTES && version !== "reference")
+			return {
+				mode: before.mode & 0o7777,
+				value: {
+					kind: "file",
+					links: 1,
+					mode: normalizedMode,
+					hex: Buffer.concat(chunks).toString("hex"),
+				},
+			};
 		return {
 			mode: before.mode & 0o7777,
 			...(observedVersion ? { version: observedVersion } : {}),
-			value: { kind: "artifact", links: 1, mode: normalizedMode, locator,
-				sha256: hash.digest("hex"), bytes: bytesRead,
-				lines: bytesRead === 0 ? 0 : newlines + (lastByte === 10 ? 0 : 1) },
+			value: {
+				kind: "artifact",
+				links: 1,
+				mode: normalizedMode,
+				locator,
+				sha256: hash.digest("hex"),
+				bytes: bytesRead,
+				lines: bytesRead === 0 ? 0 : newlines + (lastByte === 10 ? 0 : 1),
+			},
 		};
 	} catch (error) {
 		failure = error;
@@ -1617,18 +2384,38 @@ async function observeFile(
 		const cleanups: unknown[] = [];
 		if (temporary && stagedIdentity) {
 			try {
-				await unlinkOwnedTemporary(temporary, stagedIdentity, stagingParent!.ancestors);
-			} catch (cleanup) { cleanups.push(cleanup); }
+				await unlinkOwnedTemporary(
+					temporary,
+					stagedIdentity,
+					stagingParent!.ancestors,
+				);
+			} catch (cleanup) {
+				cleanups.push(cleanup);
+			}
 		}
-		try { await opened.file.close(); } catch (cleanup) { cleanups.push(cleanup); }
-		try { await closeAncestors(opened.ancestors); } catch (cleanup) { cleanups.push(cleanup); }
+		try {
+			await opened.file.close();
+		} catch (cleanup) {
+			cleanups.push(cleanup);
+		}
+		try {
+			await closeAncestors(opened.ancestors);
+		} catch (cleanup) {
+			cleanups.push(cleanup);
+		}
 		if (stagingParent) {
-			try { await closeAncestors(stagingParent.ancestors); }
-			catch (cleanup) { cleanups.push(cleanup); }
+			try {
+				await closeAncestors(stagingParent.ancestors);
+			} catch (cleanup) {
+				cleanups.push(cleanup);
+			}
 		}
 		if (cleanups.length)
 			throw failure
-				? new AggregateError([failure, ...cleanups], "Goal artifact capture failed and cleanup failed")
+				? new AggregateError(
+						[failure, ...cleanups],
+						"Goal artifact capture failed and cleanup failed",
+					)
 				: new AggregateError(cleanups, "Goal artifact capture cleanup failed");
 	}
 }
@@ -1650,20 +2437,29 @@ async function openParentWithPinnedAncestors(
 	const ancestors: OpenedPath["ancestors"] = [];
 	let current = root;
 	try {
-		const rootHandle = await open(root, constants.O_RDONLY | DIRECTORY | NOFOLLOW);
+		const rootHandle = await open(
+			root,
+			constants.O_RDONLY | DIRECTORY | NOFOLLOW,
+		);
 		const rootStat = await rootHandle.stat();
 		ancestors.push({
-			handle: rootHandle, path: root,
+			handle: rootHandle,
+			path: root,
 			identity: { path: root, dev: rootStat.dev, ino: rootStat.ino },
 		});
 		const parts = relativePath.split("/");
 		for (const part of parts.slice(0, -1)) {
 			current = join(current, part);
-			const handle = await open(current, constants.O_RDONLY | DIRECTORY | NOFOLLOW);
+			const handle = await open(
+				current,
+				constants.O_RDONLY | DIRECTORY | NOFOLLOW,
+			);
 			const info = await handle.stat();
-			if (!info.isDirectory()) throw new Error(`Goal path ancestor is not a directory: ${relativePath}`);
+			if (!info.isDirectory())
+				throw new Error(`Goal path ancestor is not a directory: ${relativePath}`);
 			ancestors.push({
-				handle, path: current,
+				handle,
+				path: current,
 				identity: { path: current, dev: info.dev, ino: info.ino },
 			});
 		}
@@ -1693,28 +2489,36 @@ async function unlinkOwnedTemporary(
 ): Promise<void> {
 	await revalidateAncestors(ancestors);
 	const named = await lstatOptional(temporary);
-	if (!named || !sameIdentity(expected, named) || named.isSymbolicLink() ||
-		named.nlink !== expected.nlink + (linked ? 1 : 0))
+	if (
+		!named ||
+		!sameIdentity(expected, named) ||
+		named.isSymbolicLink() ||
+		named.nlink !== expected.nlink + (linked ? 1 : 0)
+	)
 		throw new Error("Goal temporary staging descriptor changed before cleanup");
 	await unlink(temporary);
 }
 
 /** Rename and link update ctime/nlink; retain the preimage's content version. */
 function sameMovedPreimage(expected: Stats, moved: Stats): boolean {
-	return sameIdentity(expected, moved) &&
+	return (
+		sameIdentity(expected, moved) &&
 		expected.size === moved.size &&
 		expected.mtimeMs === moved.mtimeMs &&
 		expected.mode === moved.mode &&
-		moved.nlink === 1;
+		moved.nlink === 1
+	);
 }
 
 /** A hard-link publication changes ctime and raises the shared link count to two. */
 function samePublishedLink(expected: Stats, observed: Stats): boolean {
-	return sameIdentity(expected, observed) &&
+	return (
+		sameIdentity(expected, observed) &&
 		expected.size === observed.size &&
 		expected.mtimeMs === observed.mtimeMs &&
 		expected.mode === observed.mode &&
-		observed.nlink === 2;
+		observed.nlink === 2
+	);
 }
 
 async function removeOwnedDisplaced(
@@ -1754,9 +2558,12 @@ async function restoreDisplacedTarget(
 			// deletion or replacement. The final link cannot overwrite a name.
 			preservedForeign = await open(displaced, constants.O_RDONLY | NOFOLLOW);
 			moved = await preservedForeign.stat();
-			if (!moved.isFile() || moved.nlink !== 1 ||
+			if (
+				!moved.isFile() ||
+				moved.nlink !== 1 ||
 				!sameStableStat(moved, named) ||
-				!sameStableStat(moved, await lstat(displaced)))
+				!sameStableStat(moved, await lstat(displaced))
+			)
 				throw new Error("displaced foreign descriptor changed");
 			await revalidateAncestors(ancestors);
 		}
@@ -1777,9 +2584,10 @@ async function restoreDisplacedTarget(
 		try {
 			await preservedForeign?.close();
 		} catch (error) {
-			throw new AggregateError([
-				...(restorationFailure ? [restorationFailure] : []), error,
-			], `Goal materialization recovery descriptor close failed; displaced bytes retained at ${displaced}`);
+			throw new AggregateError(
+				[...(restorationFailure ? [restorationFailure] : []), error],
+				`Goal materialization recovery descriptor close failed; displaced bytes retained at ${displaced}`,
+			);
 		}
 	}
 }
@@ -1888,10 +2696,17 @@ async function copyArtifactToFile(
 	try {
 		await assertCurrent();
 		const before = await input.stat();
-		if (!before.isFile() || before.nlink !== 1 || before.size !== expectedBytes ||
-			before.uid !== process.getuid?.() || (before.mode & 0o777) !== 0o600 ||
-			!sameStableStat(before, await lstat(source)))
-			throw new Error("Goal replacement source is not an exact private regular file");
+		if (
+			!before.isFile() ||
+			before.nlink !== 1 ||
+			before.size !== expectedBytes ||
+			before.uid !== process.getuid?.() ||
+			(before.mode & 0o777) !== 0o600 ||
+			!sameStableStat(before, await lstat(source))
+		)
+			throw new Error(
+				"Goal replacement source is not an exact private regular file",
+			);
 		const hash = createHash("sha256");
 		const chunk = Buffer.allocUnsafe(64 * 1024);
 		let offset = 0;
@@ -1906,7 +2721,12 @@ async function copyArtifactToFile(
 			let written = 0;
 			while (written < bytesRead) {
 				await assertCurrent();
-				const result = await target.write(chunk, written, bytesRead - written, null);
+				const result = await target.write(
+					chunk,
+					written,
+					bytesRead - written,
+					null,
+				);
 				await assertCurrent();
 				if (result.bytesWritten <= 0)
 					throw new Error("Goal replacement copy write failed to advance");
@@ -1915,10 +2735,17 @@ async function copyArtifactToFile(
 			offset += bytesRead;
 		}
 		if (offset !== expectedBytes || hash.digest("hex") !== expectedSha256)
-			throw new Error("Goal replacement source differs from admitted chunks during copy");
-		if (!sameStableStat(before, await input.stat()) ||
-			!sameStableStat(before, await lstat(source)) || await realpath(source) !== source)
-			throw new Error("Goal replacement source physical version changed during copy");
+			throw new Error(
+				"Goal replacement source differs from admitted chunks during copy",
+			);
+		if (
+			!sameStableStat(before, await input.stat()) ||
+			!sameStableStat(before, await lstat(source)) ||
+			(await realpath(source)) !== source
+		)
+			throw new Error(
+				"Goal replacement source physical version changed during copy",
+			);
 		await assertCurrent();
 	} finally {
 		await input.close();
@@ -1954,7 +2781,12 @@ async function replaceCandidateFromUpload(
 	assertWriteLive: () => void,
 ): Promise<void> {
 	const target = resolve(root, ...path.split("/"));
-	await ensureWorkspaceParent(root, dirname(target), assertWriteCurrent, assertWriteLive);
+	await ensureWorkspaceParent(
+		root,
+		dirname(target),
+		assertWriteCurrent,
+		assertWriteLive,
+	);
 	const parent = await openParentWithPinnedAncestors(root, path);
 	let opened: OpenedPath | null;
 	try {
@@ -1963,7 +2795,10 @@ async function replaceCandidateFromUpload(
 		await closeAncestors(parent.ancestors);
 		throw error;
 	}
-	const temporary = join(dirname(target), `.${basename(target)}.goal-${randomUUID()}`);
+	const temporary = join(
+		dirname(target),
+		`.${basename(target)}.goal-${randomUUID()}`,
+	);
 	let output: FileHandle | undefined;
 	let temporaryIdentity: Stats | undefined;
 	let failure: unknown;
@@ -1973,12 +2808,25 @@ async function replaceCandidateFromUpload(
 			throw new Error(`Goal candidate write target is unsafe: ${path}`);
 		await assertWriteCurrent();
 		assertWriteLive();
-		output = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NOFOLLOW, Number.parseInt(mode, 8));
+		output = await open(
+			temporary,
+			constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NOFOLLOW,
+			Number.parseInt(mode, 8),
+		);
 		temporaryIdentity = await output.stat();
-		await copyArtifactToFile(upload, output, expectedBytes, expectedSha256, assertWriteCurrent);
+		await copyArtifactToFile(
+			upload,
+			output,
+			expectedBytes,
+			expectedSha256,
+			assertWriteCurrent,
+		);
 		await output.sync();
 		temporaryIdentity = await output.stat();
-		if (!sameIdentity(temporaryIdentity, await lstat(temporary)) || temporaryIdentity.size !== expectedBytes)
+		if (
+			!sameIdentity(temporaryIdentity, await lstat(temporary)) ||
+			temporaryIdentity.size !== expectedBytes
+		)
 			throw new Error("Goal candidate replacement staging descriptor changed");
 		await output.close();
 		output = undefined;
@@ -1992,14 +2840,26 @@ async function replaceCandidateFromUpload(
 			await rename(temporary, target);
 		} else {
 			if (namedBefore)
-				throw new Error(`Goal candidate replacement target was concurrently created: ${path}`);
+				throw new Error(
+					`Goal candidate replacement target was concurrently created: ${path}`,
+				);
 			// link is an atomic no-overwrite publication for an exact null CAS.
 			await link(temporary, target);
-			await unlinkOwnedTemporary(temporary, temporaryIdentity, parent.ancestors, true);
+			await unlinkOwnedTemporary(
+				temporary,
+				temporaryIdentity,
+				parent.ancestors,
+				true,
+			);
 		}
 		await assertWriteCurrent();
 		const named = await lstat(target);
-		if (!named.isFile() || named.isSymbolicLink() || named.nlink !== 1 || named.size !== expectedBytes)
+		if (
+			!named.isFile() ||
+			named.isSymbolicLink() ||
+			named.nlink !== 1 ||
+			named.size !== expectedBytes
+		)
 			throw new Error(`Goal candidate replacement target changed: ${path}`);
 		await revalidateAncestors(parent.ancestors);
 	} catch (error) {
@@ -2008,22 +2868,44 @@ async function replaceCandidateFromUpload(
 	} finally {
 		const cleanups: unknown[] = [];
 		if (output) {
-			try { await output.close(); } catch (cleanup) { cleanups.push(cleanup); }
+			try {
+				await output.close();
+			} catch (cleanup) {
+				cleanups.push(cleanup);
+			}
 		}
 		if (temporaryIdentity) {
 			try {
 				const staged = await lstatOptional(temporary);
-				if (staged) await unlinkOwnedTemporary(temporary, temporaryIdentity, parent.ancestors);
-			} catch (cleanup) { cleanups.push(cleanup); }
+				if (staged)
+					await unlinkOwnedTemporary(temporary, temporaryIdentity, parent.ancestors);
+			} catch (cleanup) {
+				cleanups.push(cleanup);
+			}
 		}
 		if (opened) {
-			try { await opened.file.close(); } catch (cleanup) { cleanups.push(cleanup); }
-			try { await closeAncestors(opened.ancestors); } catch (cleanup) { cleanups.push(cleanup); }
+			try {
+				await opened.file.close();
+			} catch (cleanup) {
+				cleanups.push(cleanup);
+			}
+			try {
+				await closeAncestors(opened.ancestors);
+			} catch (cleanup) {
+				cleanups.push(cleanup);
+			}
 		}
-		try { await closeAncestors(parent.ancestors); } catch (cleanup) { cleanups.push(cleanup); }
+		try {
+			await closeAncestors(parent.ancestors);
+		} catch (cleanup) {
+			cleanups.push(cleanup);
+		}
 		if (cleanups.length)
 			throw failure
-				? new AggregateError([failure, ...cleanups], "Goal candidate replacement failed and cleanup failed")
+				? new AggregateError(
+						[failure, ...cleanups],
+						"Goal candidate replacement failed and cleanup failed",
+					)
 				: new AggregateError(cleanups, "Goal candidate replacement cleanup failed");
 	}
 }
@@ -2033,7 +2915,10 @@ async function materializeValues(
 	files: Array<{ path: string; value: GoalFileValue | null }>,
 	assertWriteCurrent: () => Promise<void>,
 	assertWriteLive: () => void,
-	materializeArtifact: (value: GoalFileArtifact, target: FileHandle) => Promise<void>,
+	materializeArtifact: (
+		value: GoalFileArtifact,
+		target: FileHandle,
+	) => Promise<void>,
 ): Promise<void> {
 	for (const { path, value } of files) {
 		await assertWriteCurrent();
@@ -2062,7 +2947,10 @@ async function materializeValues(
 						await closeAncestors(opened.ancestors);
 					} catch (cleanup) {
 						throw failure
-							? new AggregateError([failure, cleanup], "Goal materialization deletion and handle cleanup failed")
+							? new AggregateError(
+									[failure, cleanup],
+									"Goal materialization deletion and handle cleanup failed",
+								)
 							: cleanup;
 					}
 				}
@@ -2070,16 +2958,32 @@ async function materializeValues(
 			await assertWriteCurrent();
 			continue;
 		}
-		await ensureWorkspaceParent(root, dirname(target), assertWriteCurrent, assertWriteLive);
+		await ensureWorkspaceParent(
+			root,
+			dirname(target),
+			assertWriteCurrent,
+			assertWriteLive,
+		);
 		const parent = await openParentWithPinnedAncestors(root, path);
 		const targetBefore = await lstatOptional(target);
-		if (targetBefore && (!targetBefore.isFile() || targetBefore.isSymbolicLink() || targetBefore.nlink !== 1)) {
+		if (
+			targetBefore &&
+			(!targetBefore.isFile() ||
+				targetBefore.isSymbolicLink() ||
+				targetBefore.nlink !== 1)
+		) {
 			await closeAncestors(parent.ancestors);
 			throw new Error(`Goal materialization target is unsafe: ${path}`);
 		}
 		let file: FileHandle | undefined;
-		const temporary = join(dirname(target), `.${basename(target)}.goal-materialize-${randomUUID()}`);
-		const displaced = join(dirname(target), `.${basename(target)}.goal-displaced-${randomUUID()}`);
+		const temporary = join(
+			dirname(target),
+			`.${basename(target)}.goal-materialize-${randomUUID()}`,
+		);
+		const displaced = join(
+			dirname(target),
+			`.${basename(target)}.goal-displaced-${randomUUID()}`,
+		);
 		let displacedFile: FileHandle | undefined;
 		let displacedIdentity: Stats | undefined;
 		let displacedMoved = false;
@@ -2105,8 +3009,14 @@ async function materializeValues(
 				const bytes = Buffer.from(value.hex, "hex");
 				let written = 0;
 				while (written < bytes.length) {
-					const result = await file.write(bytes, written, bytes.length - written, null);
-					if (result.bytesWritten <= 0) throw new Error("Goal materialization write failed to advance");
+					const result = await file.write(
+						bytes,
+						written,
+						bytes.length - written,
+						null,
+					);
+					if (result.bytesWritten <= 0)
+						throw new Error("Goal materialization write failed to advance");
 					written += result.bytesWritten;
 				}
 			} else await materializeArtifact(value, file);
@@ -2118,27 +3028,43 @@ async function materializeValues(
 			await file.sync();
 			await assertWriteCurrent();
 			const after = await file.stat();
-			const expected = value.kind === "artifact" ? value : inlineArtifact(path, value);
+			const expected =
+				value.kind === "artifact" ? value : inlineArtifact(path, value);
 			const hash = createHash("sha256");
 			const chunk = Buffer.allocUnsafe(64 * 1024);
-			let verifiedBytes = 0, newlines = 0, lastByte = -1;
+			let verifiedBytes = 0,
+				newlines = 0,
+				lastByte = -1;
 			for (;;) {
 				await assertWriteCurrent();
-				const { bytesRead } = await file.read(chunk, 0, chunk.length, verifiedBytes);
+				const { bytesRead } = await file.read(
+					chunk,
+					0,
+					chunk.length,
+					verifiedBytes,
+				);
 				await assertWriteCurrent();
 				if (bytesRead === 0) break;
 				verifiedBytes += bytesRead;
 				if (verifiedBytes > expected.bytes)
-					throw new Error("Goal materialization output exceeds retained byte census");
+					throw new Error(
+						"Goal materialization output exceeds retained byte census",
+					);
 				const bytes = chunk.subarray(0, bytesRead);
 				hash.update(bytes);
 				for (const byte of bytes) if (byte === 10) newlines++;
 				lastByte = bytes.at(-1)!;
 			}
 			const lines = verifiedBytes === 0 ? 0 : newlines + (lastByte === 10 ? 0 : 1);
-			if (verifiedBytes !== expected.bytes || hash.digest("hex") !== expected.sha256 ||
-				lines !== expected.lines || !sameStableStat(after, await file.stat()))
-				throw new Error("Goal materialization output differs from retained commitment");
+			if (
+				verifiedBytes !== expected.bytes ||
+				hash.digest("hex") !== expected.sha256 ||
+				lines !== expected.lines ||
+				!sameStableStat(after, await file.stat())
+			)
+				throw new Error(
+					"Goal materialization output differs from retained commitment",
+				);
 			await assertWriteCurrent();
 			const named = await lstat(temporary);
 			await assertWriteCurrent();
@@ -2156,9 +3082,16 @@ async function materializeValues(
 			const targetNow = await lstatOptional(target);
 			if (targetBefore === undefined) {
 				if (targetNow !== undefined)
-					throw new Error(`Goal materialization target was concurrently created: ${path}`);
+					throw new Error(
+						`Goal materialization target was concurrently created: ${path}`,
+					);
 				await link(temporary, target);
-				await unlinkOwnedTemporary(temporary, temporaryIdentity, parent.ancestors, true);
+				await unlinkOwnedTemporary(
+					temporary,
+					temporaryIdentity,
+					parent.ancestors,
+					true,
+				);
 			} else {
 				if (!targetNow || !sameStableStat(targetBefore, targetNow))
 					throw new Error(`Goal materialization target changed: ${path}`);
@@ -2170,28 +3103,49 @@ async function materializeValues(
 				assertWriteLive();
 				await revalidateAncestors(parent.ancestors);
 				if (await lstatOptional(displaced))
-					throw new Error(`Goal materialization quarantine name is occupied: ${path}`);
+					throw new Error(
+						`Goal materialization quarantine name is occupied: ${path}`,
+					);
 				await rename(target, displaced);
 				displacedMoved = true;
 				const moved = await displacedFile.stat();
 				const namedDisplaced = await lstat(displaced);
-				if (!sameMovedPreimage(targetBefore, moved) || !sameStableStat(moved, namedDisplaced))
+				if (
+					!sameMovedPreimage(targetBefore, moved) ||
+					!sameStableStat(moved, namedDisplaced)
+				)
 					throw new Error(`Goal materialization target changed: ${path}`);
 				if (await lstatOptional(target))
-					throw new Error(`Goal materialization target was concurrently created: ${path}`);
+					throw new Error(
+						`Goal materialization target was concurrently created: ${path}`,
+					);
 				await link(temporary, target);
 				const publishedDescriptor = await file.stat();
 				const publishedName = await lstat(target);
-				if (!samePublishedLink(temporaryIdentity, publishedDescriptor) ||
-					!samePublishedLink(publishedDescriptor, publishedName))
-					throw new Error(`Goal materialization target changed during publication: ${path}`);
-				await unlinkOwnedTemporary(temporary, temporaryIdentity, parent.ancestors, true);
+				if (
+					!samePublishedLink(temporaryIdentity, publishedDescriptor) ||
+					!samePublishedLink(publishedDescriptor, publishedName)
+				)
+					throw new Error(
+						`Goal materialization target changed during publication: ${path}`,
+					);
+				await unlinkOwnedTemporary(
+					temporary,
+					temporaryIdentity,
+					parent.ancestors,
+					true,
+				);
 				const finalPublished = await lstat(target);
-				if (!sameIdentity(publishedDescriptor, finalPublished) || finalPublished.nlink !== 1 ||
+				if (
+					!sameIdentity(publishedDescriptor, finalPublished) ||
+					finalPublished.nlink !== 1 ||
 					finalPublished.size !== publishedDescriptor.size ||
 					finalPublished.mtimeMs !== publishedDescriptor.mtimeMs ||
-					finalPublished.mode !== publishedDescriptor.mode)
-					throw new Error(`Goal materialization target changed during publication: ${path}`);
+					finalPublished.mode !== publishedDescriptor.mode
+				)
+					throw new Error(
+						`Goal materialization target changed during publication: ${path}`,
+					);
 				published = true;
 				await removeOwnedDisplaced(displaced, moved, parent.ancestors);
 			}
@@ -2204,30 +3158,278 @@ async function materializeValues(
 			if (!published && displacedMoved && displacedFile && displacedIdentity) {
 				try {
 					await restoreDisplacedTarget(
-						target, displaced, displacedFile, parent.ancestors,
+						target,
+						displaced,
+						displacedFile,
+						parent.ancestors,
 					);
-				} catch (cleanup) { cleanups.push(cleanup); }
+				} catch (cleanup) {
+					cleanups.push(cleanup);
+				}
 			}
 			if (file) {
-				try { await file.close(); } catch (cleanup) { cleanups.push(cleanup); }
+				try {
+					await file.close();
+				} catch (cleanup) {
+					cleanups.push(cleanup);
+				}
 			}
 			if (displacedFile) {
-				try { await displacedFile.close(); } catch (cleanup) { cleanups.push(cleanup); }
+				try {
+					await displacedFile.close();
+				} catch (cleanup) {
+					cleanups.push(cleanup);
+				}
 			}
 			if (!published && temporaryIdentity) {
-				try { await unlinkOwnedTemporary(temporary, temporaryIdentity, parent.ancestors); }
-				catch (cleanup) { cleanups.push(cleanup); }
+				try {
+					await unlinkOwnedTemporary(temporary, temporaryIdentity, parent.ancestors);
+				} catch (cleanup) {
+					cleanups.push(cleanup);
+				}
 			}
-			try { await closeAncestors(parent.ancestors); } catch (cleanup) { cleanups.push(cleanup); }
+			try {
+				await closeAncestors(parent.ancestors);
+			} catch (cleanup) {
+				cleanups.push(cleanup);
+			}
 			if (cleanups.length)
 				throw failure
-					? new AggregateError([failure, ...cleanups], "Goal materialization failed and cleanup failed")
+					? new AggregateError(
+							[failure, ...cleanups],
+							"Goal materialization failed and cleanup failed",
+						)
 					: new AggregateError(cleanups, "Goal materialization cleanup failed");
 		}
 		await assertWriteCurrent();
 	}
-	await pruneEmptyWorkspaceParents(root, files, assertWriteCurrent, assertWriteLive);
+	await pruneEmptyWorkspaceParents(
+		root,
+		files,
+		assertWriteCurrent,
+		assertWriteLive,
+	);
 	await assertWriteCurrent();
+}
+
+/** Single-file host publication. Stage only in already owned private storage;
+ * failed/uncertain staging is retained, never retried or rolled back. Portable
+ * pinned-descriptor/path checks are not same-user isolation or an atomic apply.
+ * All asynchronous restriction checks precede final path observations; the same
+ * synchronous live check runs after each yield and immediately before mutation.
+ */
+async function publishExecutionFile(
+	root: string,
+	path: string,
+	expected: GoalFileValue | null,
+	bytes: Buffer,
+	mode: "0644" | "0755",
+	artifactRoot: string,
+	current: () => Promise<void>,
+	live: () => void,
+	assertCandidate: () => Promise<void>,
+): Promise<void> {
+	let parent:
+		| Awaited<ReturnType<typeof openParentWithPinnedAncestors>>
+		| undefined;
+	let stagingParent:
+		| Awaited<ReturnType<typeof openParentWithPinnedAncestors>>
+		| undefined;
+	let opened: OpenedPath | null = null;
+	let output: FileHandle | undefined;
+	let failure: unknown;
+	try {
+		await current();
+		await ensureWorkspaceParent(
+			root,
+			dirname(resolve(root, ...path.split("/"))),
+			async () => {
+				await current();
+				await assertCandidate();
+				live();
+			},
+			live,
+		);
+		live();
+		parent = await openParentWithPinnedAncestors(root, path);
+		live();
+		opened = await openPathWithPinnedAncestors(root, path);
+		live();
+		const before = opened ? await opened.file.stat() : undefined;
+		live();
+		const namedBefore = await lstatOptional(parent.target);
+		live();
+		if (
+			expected === null
+				? before || namedBefore
+				: !before ||
+					!namedBefore ||
+					!sameStableStat(before, namedBefore) ||
+					!before.isFile() ||
+					before.nlink !== 1 ||
+					before.uid !== process.getuid?.() ||
+					(before.mode & 0o7777) !== Number.parseInt(mode, 8) ||
+					before.size !==
+						(expected.kind === "file" ? expected.hex.length / 2 : expected.bytes)
+		)
+			throw new Error(
+				"Goal host publication target identity, mode or presence changed",
+			);
+		const stagingPath = `uploads/publication-${randomUUID()}`;
+		await current();
+		stagingParent = await openParentWithPinnedAncestors(
+			artifactRoot,
+			stagingPath,
+		);
+		live();
+		await revalidateAncestors(stagingParent.ancestors);
+		live();
+		output = await open(
+			stagingParent.target,
+			constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | NOFOLLOW,
+			0o600,
+		);
+		live();
+		let version = await output.stat();
+		live();
+		const stageIdentity = version;
+		const assertStage = async (
+			size: number,
+			permissions: number,
+		): Promise<void> => {
+			await revalidateAncestors(stagingParent!.ancestors);
+			live();
+			const held = await output!.stat();
+			live();
+			const named = await lstat(stagingParent!.target);
+			live();
+			if (
+				!held.isFile() ||
+				held.nlink !== 1 ||
+				held.uid !== process.getuid?.() ||
+				held.size !== size ||
+				(held.mode & 0o7777) !== permissions ||
+				!sameIdentity(stageIdentity, held) ||
+				!sameStableStat(version, held) ||
+				!sameStableStat(held, named)
+			)
+				throw new Error(
+					"Goal host publication staging identity or version changed",
+				);
+		};
+		let written = 0;
+		while (written < bytes.length) {
+			await current();
+			await assertStage(written, 0o600);
+			live();
+			const result = await output.write(
+				bytes,
+				written,
+				bytes.length - written,
+				written,
+			);
+			live();
+			if (!result.bytesWritten)
+				throw new Error("Goal host publication write made no progress");
+			written += result.bytesWritten;
+			version = await output.stat();
+			live();
+		}
+		await current();
+		await assertStage(bytes.length, 0o600);
+		live();
+		await output.chmod(Number.parseInt(mode, 8));
+		live();
+		version = await output.stat();
+		live();
+		await current();
+		await assertStage(bytes.length, Number.parseInt(mode, 8));
+		live();
+		await output.sync();
+		live();
+		await current();
+		await assertStage(bytes.length, Number.parseInt(mode, 8));
+		const stagedBytes = await readBoundedHandle(output, MAX_FILE_BYTES);
+		live();
+		if (!stagedBytes.equals(bytes))
+			throw new Error("Goal host publication staged bytes changed");
+		await current();
+		await assertCandidate();
+		live();
+		await assertStage(bytes.length, Number.parseInt(mode, 8));
+		await revalidateAncestors(parent.ancestors);
+		live();
+		const named = await lstatOptional(parent.target);
+		live();
+		if (before ? !named || !sameStableStat(before, named) : named !== undefined)
+			throw new Error("Goal host publication target changed at publication seam");
+		live();
+		if (before) await rename(stagingParent.target, parent.target);
+		else await link(stagingParent.target, parent.target); // Atomic no-overwrite null CAS.
+		live();
+		if (!before) {
+			await current();
+			await revalidateAncestors(parent.ancestors);
+			live();
+			await revalidateAncestors(stagingParent.ancestors);
+			live();
+			const staged = await lstat(stagingParent.target);
+			live();
+			const published = await lstat(parent.target);
+			live();
+			if (
+				!samePublishedLink(version, staged) ||
+				!sameStableStat(staged, published)
+			)
+				throw new Error("Goal host publication new target link changed");
+			live();
+			await unlink(stagingParent.target); // One removal of this newly owned temporary only.
+			live();
+		}
+		await current();
+		const held = await output.stat();
+		live();
+		const published = await lstat(parent.target);
+		live();
+		if (
+			!sameIdentity(stageIdentity, published) ||
+			!sameStableStat(held, published) ||
+			!held.isFile() ||
+			held.nlink !== 1 ||
+			held.size !== bytes.length ||
+			(held.mode & 0o7777) !== Number.parseInt(mode, 8)
+		)
+			throw new Error("Goal host publication published target changed");
+		const publishedBytes = await readBoundedHandle(output, MAX_FILE_BYTES);
+		live();
+		if (!publishedBytes.equals(bytes))
+			throw new Error("Goal host publication published bytes changed");
+		await revalidateAncestors(parent.ancestors);
+		live();
+	} catch (error) {
+		failure = error;
+		throw error;
+	} finally {
+		const failures: unknown[] = [];
+		for (const close of [
+			() => output?.close(),
+			() => opened?.file.close(),
+			() => parent && closeAncestors(parent.ancestors),
+			() => stagingParent && closeAncestors(stagingParent.ancestors),
+			() => opened && closeAncestors(opened.ancestors),
+		]) {
+			try {
+				await close();
+			} catch (error) {
+				failures.push(error);
+			}
+		}
+		if (failures.length)
+			throw new AggregateError(
+				[...(failure === undefined ? [] : [failure]), ...failures],
+				"Goal host publication descriptor cleanup failed; uncertain bytes retained",
+			);
+	}
 }
 
 async function writeCandidateValue(
@@ -2240,7 +3442,12 @@ async function writeCandidateValue(
 ): Promise<void> {
 	const target = resolve(root, ...path.split("/"));
 	if (expected === null) {
-		await ensureWorkspaceParent(root, dirname(target), assertWriteCurrent, assertWriteLive);
+		await ensureWorkspaceParent(
+			root,
+			dirname(target),
+			assertWriteCurrent,
+			assertWriteLive,
+		);
 		let created: FileHandle | undefined;
 		try {
 			await assertWriteCurrent();
@@ -2275,8 +3482,7 @@ async function writeCandidateValue(
 		return;
 	}
 	const opened = await openPathWithPinnedAncestors(root, path, true);
-	if (opened === null)
-		throw new Error("Goal workspace resource digest changed");
+	if (opened === null) throw new Error("Goal workspace resource digest changed");
 	try {
 		await assertWriteCurrent();
 		const before = await opened.file.stat();
@@ -2402,6 +3608,9 @@ async function assertExactWorkspaceCensus(
 	root: string,
 	scope: string[],
 	allowGitControl: boolean,
+	/** Only the reserved host publisher's exact W parent chain, before null CAS.
+	 * Ordinary actor/capture/cleanup observations never allow empty parents. */
+	publicationParentPath?: string,
 ): Promise<void> {
 	const expectedFiles = new Set(scope);
 	const allowedDirectoryPrefixes = new Set<string>();
@@ -2448,7 +3657,14 @@ async function assertExactWorkspaceCensus(
 			requiredDirectories.add(parts.slice(0, index).join("/"));
 	}
 	for (const path of actualDirectories) {
-		if (!requiredDirectories.has(path))
+		if (
+			!requiredDirectories.has(path) &&
+			!(
+				publicationParentPath &&
+				scope.includes(publicationParentPath) &&
+				publicationParentPath.startsWith(`${path}/`)
+			)
+		)
 			throw new Error(`Goal workspace extra directory rejected: ${path}`);
 	}
 }
@@ -2465,7 +3681,10 @@ async function gitManifestEntries(
 		const separator = entry.indexOf("\t");
 		const path = separator < 0 ? undefined : entry.slice(separator + 1);
 		const rows = path === undefined ? undefined : entries.get(path);
-		if (!rows) throw new Error("Goal Git manifest path type is unsupported or outside admitted scope");
+		if (!rows)
+			throw new Error(
+				"Goal Git manifest path type is unsupported or outside admitted scope",
+			);
 		rows.push(entry);
 	}
 	return entries;
@@ -2510,48 +3729,83 @@ async function gitBlob(
 	artifactRoot?: string,
 	version = "blob",
 ): Promise<GoalFileValue> {
-	const chunks: Buffer[] = [], hash = createHash("sha256");
+	const chunks: Buffer[] = [],
+		hash = createHash("sha256");
 	const locator = `source/${goalHash({ objectId, version })}`;
 	const published = artifactRoot ? join(artifactRoot, locator) : undefined;
-	const stagingParent = artifactRoot ? await openParentWithPinnedAncestors(artifactRoot, locator) : undefined;
+	const stagingParent = artifactRoot
+		? await openParentWithPinnedAncestors(artifactRoot, locator)
+		: undefined;
 	if (stagingParent && stagingParent.target !== published)
 		throw new Error("Goal Git artifact staging path escaped its private root");
 	const temporary = published ? `${published}.stage-${randomUUID()}` : undefined;
 	const destination = temporary
-		? await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NOFOLLOW, 0o600)
+		? await open(
+				temporary,
+				constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | NOFOLLOW,
+				0o600,
+			)
 		: undefined;
-	let bytes = 0, newlines = 0, lastByte = -1, stderr = "";
+	let bytes = 0,
+		newlines = 0,
+		lastByte = -1,
+		stderr = "";
 	let child: ReturnType<typeof spawn> | undefined;
 	let exited: Promise<number | null> | undefined;
-	let failed = false, failure: unknown;
+	let failed = false,
+		failure: unknown;
 	let original: Stats | undefined;
 	try {
 		original = await destination?.stat();
-		if (original && (!original.isFile() || original.nlink !== 1 ||
-			original.uid !== process.getuid?.()))
-			throw new Error("Goal Git artifact descriptor is not private regular storage");
+		if (
+			original &&
+			(!original.isFile() ||
+				original.nlink !== 1 ||
+				original.uid !== process.getuid?.())
+		)
+			throw new Error(
+				"Goal Git artifact descriptor is not private regular storage",
+			);
 		const started = spawn("git", gitArguments(["cat-file", "blob", objectId]), {
-			cwd: root, env: gitEnvironment(), stdio: ["ignore", "pipe", "pipe"],
-			timeout: MAX_GIT_COMMAND_MS, killSignal: "SIGKILL", windowsHide: true,
+			cwd: root,
+			env: gitEnvironment(),
+			stdio: ["ignore", "pipe", "pipe"],
+			timeout: MAX_GIT_COMMAND_MS,
+			killSignal: "SIGKILL",
+			windowsHide: true,
 		});
 		child = started;
 		let spawnError: Error | undefined;
-		started.once("error", error => { spawnError = error; });
-		exited = new Promise(resolveCode => { started.once("close", resolveCode); });
-		if (!started.stdout || !started.stderr) throw new Error("Goal Git blob stream unavailable");
-		started.stderr.setEncoding("utf8"); started.stderr.on("data", value => {
-			if (stderr.length < MAX_GIT_OUTPUT_BYTES) stderr += value.slice(0, MAX_GIT_OUTPUT_BYTES - stderr.length);
+		started.once("error", (error) => {
+			spawnError = error;
+		});
+		exited = new Promise((resolveCode) => {
+			started.once("close", resolveCode);
+		});
+		if (!started.stdout || !started.stderr)
+			throw new Error("Goal Git blob stream unavailable");
+		started.stderr.setEncoding("utf8");
+		started.stderr.on("data", (value) => {
+			if (stderr.length < MAX_GIT_OUTPUT_BYTES)
+				stderr += value.slice(0, MAX_GIT_OUTPUT_BYTES - stderr.length);
 		});
 		for await (const value of started.stdout) {
 			const chunk = Buffer.from(value);
 			hash.update(chunk);
 			for (const byte of chunk) if (byte === 10) newlines += 1;
-			if (bytes < MAX_FILE_BYTES) chunks.push(Buffer.from(chunk.subarray(0, MAX_FILE_BYTES - bytes)));
+			if (bytes < MAX_FILE_BYTES)
+				chunks.push(Buffer.from(chunk.subarray(0, MAX_FILE_BYTES - bytes)));
 			if (destination) {
 				let offset = 0;
 				while (offset < chunk.length) {
-					const written = await destination.write(chunk, offset, chunk.length - offset, null);
-					if (written.bytesWritten <= 0) throw new Error("Goal Git artifact write made no progress");
+					const written = await destination.write(
+						chunk,
+						offset,
+						chunk.length - offset,
+						null,
+					);
+					if (written.bytesWritten <= 0)
+						throw new Error("Goal Git artifact write made no progress");
 					offset += written.bytesWritten;
 				}
 			}
@@ -2559,30 +3813,43 @@ async function gitBlob(
 			bytes += chunk.length;
 		}
 		const code = await exited;
-		if (spawnError) throw new Error("Goal Git blob launch failed", { cause: spawnError });
+		if (spawnError)
+			throw new Error("Goal Git blob launch failed", { cause: spawnError });
 		if (code !== 0) throw new Error(`Goal Git blob read failed: ${stderr}`);
 		if (destination && original && temporary) {
 			await destination.sync();
 			const [observed, named] = await Promise.all([
-				destination.stat(), lstat(temporary),
+				destination.stat(),
+				lstat(temporary),
 			]);
-			if (!observed.isFile() || observed.nlink !== 1 || observed.size !== bytes ||
-				observed.mode !== original.mode || observed.uid !== original.uid ||
-				!sameIdentity(original, observed) || !sameStableStat(observed, named))
+			if (
+				!observed.isFile() ||
+				observed.nlink !== 1 ||
+				observed.size !== bytes ||
+				observed.mode !== original.mode ||
+				observed.uid !== original.uid ||
+				!sameIdentity(original, observed) ||
+				!sameStableStat(observed, named)
+			)
 				throw new Error("Goal Git artifact descriptor changed during publication");
-			if (await sha256File(temporary) !== hash.copy().digest("hex"))
+			if ((await sha256File(temporary)) !== hash.copy().digest("hex"))
 				throw new Error("Goal Git artifact bytes changed during publication");
 		}
 	} catch (error) {
 		failed = true;
 		failure = error;
 	} finally {
-		if (child?.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+		if (child?.exitCode === null && child.signalCode === null)
+			child.kill("SIGKILL");
 		await exited;
 		try {
 			await destination?.close();
 		} catch (error) {
-			if (failed) failure = new AggregateError([failure, error], "Goal Git blob failed and descriptor cleanup failed");
+			if (failed)
+				failure = new AggregateError(
+					[failure, error],
+					"Goal Git blob failed and descriptor cleanup failed",
+				);
 			else {
 				failed = true;
 				failure = error;
@@ -2591,9 +3858,13 @@ async function gitBlob(
 	}
 	if (failed) {
 		try {
-			if (temporary && original) await unlinkOwnedTemporary(temporary, original, stagingParent!.ancestors);
+			if (temporary && original)
+				await unlinkOwnedTemporary(temporary, original, stagingParent!.ancestors);
 		} catch (cleanup) {
-			throw new AggregateError([failure, cleanup], "Goal Git blob failed and staging cleanup failed");
+			throw new AggregateError(
+				[failure, cleanup],
+				"Goal Git blob failed and staging cleanup failed",
+			);
 		} finally {
 			if (stagingParent) await closeAncestors(stagingParent.ancestors);
 		}
@@ -2603,18 +3874,34 @@ async function gitBlob(
 		try {
 			await revalidateAncestors(stagingParent!.ancestors);
 			const staged = await lstat(temporary);
-			if (!original || !sameIdentity(original, staged) || !staged.isFile() || staged.isSymbolicLink() ||
-				staged.nlink !== 1 || staged.size !== bytes)
+			if (
+				!original ||
+				!sameIdentity(original, staged) ||
+				!staged.isFile() ||
+				staged.isSymbolicLink() ||
+				staged.nlink !== 1 ||
+				staged.size !== bytes
+			)
 				throw new Error("Goal Git artifact descriptor changed during publication");
 			if (bytes > MAX_FILE_BYTES) {
 				await link(temporary, published);
-				await unlinkOwnedTemporary(temporary, original, stagingParent!.ancestors, true);
-			} else await unlinkOwnedTemporary(temporary, original, stagingParent!.ancestors);
+				await unlinkOwnedTemporary(
+					temporary,
+					original,
+					stagingParent!.ancestors,
+					true,
+				);
+			} else
+				await unlinkOwnedTemporary(temporary, original, stagingParent!.ancestors);
 		} catch (error) {
 			try {
-				if (original) await unlinkOwnedTemporary(temporary, original, stagingParent!.ancestors);
+				if (original)
+					await unlinkOwnedTemporary(temporary, original, stagingParent!.ancestors);
 			} catch (cleanup) {
-				throw new AggregateError([error, cleanup], "Goal Git artifact publication and cleanup failed");
+				throw new AggregateError(
+					[error, cleanup],
+					"Goal Git artifact publication and cleanup failed",
+				);
 			}
 			throw error;
 		} finally {
@@ -2622,12 +3909,21 @@ async function gitBlob(
 		}
 	}
 	const normalizedMode = mode === "100755" ? "0755" : "0644";
-	if (bytes <= MAX_FILE_BYTES) return {
-		kind: "file", links: 1, mode: normalizedMode, hex: Buffer.concat(chunks).toString("hex"),
-	};
+	if (bytes <= MAX_FILE_BYTES)
+		return {
+			kind: "file",
+			links: 1,
+			mode: normalizedMode,
+			hex: Buffer.concat(chunks).toString("hex"),
+		};
 	return {
-		kind: "artifact", links: 1, mode: normalizedMode, locator,
-		sha256: hash.digest("hex"), bytes, lines: bytes === 0 ? 0 : newlines + (lastByte === 10 ? 0 : 1),
+		kind: "artifact",
+		links: 1,
+		mode: normalizedMode,
+		locator,
+		sha256: hash.digest("hex"),
+		bytes,
+		lines: bytes === 0 ? 0 : newlines + (lastByte === 10 ? 0 : 1),
 	};
 }
 
@@ -2835,7 +4131,8 @@ function physicalOriginId(identity: PhysicalIdentity): string {
 function pathsOverlap(left: string, right: string): boolean {
 	// Admission is conservative across filesystems, like the exact path-set
 	// checker: a case alias cannot bypass a physical control-root exclusion.
-	const foldedLeft = left.toLowerCase(), foldedRight = right.toLowerCase();
+	const foldedLeft = left.toLowerCase(),
+		foldedRight = right.toLowerCase();
 	const rel = relative(foldedLeft, foldedRight);
 	const reverse = relative(foldedRight, foldedLeft);
 	return (

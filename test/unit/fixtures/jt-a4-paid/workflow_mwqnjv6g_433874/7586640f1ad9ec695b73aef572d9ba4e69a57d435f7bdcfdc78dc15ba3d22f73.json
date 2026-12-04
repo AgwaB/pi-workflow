@@ -1,0 +1,121 @@
+{
+  "schema": "goal-paid-sources-receipt-v1",
+  "generation": 0,
+  "sources": [
+    {
+      "taskId": "$paid",
+      "control": {
+        "schema": "goal-paid-sources-v1",
+        "operationId": "paid-b765e6d502a9225e1e20f311629407a3",
+        "phase": "settled",
+        "outcome": "known",
+        "summary": {
+          "formatOutcomes": [],
+          "includedInResultTable": false,
+          "label": "scientific",
+          "ledger": 80,
+          "maximumRequests": 77,
+          "planSha256": "98ebf42990d81c2f9d5126fc8cb3c4af59ec25dda80f286e5335cfdfe0cc904d",
+          "progress": {
+            "attempted": 1,
+            "formatFailures": 0,
+            "known": 1,
+            "planned": 1,
+            "skipped": 0,
+            "stopped": null,
+            "unknown": 0
+          },
+          "protocolHash": "49361d6c2fb8632e20a8c82a34f5d16c841921411ef9e3ad06bea99a43dbb423",
+          "records": [
+            {
+              "disposition": "known",
+              "finalBytes": 416714,
+              "finalSha256": "4a69e4fbb87d451b9cc42c38aed4db6001b83f377635ac22aff3e2d289c4c3b7",
+              "index": 0,
+              "outcome": {
+                "kind": "initial",
+                "stopReason": "stop",
+                "textBytes": 23899,
+                "textSha256": "e00dced2bca339a039119dea1c7b2a78bd8c8fc1adef8de2e43e24f4dc8d680b",
+                "usage": {
+                  "cacheRead": 0,
+                  "cacheWrite": 139318,
+                  "input": 4,
+                  "output": 115113
+                }
+              },
+              "requestId": "98ebf42990d81c2f-f0",
+              "role": "solver"
+            }
+          ],
+          "schema": "goal-paid-summary-v1",
+          "status": "paid-frames-known",
+          "stop": {
+            "cause": null,
+            "code": null,
+            "frame": null
+          }
+        },
+        "extensionLane": {
+          "schema": "goal-paid-lane-publication/v1",
+          "approvalViewHash": "c8b1651103491cfdc9347946a583c4401469364b9e49be806210ab7ad34f9a05",
+          "ledger": {
+            "used": 1,
+            "ceiling": 77,
+            "records": [
+              {
+                "frame": 1,
+                "status": "completed",
+                "usage": {
+                  "input": 4,
+                  "output": 115113,
+                  "cacheRead": 0,
+                  "cacheWrite": 139318,
+                  "tokens": 254435
+                },
+                "stopReason": "stop",
+                "countingLevel": "stream-call",
+                "countingNote": "Counted once per SDK stream call; provider-internal retries are not visible at this level.",
+                "provenanceKind": "pinned-extension",
+                "provenance": {
+                  "name": "@cortexkit/pi-anthropic-auth",
+                  "version": "2.6.0",
+                  "identityHash": "89e3b46dea3effc0869555221bcb8029f24a6137aa468aa7ff9d9a5a63165ed1",
+                  "providerId": "anthropic",
+                  "api": "cortexkit-anthropic-messages"
+                },
+                "dtoHash": "774dfca3e9898fa2f7bb27e14d32df86a498665a1293aeacbf7ae063665639aa"
+              }
+            ]
+          },
+          "evidence": [
+            {
+              "id": "98ebf42990d81c2f-f0",
+              "bindingId": "opus-xhigh",
+              "frame": 1,
+              "text": {
+                "textBytes": 23899,
+                "textSha256": "e00dced2bca339a039119dea1c7b2a78bd8c8fc1adef8de2e43e24f4dc8d680b"
+              },
+              "sha256": "e00dced2bca339a039119dea1c7b2a78bd8c8fc1adef8de2e43e24f4dc8d680b"
+            }
+          ],
+          "sources": [
+            {
+              "id": "98ebf42990d81c2f-f0",
+              "bindingId": "opus-xhigh",
+              "sha256": "e00dced2bca339a039119dea1c7b2a78bd8c8fc1adef8de2e43e24f4dc8d680b"
+            }
+          ]
+        }
+      },
+      "identity": {
+        "kind": "host-paid-frames",
+        "generation": 0,
+        "operationId": "paid-b765e6d502a9225e1e20f311629407a3",
+        "requestFingerprint": "38499d7774a348ad4b3dc5c0df1fcab316adb5f14ddefceca844354209046400"
+      }
+    }
+  ],
+  "digest": "7586640f1ad9ec695b73aef572d9ba4e69a57d435f7bdcfdc78dc15ba3d22f73"
+}

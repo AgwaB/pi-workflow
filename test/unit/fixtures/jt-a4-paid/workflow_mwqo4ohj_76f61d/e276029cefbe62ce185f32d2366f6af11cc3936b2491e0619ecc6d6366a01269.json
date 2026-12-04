@@ -1,0 +1,130 @@
+{
+  "schema": "goal-paid-sources-receipt-v1",
+  "generation": 0,
+  "sources": [
+    {
+      "taskId": "$paid",
+      "control": {
+        "schema": "goal-paid-sources-v1",
+        "operationId": "paid-89b356b8472d5e5dc175d03090795a78",
+        "phase": "settled",
+        "outcome": "known",
+        "summary": {
+          "formatOutcomes": [
+            {
+              "cause": "known-no-text",
+              "frame": 0,
+              "skippedFrames": [
+                1
+              ],
+              "trialId": "haiku-max/research-d/CP#r1"
+            }
+          ],
+          "includedInResultTable": false,
+          "label": "scientific",
+          "ledger": 80,
+          "maximumRequests": 77,
+          "planSha256": "e8211ec11be953fdd8fd0fca5a52fac5df4d519f8a773a6f1bd08c4099efe14b",
+          "progress": {
+            "attempted": 1,
+            "formatFailures": 1,
+            "known": 1,
+            "planned": 2,
+            "skipped": 1,
+            "stopped": null,
+            "unknown": 0
+          },
+          "protocolHash": "49361d6c2fb8632e20a8c82a34f5d16c841921411ef9e3ad06bea99a43dbb423",
+          "records": [
+            {
+              "disposition": "known",
+              "finalBytes": 416716,
+              "finalSha256": "1bc578745b14665154ffd35b5a0cfae9956a03781788cae693d6ad15c613524b",
+              "index": 0,
+              "outcome": {
+                "kind": "initial",
+                "stopReason": "length",
+                "textBytes": null,
+                "textSha256": null,
+                "usage": {
+                  "cacheRead": 0,
+                  "cacheWrite": 139318,
+                  "input": 4,
+                  "output": 128000
+                }
+              },
+              "requestId": "e8211ec11be953fd-f0",
+              "role": "producer"
+            }
+          ],
+          "schema": "goal-paid-summary-v1",
+          "status": "paid-frames-known",
+          "stop": {
+            "cause": null,
+            "code": null,
+            "frame": null
+          }
+        },
+        "extensionLane": {
+          "schema": "goal-paid-lane-publication/v1",
+          "approvalViewHash": "eb40799aad316db6ff22a33b499b30a29e7f9b04f0c8b7ab79d651949eac2eaa",
+          "ledger": {
+            "used": 1,
+            "ceiling": 77,
+            "records": [
+              {
+                "frame": 1,
+                "status": "completed",
+                "usage": {
+                  "input": 4,
+                  "output": 128000,
+                  "cacheRead": 0,
+                  "cacheWrite": 139318,
+                  "tokens": 267322
+                },
+                "stopReason": "length",
+                "countingLevel": "stream-call",
+                "countingNote": "Counted once per SDK stream call; provider-internal retries are not visible at this level.",
+                "provenanceKind": "pinned-extension",
+                "provenance": {
+                  "name": "@cortexkit/pi-anthropic-auth",
+                  "version": "2.6.0",
+                  "identityHash": "89e3b46dea3effc0869555221bcb8029f24a6137aa468aa7ff9d9a5a63165ed1",
+                  "providerId": "anthropic",
+                  "api": "cortexkit-anthropic-messages"
+                },
+                "dtoHash": "17badb134f96312239d8199baa8507a080632f2384f6d77ce4c75761f6d6fb2a"
+              }
+            ]
+          },
+          "evidence": [
+            {
+              "id": "e8211ec11be953fd-f0",
+              "bindingId": "haiku-max",
+              "frame": 1,
+              "text": {
+                "textBytes": 0,
+                "textSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+              },
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            }
+          ],
+          "sources": [
+            {
+              "id": "e8211ec11be953fd-f0",
+              "bindingId": "haiku-max",
+              "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            }
+          ]
+        }
+      },
+      "identity": {
+        "kind": "host-paid-frames",
+        "generation": 0,
+        "operationId": "paid-89b356b8472d5e5dc175d03090795a78",
+        "requestFingerprint": "098defab5ea956b8f445b71312d23a2f98922c62de69cb0519a44f9e67946b18"
+      }
+    }
+  ],
+  "digest": "e276029cefbe62ce185f32d2366f6af11cc3936b2491e0619ecc6d6366a01269"
+}

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { GOAL_REQUEST_BUDGET_NOTE_TEMPLATE_HASH } from "./goal-request-ceiling.js";
 import {
 	constants,
 	closeSync,
@@ -67,6 +68,11 @@ export interface GoalExecutionCaptureOptions {
 		owner: object,
 		epoch: number,
 	) => void | Promise<void>;
+	/** EK: TRUSTED host-compiled paid request plan (or its whole-plan refusal),
+	 * compiled from the consented definition over THESE captured bytes at sealing.
+	 * Stored only in this private capture; its digest joins the commitment, so the
+	 * snapshotHash (consent subject) covers it. Absent = no plan. */
+	readonly requestPlan?: unknown;
 	/** TRUSTED synchronous fault injection only, never actor-selected. */
 	readonly faultForTests?: (
 		point: GoalExecutionCaptureFaultPoint,
@@ -90,12 +96,22 @@ export interface GoalExecutionCaptureCommitment {
 		readonly mode: number;
 	}[];
 	readonly manifestSha256: string;
+	/** EK: present only when a request plan was sealed into this capture. */
+	readonly requestPlan?: {
+		readonly hash: string;
+		readonly planSha256: string | null;
+		readonly label: string | null;
+		readonly requests: number;
+		readonly refusal: string | null;
+	};
 }
 export interface GoalExecutionDockerInputs {
 	readonly inputRoot: string;
 	readonly manifest: GoalDockerInputManifest;
 	readonly expectedManifestSha256: string;
 	readonly commitment: GoalExecutionCaptureCommitment;
+	/** EK: the sealed plan record (deep-frozen JSON data); see commitment.requestPlan. */
+	readonly requestPlan?: unknown;
 }
 
 type Entry = { path: string; info: BigIntStats };
@@ -498,6 +514,16 @@ export async function captureGoalExecutionInputs(
 		),
 	});
 	const manifestSha256 = goalDockerInputManifestDigest(manifest);
+	const hasPlan = Object.hasOwn(options, "requestPlan");
+	let sealedPlan: unknown;
+	if (hasPlan) {
+		// Owned deep copy of plain JSON data; the caller keeps no alias.
+		sealedPlan = frozen(JSON.parse(JSON.stringify(options.requestPlan ?? null)) as unknown);
+		if (!sealedPlan || typeof sealedPlan !== "object" || Array.isArray(sealedPlan))
+			throw new Error("Goal capture request plan must be a plan or refusal object");
+	}
+	const planView = sealedPlan as { ok?: unknown; planSha256?: unknown; label?: unknown; frames?: unknown; code?: unknown } | undefined;
+	const planOk = planView?.ok === true && typeof planView.planSha256 === "string" && Array.isArray(planView.frames);
 	const commitment: GoalExecutionCaptureCommitment = frozen({
 		schema: "goal-execution-capture/v1",
 		ownerId,
@@ -514,6 +540,16 @@ export async function captureGoalExecutionInputs(
 			mode: file.mode,
 		})),
 		manifestSha256,
+		...(hasPlan ? { requestPlan: {
+			hash: createHash("sha256").update(stablePlanJson(sealedPlan), "utf8").digest("hex"),
+			planSha256: planOk ? (planView!.planSha256 as string) : null,
+			label: planOk && typeof planView!.label === "string" ? planView!.label : null,
+			requests: planOk ? (planView!.frames as unknown[]).length : 0,
+			refusal: planOk ? null : typeof planView!.code === "string" ? planView!.code.slice(0, 64) : "invalid-plan",
+			// The model-facing request budget note is part of what the Goal consent
+			// and the paid release (over this snapshot commitment) cover.
+			budgetNoteTemplateHash: GOAL_REQUEST_BUDGET_NOTE_TEMPLATE_HASH,
+		} } : {}),
 	});
 	// Bounded canonical commitment includes actual original modes and W/R membership.
 	const snapshot: GoalExecutionSnapshot = frozen({
@@ -538,6 +574,7 @@ export async function captureGoalExecutionInputs(
 			manifest,
 			expectedManifestSha256: manifestSha256,
 			commitment,
+			...(hasPlan ? { requestPlan: sealedPlan } : {}),
 		}),
 	};
 	const hook = (point: GoalExecutionCaptureFaultPoint, path: string): void => {
@@ -664,6 +701,78 @@ export async function captureGoalExecutionInputs(
 	return handle;
 }
 
+/** Read ONLY an exact member of this original process-local capture. The explicit
+ * ceiling is a caller resource bound, not path/read authority. Invalid arguments
+ * reject before source effects; any integrity/currentness failure fences custody.
+ * Returns fresh owned bytes, never a caller view or a reconstructed JSON capture.
+ * Like capture/assertion, this bounded descriptor IO belongs on the host scheduler. */
+export async function readGoalExecutionCapturedFile(
+	handle: CapturedExecutionInputs,
+	path: string,
+	maximumBytes: number,
+): Promise<Uint8Array> {
+	const capture = lookup(handle); // Membership FIRST: no caller coercion or IO.
+	safePath(path);
+	if (
+		typeof maximumBytes !== "number" ||
+		!Number.isSafeInteger(maximumBytes) ||
+		maximumBytes < 1 ||
+		maximumBytes > MAX_BYTES
+	)
+		throw new Error("Goal capture explicit positive safe byte ceiling required");
+	const index = capture.docker.manifest.files.findIndex(
+		(file) => file.path === path,
+	);
+	if (index < 0)
+		throw new Error("Goal capture exact admitted file path required");
+	const file = capture.docker.manifest.files[index],
+		entry = capture.files[index];
+	if (file.bytes > maximumBytes)
+		throw new Error("Goal capture file exceeds caller byte ceiling");
+	try {
+		await source(capture);
+		inspect(capture); // Complete original census, not just the requested file.
+		if (capture.failed) throw capture.failed;
+		const fd = openSync(
+			entry.path,
+			constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+		);
+		let bytes: Uint8Array;
+		try {
+			if (
+				version(heldFile(entry.path, fd, file.bytes, file.sha256, entry.info)) !==
+				version(entry.info)
+			)
+				throw new Error("Goal capture read descriptor version changed");
+			bytes = new Uint8Array(file.bytes);
+			for (let offset = 0; offset < bytes.length; ) {
+				const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
+				if (!count) throw new Error("Goal capture read premature EOF");
+				offset += count;
+			}
+			if (
+				readSync(fd, new Uint8Array(1), 0, 1, file.bytes) !== 0 ||
+				createHash("sha256").update(bytes).digest("hex") !== file.sha256 ||
+				version(fstatSync(fd, { bigint: true })) !== version(entry.info) ||
+				version(lstatSync(entry.path, { bigint: true })) !== version(entry.info) ||
+				realpathSync(entry.path) !== entry.path
+			)
+				throw new Error("Goal capture read bytes/EOF/identity changed");
+		} finally {
+			closeSync(fd);
+		}
+		await source(capture);
+		inspect(capture); // Recheck after both descriptor work and the source await.
+		if (capture.failed) throw capture.failed;
+		return bytes;
+	} catch (cause) {
+		capture.failed ??= new Error("Goal capture read currentness UNKNOWN", {
+			cause,
+		});
+		throw capture.failed;
+	}
+}
+
 /** Plain deeply-frozen evidence only. It does not recover capture/dispatch custody. */
 export function goalExecutionCapturedSnapshot(
 	handle: CapturedExecutionInputs,
@@ -677,6 +786,20 @@ export function goalExecutionDockerInputs(
 ): GoalExecutionDockerInputs {
 	return lookup(handle).docker;
 }
+/** Original process-local custody and operation binding, never a JSON owner claim. */
+export function assertGoalExecutionCaptureBinding(
+	handle: CapturedExecutionInputs,
+	owner: object,
+	epoch: number,
+	operationId: string,
+): void {
+	const capture = lookup(handle);
+	if (capture.owner !== owner || capture.epoch !== epoch)
+		throw new Error("Goal capture belongs to a different original host/epoch");
+	if (capture.docker.commitment.operationId !== operationId)
+		throw new Error("Goal capture belongs to a different original operation");
+}
+
 /** Full source and namespace/content revalidation; any failure permanently fences
  * this original handle. No aborted dispatch signal can suppress evidence checks. */
 export async function assertGoalExecutionCaptureCurrent(
@@ -693,4 +816,12 @@ export async function assertGoalExecutionCaptureCurrent(
 		capture.failed ??= new Error("Goal capture currentness UNKNOWN", { cause });
 		throw capture.failed;
 	}
+}
+
+/** Sorted-key JSON for the sealed request-plan digest (plain JSON data only). */
+function stablePlanJson(value: unknown): string {
+	if (Array.isArray(value)) return `[${value.map(stablePlanJson).join(",")}]`;
+	if (value && typeof value === "object")
+		return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stablePlanJson((value as Record<string, unknown>)[key])}`).join(",")}}`;
+	return JSON.stringify(value);
 }

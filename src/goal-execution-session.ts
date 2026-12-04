@@ -11,7 +11,11 @@ import {
 	goalJson,
 	GOAL_MAX_EVENTS,
 } from "./goal-json.js";
+import { redactSensitiveWorkflowText } from "./workflow-sensitive-query.js";
 
+/** "waiting-approval" and "denied" are never written any more (the Goal consent
+ * is the only human decision); they stay in the union so journals written by
+ * older builds still parse. Nothing is ever resumed from a journal. */
 export type GoalExecutionPhase =
 	| "requested"
 	| "capturing"
@@ -52,8 +56,11 @@ export interface GoalExecutionStatus extends GoalExecutionIdentity {
 	readonly acknowledged: boolean;
 	readonly snapshotHash: string | null;
 	readonly reason: string | null;
+	/** Sanitized, capped original failure text for an UNKNOWN outcome. Diagnostic
+	 * DATA only: never part of the durable record, never a retry/authority input. */
+	readonly error?: string;
 }
-export interface GoalExecutionRecord extends GoalExecutionStatus {
+export interface GoalExecutionRecord extends Omit<GoalExecutionStatus, "error"> {
 	readonly schema: "goal-execution-session/v1";
 	readonly ownerId: string;
 	readonly epoch: number;
@@ -61,17 +68,6 @@ export interface GoalExecutionRecord extends GoalExecutionStatus {
 	readonly request: GoalExecutionRequest;
 	readonly profile: GoalExecutionProfile;
 	readonly snapshot: GoalExecutionSnapshot | null;
-}
-const approvalBrand: unique symbol = Symbol("goal.execution.approval");
-export interface GoalExecutionApproval {
-	readonly [approvalBrand]: true;
-}
-export interface GoalExecutionApprovalPrompt {
-	readonly ownerId: string;
-	readonly epoch: number;
-	readonly request: GoalExecutionRequest;
-	readonly profile: GoalExecutionProfile;
-	readonly snapshot: GoalExecutionSnapshot;
 }
 export type GoalExecutionData =
 	| null
@@ -96,6 +92,26 @@ export interface GoalExecutionExclusiveCreate<Record> {
 	 * The returned private port is not serialized or exposed to actors. */
 	readonly bindOriginal?: (owner: GoalExecutionHostReference) => GoalExecutionExclusiveCreate<Record>;
 }
+const driverGrantBrand: unique symbol = Symbol("goal.execution.original-driver");
+/** Private live grant, minted ONLY when the original Core launches its driver.
+ * JSON, status records, copied symbols and an offline grant are never paid consent. */
+export interface GoalExecutionDriverGrant { readonly [driverGrantBrand]: true }
+const driverGrants = new WeakMap<GoalExecutionDriverGrant, {
+  owner: GoalExecutionHostReference; epoch: number; operationId: string;
+  profileHash: string; snapshotHash: string; kind: GoalExecutionProfile["kind"];
+  current(): void;
+}>();
+export function assertGoalExecutionDriverGrantCurrent(grant: GoalExecutionDriverGrant,
+  owner: GoalExecutionHostReference, epoch: number, operationId: string,
+  profileHash: string, snapshotHash: string): GoalExecutionProfile["kind"] {
+  const state = driverGrants.get(grant);
+  if (!state || state.owner !== owner || state.epoch !== epoch || state.operationId !== operationId ||
+      state.profileHash !== profileHash || state.snapshotHash !== snapshotHash)
+    throw new Error("Goal original execution driver grant unavailable or mismatched");
+  state.current();
+  return state.kind;
+}
+
 export interface GoalExecutionSessionOptions {
 	/** 1..GOAL_MAX_EVENTS; a storage bound may only narrow it. */
 	readonly maximumOperations?: number;
@@ -125,18 +141,20 @@ export interface GoalExecutionSessionOptions {
 		snapshot: GoalExecutionSnapshot,
 		profile: GoalExecutionProfile,
 	) => void;
-	/** Optional TRUSTED host UI port. Never register/expose this or its token as a worker tool.
-	 * This module installs no UI and does not turn a model decision into human consent. */
-	readonly presentApproval?: (
-		prompt: GoalExecutionApprovalPrompt,
-		capability: GoalExecutionApproval,
-	) => Promise<void> | void;
+	/** Optional original paid release check, paid only. Absence denies paid release.
+	 * The human decision is the Goal consent made before this session existed; this
+	 * synchronous check only proves the consented envelope still holds. It asks nothing. */
+	readonly assertPaidAuthority?: (
+		snapshot: GoalExecutionSnapshot,
+		profile: GoalExecutionProfile,
+	) => void;
 	/** Fixed trusted host driver. Candidate code, serialized records and outputs are data. */
 	readonly driver: (
 		input: Readonly<{
 			request: GoalExecutionRequest;
 			profile: GoalExecutionProfile;
 			snapshot: GoalExecutionSnapshot;
+			grant: GoalExecutionDriverGrant;
 			signal: AbortSignal;
 		}>,
 	) => Promise<GoalExecutionDriverOutcome>;
@@ -162,15 +180,8 @@ export interface GoalExecutionSession {
 	): GoalExecutionStatus;
 	/** Host scheduler only, OUTSIDE onRequest. Captures/runs at most once per operation. */
 	advance(identity: GoalExecutionIdentity): Promise<GoalExecutionStatus>;
-	/** Host scheduler may offer the committed snapshot to its installed trusted UI port. */
-	offerApproval(identity: GoalExecutionIdentity): Promise<GoalExecutionStatus>;
-	/** Original UI handler only. Token is consumed synchronously, before all awaits. */
-	decideApproval(
-		capability: GoalExecutionApproval,
-		decision: "approve" | "deny",
-	): Promise<GoalExecutionStatus>;
 	status(identity: GoalExecutionIdentity): GoalExecutionStatus;
-	/** Settled bounded immutable JSON only, never an approval or execution capability. */
+	/** Settled bounded immutable JSON only, never an execution capability. */
 	result(identity: GoalExecutionIdentity): GoalExecutionData;
 	/** Synchronously revokes pending work and signals launched drivers; no replay/refund. */
 	stop(): Promise<void>;
@@ -198,6 +209,69 @@ const profileCheck = obj({
 	kind: one("offline", "paid"),
 	profileHash: digest,
 });
+export const GOAL_HOST_WORK_ERROR_MAX = 1200;
+const GOAL_HOST_WORK_ERROR_PART_MAX = 240;
+const GOAL_HOST_WORK_ERROR_MEMBERS = 4;
+const GOAL_HOST_WORK_ERROR_DEPTH = 3;
+/** Bounded, ordered AggregateError member / nested cause expansion. Getter traps
+ * and cycles degrade to omission; never throws. */
+function describeGoalHostWorkError(error: unknown, depth: number, seen: Set<unknown>): string {
+	let text = "";
+	try {
+		if (error instanceof Error) text = `${String(error.name)}: ${String(error.message)}`;
+		else if (typeof error === "string") text = error;
+		else if (error && typeof error === "object" && typeof (error as { message?: unknown }).message === "string")
+			text = (error as { message: string }).message;
+	} catch {
+		text = "";
+	}
+	text = text.slice(0, depth === 0 ? 8192 : GOAL_HOST_WORK_ERROR_PART_MAX);
+	if (!(error instanceof Error) || seen.has(error) || depth >= GOAL_HOST_WORK_ERROR_DEPTH) return text;
+	seen.add(error);
+	try {
+		const members = error instanceof AggregateError ? (error as AggregateError).errors : undefined;
+		if (Array.isArray(members) && members.length > 0) {
+			const shown = members.slice(0, GOAL_HOST_WORK_ERROR_MEMBERS).map((member: unknown, index: number) =>
+				`[${index + 1}/${members.length}] ${describeGoalHostWorkError(member, depth + 1, seen) || "unknown"}`);
+			text += ` { ${shown.join(" ; ")}${members.length > shown.length ? ` ; +${members.length - shown.length} more` : ""} }`;
+		}
+	} catch { /* hostile errors getter: members omitted */ }
+	try {
+		const cause = (error as { cause?: unknown }).cause;
+		if (cause !== undefined && !seen.has(cause)) text += ` (cause: ${describeGoalHostWorkError(cause, depth + 1, seen) || "unknown"})`;
+	} catch { /* hostile cause getter: cause omitted */ }
+	return text;
+}
+/**
+ * Original host/driver failure text kept as evidence instead of being dropped.
+ * Control characters, env assignments, credentials, home/temp paths and long
+ * token-like runs are removed and the result is capped. Diagnostic text only;
+ * it never changes UNKNOWN classification and never triggers a retry.
+ */
+export function sanitizeGoalHostWorkError(error: unknown): string {
+	let text = "";
+	try {
+		text = describeGoalHostWorkError(error, 0, new Set());
+	} catch {
+		text = "";
+	}
+	text = redactSensitiveWorkflowText(text.slice(0, 8192).replace(/[\u0000-\u001f\u007f]+/g, " "))
+		.replace(/\b([A-Za-z_][A-Za-z0-9_]{0,63})=(?:"[^"]*"|'[^']*'|\S+)/g, (_whole, key: string) =>
+			/^[A-Z][A-Z0-9_]*$/.test(key) || /token|secret|password|passwd|key|auth|cookie|session/i.test(key) ? `${key}=[redacted]` : _whole)
+		.replace(/\b(authorization|proxy-authorization|x-api-key|api[-_]?key|cookie|set-cookie)\s*:\s*("[^"]*"|\S+(?:\s+[^\s,;]+)?)/gi, "$1: [redacted]")
+		.replace(/\bBearer\s+(?!\[redacted\]|REDACTED)[^\s,;"']+/gi, "Bearer [redacted]")
+		.replace(/\b((?:access|refresh|id)?_?token|secret|password|passwd)\s*:\s*("[^"]*"|[^\s,;]+)/gi, "$1: [redacted]")
+		.replace(/\bsk-[A-Za-z0-9_-]{4,}/g, "[redacted]")
+		.replace(/(?:\/private)?\/(?:tmp|var\/folders)\/[^\s:'")]+/g, "[path]")
+		// Keep UPPER_SNAKE diagnostic codes (e.g. GOAL_OFFLINE_OWNED_CLEANUP_UNRESOLVED);
+		// they are fixed vocabulary, not token-like secrets.
+		.replace(/[A-Za-z0-9_\-+=]{24,}/g, run => /^[A-Z][A-Z0-9]{0,15}(?:_[A-Z0-9]{1,16}){2,}$/.test(run) ? run : "[redacted]")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (!text) return "unknown error (no message)";
+	return text.length > GOAL_HOST_WORK_ERROR_MAX ? `${text.slice(0, GOAL_HOST_WORK_ERROR_MAX - 1)}…` : text;
+}
+
 export function goalExecutionRequestFingerprint(
 	input: GoalExecutionSubmission,
 ): string {
@@ -213,24 +287,15 @@ type Operation = {
 	acknowledged: boolean;
 	snapshot: GoalExecutionSnapshot | null;
 	reason: string | null;
+	error: string | null;
 	revision: number;
 	owned: boolean;
 	publicationFailed: boolean;
-	approvalOffered: boolean;
-	approval: GoalExecutionApproval | null;
-	approvalCommitted: boolean;
 	launched: boolean;
 	output: GoalExecutionData;
 	tail: Promise<void>;
 	reservation: Promise<GoalExecutionStatus>;
 	work: Promise<GoalExecutionStatus> | null;
-};
-type Approval = {
-	operation: Operation;
-	owner: object;
-	epoch: number;
-	snapshot: GoalExecutionSnapshot;
-	signal: AbortSignal;
 };
 const terminal = (phase: GoalExecutionPhase) =>
 	["settled", "denied", "revoked", "unknown"].includes(phase);
@@ -251,7 +316,7 @@ export function createGoalExecutionSession(
 		captureSnapshot,
 		assertSnapshotCurrent,
 		assertOfflineAuthority,
-		presentApproval,
+		assertPaidAuthority,
 		driver,
 		createExclusive: suppliedCreate,
 		update,
@@ -294,28 +359,31 @@ export function createGoalExecutionSession(
 	original.add(originalKey);
 	originalCoordinators.set(owner, original);
 	const operations = new Map<string, Operation>();
-	const approvals = new WeakMap<object, Approval>();
 	const cancellation = new AbortController();
 	let closed = stopped.aborted;
 	let unsafe = false;
 	let stopping: Promise<void> | null = null;
 	if (closed) cancellation.abort();
 
+	const durableStatus = (operation: Operation): GoalExecutionStatus => ({
+		operationId: operation.request.operationId,
+		requestFingerprint: operation.request.requestFingerprint,
+		phase: operation.phase,
+		acknowledged: operation.acknowledged,
+		snapshotHash: operation.snapshot?.snapshotHash ?? null,
+		reason: operation.reason,
+	});
 	const status = (operation: Operation): GoalExecutionStatus =>
 		Object.freeze({
-			operationId: operation.request.operationId,
-			requestFingerprint: operation.request.requestFingerprint,
-			phase: operation.phase,
-			acknowledged: operation.acknowledged,
-			snapshotHash: operation.snapshot?.snapshotHash ?? null,
-			reason: operation.reason,
+			...durableStatus(operation),
+			...(operation.error !== null ? { error: operation.error } : {}),
 		});
 	const record = (
 		operation: Operation,
 		phase = operation.phase,
 	): GoalExecutionRecord =>
 		Object.freeze({
-			...status(operation),
+			...durableStatus(operation),
 			phase,
 			schema: "goal-execution-session/v1",
 			ownerId,
@@ -325,15 +393,10 @@ export function createGoalExecutionSession(
 			profile: operation.profile,
 			snapshot: operation.snapshot,
 		});
-	const invalidate = (operation: Operation): void => {
-		if (operation.approval) approvals.delete(operation.approval);
-		operation.approval = null;
-	};
 	const fence = (operation: Operation | undefined, reason: string): void => {
 		// A currentness/publication uncertainty closes the whole original effect coordinator.
 		unsafe = true;
 		for (const pending of operations.values()) {
-			invalidate(pending);
 			if (!terminal(pending.phase)) {
 				pending.phase = "unknown";
 				pending.reason = pending === operation ? reason : "session-fenced";
@@ -407,27 +470,27 @@ export function createGoalExecutionSession(
 			throw new Error("Goal execution snapshot assertion must resolve void");
 		live();
 	};
-	const fail = (operation: Operation, reason: string): GoalExecutionStatus => {
+	const fail = (operation: Operation, reason: string, ...cause: [] | [unknown]): GoalExecutionStatus => {
 		// A stop before launch is a definite revocation, not a late capture/ACK grant.
 		if (closed && !operation.launched && operation.phase === "revoked" && !operation.publicationFailed)
 			return status(operation);
 		fence(operation, reason);
+		// Keep the original cause as sanitized evidence; classification stays UNKNOWN.
+		if (cause.length && operation.phase === "unknown" && operation.error === null)
+			operation.error = sanitizeGoalHostWorkError(cause[0]);
 		return status(operation);
 	};
-	const offline = (operation: Operation): void => {
-		if (
-			operation.profile.kind !== "offline" ||
-			!assertOfflineAuthority ||
-			!operation.snapshot
-		)
-			throw new Error("Goal execution original offline authority unavailable");
-		const result: unknown = assertOfflineAuthority(
-			operation.snapshot,
-			operation.profile,
-		);
+	/** Original release authority for the operation's own profile kind: offline
+	 * admission, or the paid consent envelope. Synchronous; never asks anyone. */
+	const authority = (operation: Operation): void => {
+		const kind = operation.profile.kind;
+		const check = kind === "offline" ? assertOfflineAuthority : kind === "paid" ? assertPaidAuthority : undefined;
+		if (!check || !operation.snapshot)
+			throw new Error(`Goal execution original ${kind} authority unavailable`);
+		const result: unknown = check(operation.snapshot, operation.profile);
 		if (result !== undefined) {
 			void Promise.resolve(result).catch(() => undefined); // Observe, never accept async authority.
-			throw new Error("Goal execution offline authority check must be synchronous");
+			throw new Error(`Goal execution ${kind} authority check must be synchronous`);
 		}
 		live();
 	};
@@ -470,12 +533,10 @@ export function createGoalExecutionSession(
 				acknowledged: false,
 				snapshot: null,
 				reason: null,
+				error: null,
 				revision: 0,
 				owned: false,
 				publicationFailed: false,
-				approvalOffered: false,
-				approval: null,
-				approvalCommitted: false,
 				launched: false,
 				output: null,
 				tail: Promise.resolve(),
@@ -521,7 +582,7 @@ export function createGoalExecutionSession(
 				if (!operation.owned || terminal(operation.phase))
 					throw new Error("Goal execution ACK not current");
 				operation.acknowledged = true;
-				// No capture, publication, approval or effect is run inside this hook.
+				// No capture, publication, release or effect is run inside this hook.
 				return status(operation);
 			} catch (error) {
 				fail(operation, "ack-not-current");
@@ -561,49 +622,51 @@ export function createGoalExecutionSession(
 							);
 						operation.snapshot = snapshot;
 						await current(operation);
-						if (operation.profile.kind === "paid")
-							operation.phase = "waiting-approval";
 						await publish(operation);
 						live();
 					}
 					// Immutable capture AND the original authenticated submission ACK are necessary.
 					if (!operation.acknowledged) return status(operation);
-					if (operation.profile.kind === "paid" && !operation.approvalCommitted)
-						return status(operation);
 					await current(operation);
-					if (operation.profile.kind === "offline") {
-						offline(operation);
-						operation.phase = "approved";
-						await publish(operation);
-						await current(operation);
-					}
+					// Offline and paid release the same way: the original authority
+					// check (offline admission / paid consent envelope), no question.
+					authority(operation);
+					operation.phase = "approved";
+					await publish(operation);
+					await current(operation);
 					if (operation.phase !== "approved" || operation.launched)
 						throw new Error("Goal execution release not original/current");
 					operation.phase = "running";
 					await publish(operation);
 					await current(operation);
-					if (operation.profile.kind === "offline") offline(operation);
+					authority(operation);
 					// current() has its own continuation: revocation can run between its
 					// last live check and ours. No await may follow this final launch guard.
 					live();
 					if (operation.phase !== "running" || operation.launched)
 						throw new Error("Goal execution launch no longer original/current");
-					// Paid authority exists only in this original memory after one-use UI consumption.
-					if (
-						!operation.acknowledged ||
-						(operation.profile.kind === "paid" && !operation.approvalCommitted)
-					)
+					if (!operation.acknowledged)
 						throw new Error("Goal execution release authority missing");
 					operation.launched = true;
-					const outcome = await driver(
-						Object.freeze({
-							request: operation.request,
-							profile: operation.profile,
-							snapshot: operation.snapshot!,
-							signal: cancellation.signal,
-						}),
-					);
+					const grant = Object.freeze({ [driverGrantBrand]: true as const });
+					driverGrants.set(grant, { owner, epoch, operationId: operation.request.operationId,
+						profileHash: operation.profile.profileHash, snapshotHash: operation.snapshot!.snapshotHash,
+						kind: operation.profile.kind, current() {
+							live(); cancellation.signal.throwIfAborted();
+							if (operation.phase !== "running" || !operation.launched || !operation.acknowledged)
+								throw new Error("Goal original execution driver no longer current");
+						} });
+					let outcome: GoalExecutionDriverOutcome;
+					try {
+						outcome = await driver(Object.freeze({ request: operation.request, profile: operation.profile,
+							snapshot: operation.snapshot!, grant, signal: cancellation.signal }));
+					} finally { driverGrants.delete(grant); }
 					live();
+					// JV-C1: a driver's own {kind:"unknown"} is a legitimate outcome, not a malformed one: say so instead of the
+					// secondary parse error ("Goal unknown/missing key") that hid the cause. Still UNKNOWN (advance-unknown).
+					if (outcome && typeof outcome === "object" && !Array.isArray(outcome) && Object.keys(outcome).length === 1
+						&& (outcome as { kind?: unknown }).kind === "unknown")
+						throw new Error("Goal execution driver reported UNKNOWN (a paid frame outcome is not known; see goal-paid-unknown evidence)");
 					// A trusted driver still returns bounded data; outputs can never mint authority.
 					const data = parse<{ kind: "known"; output: unknown }>(
 						outcome,
@@ -623,84 +686,11 @@ export function createGoalExecutionSession(
 					operation.phase = "settled";
 					return status(operation);
 				})
-				.catch(() => fail(operation, "advance-unknown"));
+				.catch((error: unknown) => fail(operation, "advance-unknown", error));
 			operation.work = work;
 			void work.then(() => {
 				if (operation.work === work) operation.work = null;
 			});
-			return work;
-		},
-		offerApproval(input) {
-			const operation = find(input);
-			live();
-			if (!presentApproval)
-				throw new Error("Goal execution trusted UI port not installed");
-			if (
-				operation.profile.kind !== "paid" ||
-				operation.phase !== "waiting-approval" ||
-				!operation.snapshot ||
-				!operation.acknowledged ||
-				operation.approvalOffered
-			)
-				throw new Error("Goal execution approval not offerable");
-			const capability = Object.freeze({}) as GoalExecutionApproval;
-			operation.approvalOffered = true;
-			operation.approval = capability;
-			approvals.set(capability, {
-				operation,
-				owner,
-				epoch,
-				snapshot: operation.snapshot,
-				signal: cancellation.signal,
-			});
-			const prompt = Object.freeze({
-				ownerId,
-				epoch,
-				request: operation.request,
-				profile: operation.profile,
-				snapshot: operation.snapshot,
-			});
-			return Promise.resolve()
-				.then(async () => {
-					await current(operation);
-					await presentApproval(prompt, capability);
-					return status(operation);
-				})
-				.catch(() => fail(operation, "approval-presentation-unknown"));
-		},
-		decideApproval(capability, decision) {
-			const approval = approvals.get(capability);
-			if (!approval)
-				throw new Error("Goal execution untrusted/consumed approval capability");
-			// Never put an await, host hook or publication before this deletion.
-			approvals.delete(capability);
-			const operation = approval.operation;
-			operation.approval = null;
-			const work = Promise.resolve()
-				.then(async () => {
-					live();
-					if (
-						approval.owner !== owner ||
-						approval.epoch !== epoch ||
-						approval.snapshot !== operation.snapshot ||
-						approval.signal !== cancellation.signal ||
-						approval.signal.aborted ||
-						operation.phase !== "waiting-approval"
-					)
-						throw new Error("Goal execution approval stale");
-					if (decision !== "approve" && decision !== "deny")
-						throw new Error("Goal execution invalid UI decision");
-					await current(operation);
-					operation.phase = decision === "approve" ? "approved" : "denied";
-					await publish(operation);
-					await current(operation);
-					if (decision === "approve") operation.approvalCommitted = true;
-					return status(operation);
-				})
-				.catch(() => {
-					fence(operation, "approval-decision-unknown");
-					return status(operation);
-				});
 			return work;
 		},
 		status(input) {
@@ -717,7 +707,6 @@ export function createGoalExecutionSession(
 			closed = true;
 			const writes: Promise<void>[] = [];
 			for (const operation of operations.values()) {
-				invalidate(operation);
 				if (!terminal(operation.phase)) {
 					operation.phase = operation.launched ? "unknown" : "revoked";
 					operation.reason = operation.launched ? "stopped-after-launch" : "stopped";
@@ -733,8 +722,9 @@ export function createGoalExecutionSession(
 				}
 			}
 			stopping = Promise.allSettled(writes).then(results => {
-				const failure = results.find(result => result.status === "rejected");
-				if (failure?.status === "rejected") throw failure.reason;
+				const failures = results.flatMap(result => result.status === "rejected" ? [result.reason] : []);
+				if (failures.length === 1) throw failures[0];
+				if (failures.length) throw new AggregateError(failures, "Goal execution session owned cleanup failed");
 			});
 			cancellation.abort();
 			return stopping;
@@ -749,5 +739,6 @@ export function createGoalExecutionSession(
 		},
 		{ once: true },
 	);
-	return Object.freeze(api);
+	Object.freeze(api);
+	return api;
 }

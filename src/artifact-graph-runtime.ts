@@ -4,6 +4,9 @@ import { fileURLToPath } from "node:url";
 
 import { hashDynamicRequest } from "./dynamic-events.js";
 import { goalHash } from "./goal-json.js";
+import { workflowDefinitionFingerprint } from "./execution-profile.js";
+import { captureLaunchData, launchDataFields } from "./prepared-launch-custody.js";
+import { workflowTaskAttemptIdentity, workflowTaskSessionId } from "./launch-session.js";
 import { stringifyPromptJson } from "./prompt-json.js";
 import { compactStrings } from "./strings.js";
 import { loadWorkflowHelper } from "./workflow-helpers.js";
@@ -1073,6 +1076,38 @@ export function isOriginalPreparedTaskProfile(task: CompiledTask, canonical: str
 		original.launch === workflowTaskProfileBinding(task);
 }
 
+// Observations of actual producers, NOT Root admission. Unsupported legacy DATA
+// retains its behavior: failed observations are deferred to the SDK Root consumer.
+type PreparedTaskIntent = {
+	source: CompiledTask; sourceBinding: string; cwd: string; run: WorkflowRunRecord; task: WorkflowTaskRunRecord;
+	attempt: string; assert: () => void;
+};
+const preparedTaskIntents = new WeakMap<CompiledTask, PreparedTaskIntent>();
+const intentFailure = (): never => { throw new Error("Goal full compiler intent unavailable or changed"); };
+function deferredIntentObservation(observe: () => () => void): () => void {
+	try {
+		const check = observe(); check();
+		let failed = false, failure: unknown;
+		return () => {
+			if (failed) throw failure;
+			try { check(); } catch (error) { failed = true; failure = error; throw error; }
+		};
+	} catch (error) { return () => { throw error; }; }
+}
+/** Fail-only consumer of an actual lowering; a hash/clone cannot enroll here. */
+export function assertOriginalPreparedTaskIntent(prepared: CompiledTask, sourceBinding: string,
+	cwd: string, run: WorkflowRunRecord, task: WorkflowTaskRunRecord, assertSource?: (source: CompiledTask) => void): void {
+	const intent = preparedTaskIntents.get(prepared);
+	if (!intent || intent.sourceBinding !== sourceBinding || intent.cwd !== cwd || intent.run !== run || intent.task !== task) return intentFailure();
+	intent.assert(); // validate own DATA descriptors before reading attempt fields
+	if (intent.attempt !== workflowTaskAttemptIdentity(task, workflowTaskSessionId(run, task))) {
+		intent.assert = intentFailure; // an observed retired attempt cannot be repaired by restoring DATA
+		return intentFailure();
+	}
+	assertSource?.(intent.source); // the consumer must prove its OWN private source membership
+	intent.assert();
+}
+
 export async function prepareDagTask(
 	cwd: string,
 	run: WorkflowRunRecord,
@@ -1085,15 +1120,50 @@ export async function prepareDagTask(
 	// Canonical profile binding is taken from the frozen compiled task; the
 	// native host policy only lowers the launch copy.
 	const sourceTask = compiledFlow.tasks[index]!;
+	const task = run.tasks[index]!;
 	const canonical = workflowTaskProfileBinding(sourceTask);
+	let sourceBinding = "", attempt = "";
+	const checkSource = deferredIntentObservation(() => {
+		const check = captureLaunchData(sourceTask);
+		sourceBinding = workflowDefinitionFingerprint(sourceTask);
+		return check;
+	});
+	// Only the inputs used by this lowering, not the mutable run/Goal record.
+	const launchInputs = () => [...launchDataFields(run, ["runId", "cwd", "nativeHost"]),
+		...launchDataFields(task, ["taskId", "specId", "cwd", "files", "worktree", "runtime", "tools",
+			"generation", "sourceGeneration", "artifactGraph", "dynamicGenerated", "foreachGenerated",
+			"outputRetry", "launchRetry", "resumeEvents", "foreachBatch"])];
+	const checkLaunchInputs = deferredIntentObservation(() => {
+		const pinned = launchInputs(), check = captureLaunchData(pinned);
+		attempt = workflowTaskAttemptIdentity(task, workflowTaskSessionId(run, task));
+		return () => {
+			check(); if (launchInputs().some((value, i) => !Object.is(value, pinned[i]))) return intentFailure();
+		};
+	});
+	const checkProduction = deferredIntentObservation(() => {
+		checkSource(); checkLaunchInputs(); // never evaluate unsupported legacy accessors
+		const dependencies = sourceTask.contextDependsOn ?? sourceTask.dependsOn ?? [];
+		const sources = run.tasks.filter(value => dependencies.includes(value.specId));
+		const checks = sources.map(value => captureLaunchData(value));
+		return () => {
+			checkSource(); checkLaunchInputs(); checks.forEach(value => value());
+			if (compiledFlow.tasks[index] !== sourceTask || run.tasks[index] !== task ||
+				sources.some(value => run.tasks.find(current => current.specId === value.specId) !== value)) return intentFailure();
+		};
+	});
 	const compiledTask = prepareWorkflowNativeTaskPolicy(sourceTask, run.nativeHost);
 	const seal = (prepared: CompiledTask): CompiledTask => {
 		if (workflowTaskProfileBinding(sourceTask) !== canonical)
 			throw new Error("Canonical task profile changed during launch preparation");
 		preparedTaskProfiles.set(prepared, { source: sourceTask, canonical, launch: workflowTaskProfileBinding(prepared) });
+		const assert = deferredIntentObservation(() => {
+			checkProduction(); // return-time check of the pre-await source and slots
+			const result = captureLaunchData(prepared);
+			return () => { checkSource(); checkLaunchInputs(); result(); };
+		});
+		preparedTaskIntents.set(prepared, { source: sourceTask, sourceBinding, cwd, run, task, attempt, assert });
 		return prepared;
 	};
-	const task = run.tasks[index]!;
 	const contextDependsOn =
 		compiledTask.contextDependsOn ?? compiledTask.dependsOn ?? [];
 	if (compiledTask.artifactGraph?.enabled) {
@@ -2012,6 +2082,16 @@ export async function prepareArtifactGraphRetryTask(
 	task: WorkflowTaskRunRecord,
 	preparedTask: CompiledWorkflow["tasks"][number],
 ): Promise<CompiledWorkflow["tasks"][number]> {
+	const parentIntent = preparedTaskIntents.get(preparedTask);
+	const checkParent = parentIntent ? deferredIntentObservation(() => {
+		assertOriginalPreparedTaskIntent(preparedTask, parentIntent.sourceBinding, cwd, parentIntent.run, task);
+		return () => assertOriginalPreparedTaskIntent(preparedTask, parentIntent.sourceBinding, cwd, parentIntent.run, task);
+	}) : intentFailure;
+	const retryFields = () => launchDataFields(task, ["cwd", "files", "outputRetry", "launchRetry", "resumeEvents", "foreachBatch"]);
+	const checkRetry = deferredIntentObservation(() => {
+		const pinned = retryFields(), check = captureLaunchData(pinned);
+		return () => { check(); if (retryFields().some((value, i) => !Object.is(value, pinned[i]))) return intentFailure(); };
+	});
 	const invalidAttempt = task.outputRetry?.attempts
 		? `${dirname(fromProjectPath(cwd, task.files.result))}/raw.invalid-attempt-${task.outputRetry.attempts}.md`
 		: fromProjectPath(cwd, task.files.output);
@@ -2059,6 +2139,14 @@ export async function prepareArtifactGraphRetryTask(
 	const original = preparedTaskProfiles.get(preparedTask);
 	if (original && original.launch === workflowTaskProfileBinding(retryTask))
 		preparedTaskProfiles.set(retryTask, original);
+	if (parentIntent) {
+		const assert = deferredIntentObservation(() => {
+			checkParent(); checkRetry(); // recheck the exact parent after readFile
+			const check = captureLaunchData(retryTask);
+			return () => { checkParent(); check(); };
+		});
+		preparedTaskIntents.set(retryTask, { ...parentIntent, assert });
+	}
 	return retryTask;
 }
 

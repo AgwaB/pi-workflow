@@ -298,13 +298,18 @@ Typing `/workflow goal ` suggests its subcommands, and `/workflow goal run `
 suggests saved workflow names.
 
 **Consent screen.** Running a Goal shows one plain-language summary titled *Run
-this Goal?* above the choices *Run this Goal* and *Cancel* (plus *Change something*
-for a draft prepared by Pi): the name and objective, this run's request, when it is
-finished (each check as a sentence: the command and its sandbox, the rubric
-statement, your condition, or the exact value), the files it may change and the
-ones it never changes, what happens when it succeeds (copied into your files or kept
-in a separate copy), other workflows it may run, the limits (tries, model requests,
-cost, Fast), the models, and for a recovery what it continues from. Nothing is sent
+this Goal?* above the choices *Run*, *Change* and *Cancel*. *Change* never starts
+anything: for a draft prepared by Pi it hands your change back to Pi; elsewhere it
+leaves your change in the editor to send. The summary reads top to bottom: the name
+and request, when it is finished (each check as a sentence: the command and its
+sandbox, the rubric statement, your condition, or the exact value), the files it may
+change and the ones it never changes, *Models* (work model, paid trial model, effort,
+output tokens and planned requests, and the sign-in extension), *Limits* (model
+requests in total, tries, and one estimated cost line — an upper-bound estimate at
+list price, not a spending cap; unknown prices refuse paid requests), *Safety* (where
+it runs and what happens to your files), other workflows it may run, for a recovery
+what it continues from, and one closing sentence. Technical detail (container image,
+byte sizes, counting level) is listed last under *Details*. Nothing is sent
 to a model before you confirm. The consent stays bound to the exact definition,
 which remains in the saved file and the run record. While a
 Goal runs, the *Active workflows* line below the editor shows its attempt, phase and
@@ -1971,3 +1976,11 @@ tools.
 
 - Object-form custom tool `extensions` are merged with built-in mappings and deduplicated for the subagent launch.
 - Web calls can still fail when network access, provider credentials, browser state, or quota are unavailable; research workflows should report those limits instead of guessing.
+
+### Goal execution requirements (paid trials)
+
+- Paid Goal trials run only on Pi **1.5.2** with its bundled SDK root. Any other version is refused with `GOAL_SDK_HOST_INSTALLED_1_5_2_REQUIRED` (an unusual SDK root with `GOAL_SDK_HOST_EXACT_SDK_ROOT_REQUIRED`); upgrading Pi therefore disables paid lanes until support is added — offline-only Goals are unaffected.
+- A provider registered by a sign-in extension must be the owner-approved pinned extension version; otherwise paid trials are refused.
+- Execution fields: `mode: "offline-only"` never sends paid requests (no request plan or request benchmark allowed); `outputPaths` lists the exact files a Goal may produce; `requestPlan` declares the sealed paid request plan (models, ceiling, cost) shown in the single Goal consent. Unknown prices refuse paid trials.
+- The consent Details view shortens the image id to 12 hex characters for display; consent still binds the full definition.
+- The owner-local initial SDK lane is not part of the package. It is enabled only by `PI_WORKFLOW_GOAL_INITIAL_SDK_CONFIG` (absolute path to a JSON file with `sdkPackage` and `node`) or an untracked `internal/goal-initial-sdk.json`; without it the lane is refused.

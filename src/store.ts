@@ -79,6 +79,8 @@ const runLeaseContext = new AsyncLocalStorage<{
 	ownerId: string;
 	abortSignal: AbortSignal;
 	abortLease: (error: unknown) => void;
+	// Private to this exact lease invocation; never copied to persisted DATA.
+	afterReleaseQueue?: { open: boolean; observers: Set<(released: boolean) => void> };
 }>();
 type RunLeaseTestHooks = {
 	heartbeatIntervalMs?: number;
@@ -1484,6 +1486,59 @@ export type RunLeaseReleasedObserver = (observation: Readonly<{
 	cwd: string; runId: string;
 }>) => undefined;
 
+/** A wait-only physical-release observation, NOT launch/SDK/H1 authority. */
+export interface RunLeaseAfterReleaseWait {
+	wait(signal: AbortSignal): Promise<void>;
+	retire(): void;
+}
+
+/** Register only under the exact live lease with an original afterRelease
+ * owner. No caller receives a release setter. ALS exit, READY and records cannot
+ * settle this wait; only withRunLease's successful physical-release branch can. */
+export function queueRunLeaseAfterRelease(cwd: string, runId: string): RunLeaseAfterReleaseWait {
+	const lease = runLeaseContext.getStore();
+	const queue = lease?.afterReleaseQueue;
+	if (!lease || lease.cwd !== cwd || lease.runId !== runId ||
+		lease.abortSignal.aborted || !queue?.open)
+		throw new Error("Run lease release wait requires the original live afterRelease owner");
+	let phase: "pending" | "released" | "retired" = "pending";
+	const waiters = new Set<(released: boolean) => void>();
+	const settle = (released: boolean): void => {
+		if (phase !== "pending") return;
+		phase = released ? "released" : "retired";
+		queue.observers.delete(settle);
+		for (const waiter of waiters) waiter(released);
+		waiters.clear();
+	};
+	queue.observers.add(settle);
+	return Object.freeze({
+		wait(signal: AbortSignal): Promise<void> {
+			if (signal.aborted || phase === "retired")
+				return Promise.reject(new Error("Run lease release wait refused"));
+			if (phase === "released") return Promise.resolve();
+			return new Promise<void>((resolve, reject) => {
+				const finish = (released: boolean): void => {
+					clearTimeout(timer);
+					signal.removeEventListener("abort", abort);
+					waiters.delete(finish);
+					if (released) resolve();
+					else reject(new Error("Run lease release wait refused"));
+				};
+				const abort = () => finish(false);
+				// Same 30s ceiling as the existing authenticated active exchange.
+				const timer = setTimeout(abort, 30_000);
+				waiters.add(finish);
+				signal.addEventListener("abort", abort, { once: true });
+				if (signal.aborted) abort();
+			});
+		},
+		retire() {
+			if (phase === "released") phase = "retired";
+			else settle(false);
+		},
+	});
+}
+
 export async function withRunLease<T>(
 	cwd: string,
 	runId: string,
@@ -1500,6 +1555,8 @@ export async function withRunLease<T>(
 	const lock = await acquireLock(lockFile, ownerId);
 	if (!lock) return undefined;
 	let callerOutcomeSettled = false, actionSucceeded = false;
+	const afterReleaseQueue = afterRelease
+		? { open: true, observers: new Set<(released: boolean) => void>() } : undefined;
 	try {
 		const abortController = new AbortController();
 		const abortLease = (error: unknown): void => {
@@ -1585,6 +1642,7 @@ export async function withRunLease<T>(
 				ownerId,
 				abortSignal: abortController.signal,
 				abortLease,
+				afterReleaseQueue,
 			},
 			() => action(abortController.signal),
 		);
@@ -1606,6 +1664,7 @@ export async function withRunLease<T>(
 		callerOutcomeSettled = true;
 		throw error;
 	} finally {
+		if (afterReleaseQueue) afterReleaseQueue.open = false;
 		if (heartbeatTimer) clearInterval(heartbeatTimer);
 		heartbeatTimer = undefined;
 		await heartbeatInFlight?.catch(() => undefined);
@@ -1616,14 +1675,21 @@ export async function withRunLease<T>(
 		} catch (releaseError) {
 			if (!callerOutcomeSettled) throw releaseError;
 		}
-		if (actionSucceeded && releaseConfirmed && afterRelease) {
-			const result: unknown = outsideRunLeaseContext(() => afterRelease(Object.freeze({ cwd, runId })));
-			if (result !== undefined) {
-				if (types.isPromise(result) && Object.getPrototypeOf(result) === Promise.prototype &&
-					!Object.hasOwn(result, "constructor"))
-					void Promise.prototype.then.call(result, undefined, () => undefined);
-				throw new Error("Post-release observer must return undefined synchronously");
+		try {
+			if (actionSucceeded && releaseConfirmed && afterRelease) {
+				const result: unknown = outsideRunLeaseContext(() => afterRelease(Object.freeze({ cwd, runId })));
+				if (result !== undefined) {
+					if (types.isPromise(result) && Object.getPrototypeOf(result) === Promise.prototype &&
+						!Object.hasOwn(result, "constructor"))
+						void Promise.prototype.then.call(result, undefined, () => undefined);
+					throw new Error("Post-release observer must return undefined synchronously");
+				}
+				for (const observer of afterReleaseQueue?.observers ?? []) observer(true);
 			}
+		} finally {
+			// Failed action, missing release, or failed observer cannot strand drain.
+			for (const observer of afterReleaseQueue?.observers ?? []) observer(false);
+			afterReleaseQueue?.observers.clear();
 		}
 	}
 }
@@ -2130,6 +2196,29 @@ function goalProfileCaptureInventory(run: WorkflowRunRecord): string {
 	return inventory;
 }
 
+// A run writer may hold a record it freshly re-read from disk (for example the
+// subagent refresh that binds a pending tool-result budget), so comparing the
+// disk inventory with that in-memory copy cannot detect replaced custody. The
+// compiled policy definition is the sealed owner identity: a published profile
+// configuration whose fingerprint no longer names it is never republished.
+async function assertGoalProfileCustodySealed(
+	run: WorkflowRunRecord,
+	compiled: () => Promise<CompiledWorkflow | undefined>,
+): Promise<void> {
+	const captures = run.tasks.filter(task => task.goalProfileConfiguration !== undefined);
+	if (captures.length === 0) return;
+	const definition = await compiled();
+	// Pre-compile publication has no sealed definition yet; inventory checks apply.
+	if (!definition) return;
+	for (const task of captures) {
+		const policy = definition.tasks.find(candidate => candidate.id === task.specId);
+		const sealed = policy?.goal?.definitionFingerprint;
+		if (typeof sealed !== "string" || sealed === "" ||
+			task.goalProfileConfiguration?.policyDefinitionFingerprint !== sealed)
+			throw new Error("Goal profile configuration custody changed; run writes cannot republish replaced policy authority");
+	}
+}
+
 export async function writeRunRecord(
 	cwd: string,
 	run: WorkflowRunRecord,
@@ -2229,6 +2318,8 @@ export async function writeRunRecord(
 	Object.assign(run, derived);
 	if (isTerminalWorkflowStatus(run.status)) run.usage = runUsageRollup(run);
 	const proposedProfiles = goalProfileCaptureInventory(run);
+	let sealedDefinition: Promise<CompiledWorkflow | undefined> | undefined;
+	const compiledDefinition = () => sealedDefinition ??= readCompiledWorkflow(cwd, run.runId);
 	let observedPublication = !firstWrite;
 	const assertPublishedRunCurrent = async () => {
 		authorityFence?.();
@@ -2251,6 +2342,8 @@ export async function writeRunRecord(
 			throw new Error("workflow ancestry is immutable after publication");
 		if (goalProfileCaptureInventory(previous) !== proposedProfiles)
 			throw new Error("Goal profile configuration changed; ordinary run writes cannot replace durable capture evidence");
+		await assertGoalProfileCustodySealed(previous, compiledDefinition);
+		authorityFence?.();
 	};
 	if (firstWrite) {
 		const topology = await acquireWorkflowTopologyLease(

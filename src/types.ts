@@ -1019,6 +1019,8 @@ export interface LaunchBootstrapProvenanceRecordBase {
 	};
 	effectiveLaunch: {
 		noExtensions?: true;
+		/** Full explicit bootstrap descriptor digest; absence preserves old bytes. */
+		headlessBootstrapSha256?: string;
 		extensions: Array<{
 			pathSha256: string;
 			generated?: {
@@ -1101,7 +1103,7 @@ export interface WorkflowLaunchAuthorityGrant {
 export interface WorkflowLaunchAuthorityRecord {
 	grant: WorkflowLaunchAuthorityGrant;
 	state:
-		| { phase: "issued" }
+		| { phase: "issued"; capacityDeferred?: true } // denial-only history; never launch authority
 		| { phase: "registered" }
 		| {
 				phase: "consumed";

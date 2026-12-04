@@ -451,13 +451,18 @@ function validateAuthority(value: unknown, path: string, issues: ValidationIssue
 	const executionEffects = ["execute-offline", "request-benchmark"];
 	const effects = Array.isArray(authority.allowedEffects) ? authority.allowedEffects : [];
 	if (Object.hasOwn(authority, "execution")) {
+		let offlineOnly = false;
 		try {
-			parseGoalExecutionAuthority(authority.execution,
-				Array.isArray(authority.allowedPaths) ? authority.allowedPaths as string[] : []);
+			offlineOnly = parseGoalExecutionAuthority(authority.execution,
+				Array.isArray(authority.allowedPaths) ? authority.allowedPaths as string[] : []).mode === "offline-only";
 		} catch (error) {
 			issues.push({ path: `${path}.execution`, message: error instanceof Error ? error.message : "invalid execution authority" });
 		}
-		if (!["read", "candidate-write", "verify", ...executionEffects].every(effect => effects.includes(effect)))
+		if (offlineOnly) {
+			if (!["read", "candidate-write", "verify", "execute-offline"].every(effect => effects.includes(effect)) ||
+				effects.includes("request-benchmark"))
+				issues.push({ path: `${path}.execution`, message: "offline-only requires read, candidate-write, verify and execute-offline; request-benchmark is forbidden" });
+		} else if (!["read", "candidate-write", "verify", ...executionEffects].every(effect => effects.includes(effect)))
 			issues.push({ path: `${path}.execution`, message: "requires explicit scoped read, candidate-write, verify, execute-offline and request-benchmark effects" });
 	} else if (executionEffects.some(effect => effects.includes(effect))) {
 		issues.push({ path: `${path}.execution`, message: "execution effects require an exact opt-in execution declaration" });

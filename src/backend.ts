@@ -25,6 +25,9 @@ export interface PreparedWorkflowTaskLaunch {
 	extensions: string[];
 	/** Sealed explicit-only discovery; absent preserves legacy additive loading. */
 	noExtensions?: true;
+	/** Inactive explicit source DATA, sealed into original launch provenance.
+	 * No discovery, issuer, auth/physical-release proof or automatic selection. */
+	headlessBootstrap?: import("./workflow-headless-bootstrap.js").WorkflowHeadlessBootstrapV1;
 	nativeHost?: import("./workflow-native-host-context.js").WorkflowNativeHostContext;
 	/** Present only for a versioned compiled task and sealed before launch. */
 	resourcePolicy?: WorkflowResourcePolicy;

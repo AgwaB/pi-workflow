@@ -40,6 +40,8 @@ const MAX_FILES = 10_000;
 const MAX_INPUT_BYTES = 512 * 1024 * 1024;
 const BOOTSTRAP =
 	'import runpy,sys; p=sys.argv[1]; sys.argv=[p]; sys.path.insert(0,"/input"); runpy.run_path(p,run_name="__main__")';
+// Host-selected inert process, never derived from runner frames or scorer DATA.
+const KEEPER = "import time; time.sleep(2147483647)";
 const INSPECT =
 	'{"id":{{json .Id}},"name":{{json .Name}},"image":{{json .Image}},"labels":{{json .Config.Labels}},"state":{{json .State}}}';
 
@@ -94,6 +96,35 @@ export interface GoalDockerJobOptions {
 	 * free; it can receive cancellation when its bounded observation expires.
 	 */
 	readonly assertCurrent: (signal: AbortSignal) => void | Promise<void>;
+}
+export type GoalDockerScoredJobOptions = GoalDockerJobOptions & {
+	readonly scorer: {
+		readonly path: string;
+		readonly sha256: string;
+		readonly maximumInputBytes: number;
+		/** Trusted synchronous getter over already-ready DATA, not preparation work. */
+		input(): string;
+	};
+};
+export interface GoalDockerScoredJobResult {
+	readonly schema: "goal-docker-scored-job-v1";
+	readonly job: GoalDockerJobResult;
+	readonly entry: {
+		readonly exitCode: number | null;
+		readonly signal: string | null;
+		readonly closed: boolean;
+	} | null;
+	readonly scorer: {
+		readonly path: string;
+		readonly sha256: string;
+		readonly inputSha256: string;
+		readonly inputBytes: number;
+		readonly exitCode: number | null;
+		readonly signal: string | null;
+		readonly closed: boolean;
+		readonly stdout: GoalDockerStreamEvidence;
+		readonly stderr: GoalDockerStreamEvidence;
+	} | null;
 }
 export interface GoalDockerCommandRequest {
 	readonly executable: string;
@@ -173,6 +204,169 @@ export interface GoalDockerJobResult {
 	readonly stderr: GoalDockerStreamEvidence;
 	readonly errors: readonly string[];
 	readonly bridge?: GoalExecutionBridgeEvidence;
+}
+
+interface ScoredOutputCustody {
+	readonly path: string;
+	readonly bytes: number;
+	readonly sha256: string;
+	readonly version: string;
+	readonly checkDirectories: () => Promise<void>;
+}
+interface ScoredMode {
+	readonly descriptor: GoalDockerScoredJobOptions["scorer"];
+	entry: GoalDockerScoredJobResult["entry"];
+	scorer: GoalDockerScoredJobResult["scorer"];
+	output: ScoredOutputCustody | null;
+}
+// No serializable option flag, result copy, or actor JSON selects this lifecycle.
+const scoredInputs = new WeakMap<GoalDockerJobOptions, ScoredMode>();
+const scoredResults = new WeakMap<
+	GoalDockerScoredJobResult,
+	ScoredOutputCustody | null
+>();
+
+/** Fixed host opt-in. Snapshot exact descriptors before filesystem/daemon effects. */
+export async function runGoalDockerScoredJob(
+	input: GoalDockerScoredJobOptions,
+	transport: GoalDockerCommandTransport = spawnDocker,
+): Promise<GoalDockerScoredJobResult> {
+	const data = record(input);
+	exactKeys(data, [
+		"dockerExecutable",
+		"daemonEndpoint",
+		"imageId",
+		"inputRoot",
+		"manifest",
+		"expectedManifestSha256",
+		"entryPath",
+		"evidenceRoot",
+		"limits",
+		"assertCurrent",
+		"scorer",
+		...(Object.hasOwn(data, "signal") ? ["signal"] : []),
+		...(Object.hasOwn(data, "bridge") ? ["bridge"] : []),
+	]);
+	const scorer = record(data.scorer);
+	exactKeys(scorer, ["path", "sha256", "maximumInputBytes", "input"]);
+	pathCheck(scorer.path);
+	if (
+		!scorer.path.endsWith(".py") ||
+		scorer.path === data.entryPath ||
+		!digest(scorer.sha256) ||
+		!integer(scorer.maximumInputBytes, 1, 64 * 1024 * 1024) ||
+		typeof scorer.input !== "function" ||
+		types.isProxy(scorer.input) ||
+		types.isAsyncFunction(scorer.input) ||
+		types.isGeneratorFunction(scorer.input)
+	)
+		throw new Error("Exact distinct synchronous scorer descriptor required");
+	const { scorer: _scorer, ...baseData } = data;
+	// SAFETY: exact own fields were checked above; optionsCopy validates every base value.
+	const base = optionsCopy(baseData as unknown as GoalDockerJobOptions);
+	if (
+		!base.manifest.files.some(
+			(file) => file.path === scorer.path && file.sha256 === scorer.sha256,
+		)
+	)
+		throw new Error("Scorer is not the exact committed manifest member");
+	const mode: ScoredMode = {
+		descriptor: Object.freeze({
+			path: scorer.path,
+			sha256: scorer.sha256,
+			maximumInputBytes: scorer.maximumInputBytes,
+			input: scorer.input as GoalDockerScoredJobOptions["scorer"]["input"],
+		}),
+		entry: null,
+		scorer: null,
+		output: null,
+	};
+	scoredInputs.set(base, mode);
+	let job: GoalDockerJobResult;
+	try {
+		job = await runGoalDockerJob(base, transport);
+	} finally {
+		scoredInputs.delete(base);
+	}
+	const result: GoalDockerScoredJobResult = Object.freeze({
+		schema: "goal-docker-scored-job-v1",
+		job,
+		entry: mode.entry,
+		scorer: mode.scorer,
+	});
+	scoredResults.set(
+		result,
+		job.status === "completed" &&
+			job.settled &&
+			job.evidenceStatus === "sealed" &&
+			mode.scorer?.closed &&
+			mode.scorer.exitCode === 0 &&
+			mode.scorer.signal === null &&
+			mode.scorer.stdout.complete &&
+			mode.scorer.stderr.complete
+			? mode.output
+			: null,
+	);
+	return result;
+}
+
+/** Read original complete raw scorer DATA; public JSON is never a read handle. */
+export async function readGoalDockerScoredOutput(
+	result: GoalDockerScoredJobResult,
+): Promise<string> {
+	// WeakMap membership precedes ALL caller field/descriptor access, including proxies.
+	if (!scoredResults.has(result))
+		throw new Error("Original issued scored result required");
+	const owned = scoredResults.get(result);
+	if (!owned) throw new Error("Complete settled scorer output unavailable");
+	await owned.checkDirectories();
+	const before = await lstat(owned.path, { bigint: true });
+	if (
+		!before.isFile() ||
+		before.nlink !== 1n ||
+		before.uid !== BigInt(process.getuid!()) ||
+		(before.mode & 0o7777n) !== 0o400n ||
+		version(before) !== owned.version ||
+		(await realpath(owned.path)) !== owned.path
+	)
+		throw new Error("Scorer output custody changed");
+	const fd = await open(
+		owned.path,
+		constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+	);
+	try {
+		if (version(await fd.stat({ bigint: true })) !== owned.version)
+			throw new Error("Scorer output descriptor changed");
+		const bytes = Buffer.alloc(owned.bytes),
+			hash = createHash("sha256");
+		let offset = 0;
+		while (offset < bytes.length) {
+			const read = await fd.read(
+				bytes,
+				offset,
+				Math.min(64 * 1024, bytes.length - offset),
+				offset,
+			);
+			if (!read.bytesRead) throw new Error("Scorer output incomplete");
+			hash.update(bytes.subarray(offset, offset + read.bytesRead));
+			offset += read.bytesRead;
+		}
+		const extra = await fd.read(Buffer.alloc(1), 0, 1, offset);
+		if (
+			extra.bytesRead ||
+			hash.digest("hex") !== owned.sha256 ||
+			version(await fd.stat({ bigint: true })) !== owned.version ||
+			version(await lstat(owned.path, { bigint: true })) !== owned.version ||
+			(await realpath(owned.path)) !== owned.path
+		)
+			throw new Error("Scorer output bytes, EOF, or pathname changed");
+		await owned.checkDirectories();
+		return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+			bytes,
+		);
+	} finally {
+		await fd.close();
+	}
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -723,6 +917,7 @@ function capture(
 	path: string,
 	maximum: number,
 	interrupt: (status: GoalDockerJobStatus, reason: string) => void,
+	sealed?: (info: BigIntStats, bytes: number, sha256: string) => void,
 ): Capture {
 	const fd = openSync(
 		path,
@@ -812,6 +1007,7 @@ function capture(
 				fchmodSync(fd, 0o400);
 				fsyncSync(fd);
 				await assertNamed();
+				sealed?.(fstatSync(fd, { bigint: true }), bytes, observedHash);
 				sha256 = observedHash;
 			} catch {
 				failure = "Evidence finalization failed";
@@ -854,6 +1050,145 @@ interface CommandOutcome extends GoalDockerCommandResult {
 	overflow: boolean;
 }
 
+/** Strict, bounded daemon top DATA: exactly one root and its one keeper child.
+ * This operational census is not kernel containment or authority to signal PIDs. */
+function idleCensus(text: string): string {
+	if (text.length > 1024 || !/^[ \t]*PID[ \t]+PPID[ \t]*\n/.test(text))
+		throw new Error("Unknown keeper process census");
+	const lines = text.replace(/\n$/, "").split("\n").slice(1);
+	if (lines.length !== 2)
+		throw new Error("Keeper census must contain init and keeper only");
+	const rows = lines.map((line) => {
+		const match = /^[ \t]*([1-9][0-9]*)[ \t]+(0|[1-9][0-9]*)[ \t]*$/.exec(line);
+		if (!match) throw new Error("Unknown keeper process census row");
+		const pid = Number(match[1]),
+			ppid = Number(match[2]);
+		if (
+			!integer(pid, 1, Number.MAX_SAFE_INTEGER) ||
+			!integer(ppid, 0, Number.MAX_SAFE_INTEGER) ||
+			pid === ppid
+		)
+			throw new Error("Invalid keeper process identity");
+		return { pid, ppid };
+	});
+	if (rows[0].pid === rows[1].pid)
+		throw new Error("Duplicate keeper process identity");
+	const roots = rows.filter(
+		(row) => !rows.some((other) => other.pid === row.ppid),
+	);
+	if (roots.length !== 1 || !rows.some((row) => row.ppid === roots[0].pid))
+		throw new Error("Unknown init/keeper relationship");
+	return rows
+		.sort((a, b) => a.pid - b.pid)
+		.map((row) => `${row.pid}:${row.ppid}`)
+		.join(",");
+}
+
+/** One write, one final stdin close, no bridge parser and no retry. Only this
+ * fixed-owned write is observed; an uncooperative port remains UNKNOWN. */
+function scorerStdin(text: string, signal: AbortSignal) {
+	const life = new AbortController();
+	let connected = false,
+		terminal = false,
+		delivered = false,
+		active = false,
+		unresolved = false;
+	let port: Parameters<GoalExecutionBridge["connect"]>[0] | undefined;
+	let resolveDone!: () => void;
+	const done = new Promise<void>((resolve) => {
+		resolveDone = resolve;
+	});
+	const retire = () => {
+		signal.removeEventListener("abort", stopped);
+		resolveDone();
+	};
+	const fail = () => {
+		if (terminal) return;
+		terminal = true;
+		unresolved ||= active;
+		life.abort();
+		try {
+			port?.close("failed");
+		} catch {
+			unresolved = true;
+		}
+		retire();
+	};
+	const stopped = () => fail();
+	signal.addEventListener("abort", stopped, { once: true });
+	if (signal.aborted) fail();
+	const stdin: Pick<GoalExecutionBridge, "connect" | "end" | "abort"> =
+		Object.freeze({
+			connect(value) {
+				if (connected || terminal || signal.aborted) {
+					delivered = false;
+					unresolved ||= active;
+					try {
+						value.close("failed");
+					} catch {
+						unresolved = true;
+					}
+					fail();
+					return;
+				}
+				connected = true;
+				port = value;
+				active = true;
+				try {
+					const pending: unknown = port.write(text, life.signal);
+					if (
+						types.isProxy(pending) ||
+						!types.isPromise(pending) ||
+						Object.getPrototypeOf(pending) !== Promise.prototype ||
+						Object.hasOwn(pending, "constructor")
+					)
+						throw new Error("Native one-shot stdin write required");
+					void Promise.prototype.then.call(
+						pending,
+						() => {
+							active = false;
+							if (terminal) return;
+							if (signal.aborted) {
+								fail();
+								return;
+							}
+							try {
+								port!.close("final");
+							} catch {
+								fail();
+								return;
+							}
+							delivered = true;
+							terminal = true;
+							retire();
+						},
+						() => {
+							active = false;
+							fail();
+						},
+					);
+				} catch {
+					unresolved = true;
+					active = false;
+					fail();
+				}
+			},
+			end() {
+				if (!delivered) fail();
+			},
+			abort() {
+				fail();
+			},
+		});
+	return {
+		stdin,
+		async drain() {
+			await done;
+			return { delivered, settled: !unresolved && !active };
+		},
+	};
+}
+
 /** Offline authority only. No registration, credentials, provider transport, pull,
  * build, arbitrary command, image entrypoint, writable bind, or effect protocol.
  * Validation/storage-setup failures reject before Docker is touched. Operational
@@ -864,6 +1199,7 @@ export async function runGoalDockerJob(
 	input: GoalDockerJobOptions,
 	transport: GoalDockerCommandTransport = spawnDocker,
 ): Promise<GoalDockerJobResult> {
+	const scored = scoredInputs.get(input);
 	const options = optionsCopy(input),
 		start = performance.now(),
 		deadline = start + options.limits.wallMs;
@@ -936,6 +1272,12 @@ export async function runGoalDockerJob(
 		Math.max(1, deadline - performance.now()),
 	);
 	let stdout: Capture | undefined, stderr: Capture | undefined;
+	let scoreStdout: Capture | undefined, scoreStderr: Capture | undefined;
+	let entryStdoutBytes = 0,
+		entryStderrBytes = 0,
+		scorerComplete = false;
+	let scoreCommand: CommandOutcome | undefined;
+	let scoreInput: { bytes: number; sha256: string } | undefined;
 	let bridgeEvidence: GoalExecutionBridgeEvidence | undefined;
 	let created = false,
 		id: string | null = null,
@@ -953,6 +1295,7 @@ export async function runGoalDockerJob(
 		argv: readonly string[],
 		cleanupCommand = false,
 		attached = false,
+		scoring?: ReturnType<typeof scorerStdin>,
 	): Promise<CommandOutcome> {
 		await assertEvidence();
 		const commandAbort = new AbortController();
@@ -969,8 +1312,10 @@ export async function runGoalDockerJob(
 		let outputBytes = 0,
 			overflow = false,
 			accepting = true;
-		const bridge = attached && options.bridge
-			? createGoalExecutionBridge(options.bridge, commandAbort.signal) : undefined;
+		const bridge =
+			attached && !scoring && options.bridge
+				? createGoalExecutionBridge(options.bridge, commandAbort.signal)
+				: undefined;
 		const bridgeDone = bridge?.drain().then((evidence) => {
 			bridgeEvidence = evidence;
 			if (evidence.phase !== "completed")
@@ -979,7 +1324,17 @@ export async function runGoalDockerJob(
 		const receive = (stream: "stdout" | "stderr", chunk: Buffer) => {
 			if (!accepting) return;
 			if (attached) {
-				(stream === "stdout" ? stdout : stderr)!.add(chunk);
+				if (!scoring) {
+					if (stream === "stdout") entryStdoutBytes += chunk.length;
+					else entryStderrBytes += chunk.length;
+				}
+				(stream === "stdout"
+					? scoring
+						? scoreStdout
+						: stdout
+					: scoring
+						? scoreStderr
+						: stderr)!.add(chunk);
 				if (stream === "stdout" && bridge && !bridge.receive(chunk))
 					interrupt("failed", "Docker bridge refused stdout protocol/late frame");
 				return;
@@ -1032,8 +1387,17 @@ export async function runGoalDockerJob(
 						signal: commandAbort.signal,
 						onStdout: (chunk: Buffer) => receive("stdout", chunk),
 						onStderr: (chunk: Buffer) => receive("stderr", chunk),
-						...(bridge ? { stdin: Object.freeze({ connect: bridge.connect,
-							end: bridge.end, abort: bridge.abort }) } : {}),
+						...(bridge
+							? {
+									stdin: Object.freeze({
+										connect: bridge.connect,
+										end: bridge.end,
+										abort: bridge.abort,
+									}),
+								}
+							: scoring
+								? { stdin: scoring.stdin }
+								: {}),
 					}),
 				),
 			);
@@ -1061,7 +1425,9 @@ export async function runGoalDockerJob(
 		} finally {
 			accepting = false;
 			bridge?.end();
+			scoring?.stdin.end();
 			await bridgeDone;
+			if (scoring && !(await scoring.drain()).settled) localUncertain = true;
 			clearTimeout(timeout);
 			clearTimeout(emergency);
 			controller.signal.removeEventListener("abort", onAbort);
@@ -1201,6 +1567,11 @@ export async function runGoalDockerJob(
 				!["created", "exited"].includes(observed.state.Status)
 			)
 				throw new Error("Owned container is not confirmed removable");
+			if (scored) {
+				// These are the real keeper shutdown facts, never an entry/scorer zero.
+				exitCode = observed.state.ExitCode;
+				oomKilled = observed.state.OOMKilled;
+			}
 			const removed = await invoke(["container", "rm", id], true);
 			if (!commandOkay(removed) || removed.exitCode !== 0)
 				throw new Error("Owned container removal failed");
@@ -1213,6 +1584,188 @@ export async function runGoalDockerJob(
 			cleanup = { status: "retained", reason };
 			errors.push(reason);
 		}
+	}
+	async function runScoredStages(): Promise<void> {
+		if (!scored || !id) throw new Error("Private scored lifecycle unavailable");
+		const descriptor = scored.descriptor;
+		const active = () => {
+			if (performance.now() >= deadline)
+				interrupt("timed-out", "Docker job wall limit expired");
+			if (controller.signal.aborted) throw new Error("Scored job interrupted");
+		};
+		active();
+		const startedKeeper = await invoke(["container", "start", id]);
+		if (!commandOkay(startedKeeper) || startedKeeper.exitCode !== 0)
+			throw new Error("Keeper start failed");
+		const idle = async (expected?: string): Promise<string> => {
+			active();
+			await current();
+			const owned = await observe(id!);
+			if (
+				!owned ||
+				!owned.state.Running ||
+				owned.state.Dead ||
+				owned.state.Status !== "running" ||
+				owned.state.Error !== ""
+			)
+				throw new Error("Owned keeper is not running");
+			const top = await invoke(["container", "top", id!, "-eo", "pid,ppid"]);
+			if (!commandOkay(top) || top.exitCode !== 0 || top.stderr !== "")
+				throw new Error("Keeper process census unavailable");
+			const census = idleCensus(top.stdout);
+			if (expected !== undefined && census !== expected)
+				throw new Error("Keeper process census changed");
+			await current();
+			active();
+			return census;
+		};
+		const recheckInput = async () => {
+			active();
+			if ((await inspectInput(options, active)) !== inputVersion)
+				throw new Error("Immutable scored input snapshot changed");
+		};
+		const baseline = await idle();
+		await recheckInput();
+		await current();
+		active();
+		const entry = await invoke(
+			[
+				"container",
+				"exec",
+				"-i",
+				id,
+				"python3",
+				"-I",
+				"-B",
+				"-c",
+				BOOTSTRAP,
+				`/input/${options.entryPath}`,
+			],
+			false,
+			true,
+		);
+		scored.entry = Object.freeze({
+			exitCode: entry.exitCode,
+			signal: entry.signal,
+			closed: entry.closed,
+		});
+		attachmentComplete =
+			commandOkay(entry) &&
+			entry.exitCode === 0 &&
+			(!options.bridge || bridgeEvidence?.phase === "completed");
+		if (!attachmentComplete)
+			throw new Error("Entry exec or original bridge incomplete/UNKNOWN");
+		await idle(baseline);
+		await recheckInput();
+		await current();
+		active();
+		// Synchronous only: never join a source/construction/Root promise in cleanup.
+		const getInput = descriptor.input;
+		const text: unknown = getInput();
+		if (typeof text !== "string") {
+			// Observe a rejected ordinary native promise without awaiting/assimilating
+			// preparation work. Arbitrary thenables/getters are never consulted.
+			if (
+				!types.isProxy(text) &&
+				types.isPromise(text) &&
+				Object.getPrototypeOf(text) === Promise.prototype &&
+				!Object.hasOwn(text, "constructor")
+			)
+				void Promise.prototype.then.call(text, undefined, () => undefined);
+			throw new Error("Scorer input must be synchronous string DATA");
+		}
+		active();
+		const bytes = Buffer.byteLength(text, "utf8");
+		if (bytes > descriptor.maximumInputBytes)
+			throw new Error("Scorer input exceeds explicit byte bound");
+		const encoded = Buffer.from(text, "utf8");
+		if (
+			new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+				encoded,
+			) !== text
+		)
+			throw new Error("Scorer input is not lossless UTF-8");
+		scoreInput = {
+			bytes,
+			sha256: createHash("sha256").update(encoded).digest("hex"),
+		};
+		await recheckInput();
+		await idle(baseline);
+		await current();
+		scoreStdout = capture(
+			join(options.evidenceRoot, "scorer-stdout.bin"),
+			Math.max(0, options.limits.stdoutBytes - entryStdoutBytes),
+			interrupt,
+			(info, count, sha256) => {
+				if (
+					!info.isFile() ||
+					info.nlink !== 1n ||
+					info.uid !== BigInt(process.getuid!()) ||
+					(info.mode & 0o7777n) !== 0o400n ||
+					info.size !== BigInt(count)
+				)
+					throw new Error("Scorer output seal custody failed");
+				scored.output = Object.freeze({
+					path: join(options.evidenceRoot, "scorer-stdout.bin"),
+					bytes: count,
+					sha256,
+					version: version(info),
+					checkDirectories: async () => {
+						for (const [path, expected, mode] of [
+							[parent, parentInfo, parentInfo.mode & 0o7777n],
+							[options.evidenceRoot, evidenceInfo, 0o500n],
+							[config, configInfo, 0o500n],
+						] as const) {
+							const observed = await physicalDirectory(path);
+							if (
+								observed.dev !== expected.dev ||
+								observed.ino !== expected.ino ||
+								observed.uid !== expected.uid ||
+								(observed.mode & 0o7777n) !== mode
+							)
+								throw new Error("Scorer evidence directory custody changed");
+						}
+					},
+				});
+			},
+		);
+		scoreStderr = capture(
+			join(options.evidenceRoot, "scorer-stderr.bin"),
+			Math.max(0, options.limits.stderrBytes - entryStderrBytes),
+			interrupt,
+		);
+		active();
+		const writer = scorerStdin(text, controller.signal);
+		scoreCommand = await invoke(
+			[
+				"container",
+				"exec",
+				"-i",
+				id,
+				"python3",
+				"-I",
+				"-B",
+				"-c",
+				BOOTSTRAP,
+				`/input/${descriptor.path}`,
+			],
+			false,
+			true,
+			writer,
+		);
+		const written = await writer.drain();
+		if (
+			!commandOkay(scoreCommand) ||
+			scoreCommand.exitCode !== 0 ||
+			!written.delivered ||
+			!written.settled
+		)
+			throw new Error("Scorer exec or one-shot stdin incomplete/UNKNOWN");
+		await idle(baseline);
+		await recheckInput();
+		await current();
+		active();
+		scorerComplete = true;
 	}
 	try {
 		stdout = capture(
@@ -1262,7 +1815,7 @@ export async function runGoalDockerJob(
 		const args = [
 			"container",
 			"create",
-			...(options.bridge ? ["-i"] : []),
+			...(!scored && options.bridge ? ["-i"] : []),
 			"--pull=never",
 			"--name",
 			name,
@@ -1310,8 +1863,7 @@ export async function runGoalDockerJob(
 			"-I",
 			"-B",
 			"-c",
-			BOOTSTRAP,
-			`/input/${options.entryPath}`,
+			...(scored ? [KEEPER] : [BOOTSTRAP, `/input/${options.entryPath}`]),
 		];
 		if (controller.signal.aborted) throw new Error("Interrupted before create");
 		created = true; // An issued request is uncertain even if the CLI loses its reply.
@@ -1354,48 +1906,58 @@ export async function runGoalDockerJob(
 				}
 			}
 		})();
-		let attachment: CommandOutcome;
+		let attachment!: CommandOutcome;
 		try {
-			attachment = await invoke(
-				["container", "start", "--attach", ...(options.bridge ? ["-i"] : []), id],
-				false,
-				true,
-			);
+			if (scored) {
+				await runScoredStages();
+			} else
+				attachment = await invoke(
+					["container", "start", "--attach", ...(options.bridge ? ["-i"] : []), id],
+					false,
+					true,
+				);
 		} finally {
 			monitorDone = true;
 			clearTimeout(monitorTimer);
 			wakeMonitor?.();
 			await monitor;
 		}
-		if (controller.signal.aborted) throw new Error("Attached job interrupted");
-		const after = await observe(id);
-		if (
-			!after ||
-			after.state.Running ||
-			after.state.Dead ||
-			after.state.Status !== "exited" ||
-			after.state.Error !== ""
-		)
-			throw new Error("Container exit was not cleanly observed");
-		exitCode = after.state.ExitCode;
-		oomKilled = after.state.OOMKilled;
-		// A CLI operational error and a candidate failure can share the same code.
-		// Conservatively certify streams only after affirmative CLI success AND
-		// an independently observed zero container exit. Nonzero exits remain
-		// observed facts, with sealed but explicitly unqualified partial captures.
-		attachmentComplete = commandOkay(attachment) && attachment.exitCode === 0 &&
-			exitCode === 0 && (!options.bridge || bridgeEvidence?.phase === "completed");
-		if (!attachmentComplete)
-			throw new Error(
-				"Attached streams or Docker start failed; exit alone is insufficient",
-			);
-		await current();
-		if (
-			(await inspectInput(options, () => {
-				if (controller.signal.aborted) throw new Error("Interrupted");
-			})) !== inputVersion
-		)
-			throw new Error("Immutable input snapshot identity changed after execution");
+		if (!scored) {
+			if (controller.signal.aborted) throw new Error("Attached job interrupted");
+			const after = await observe(id);
+			if (
+				!after ||
+				after.state.Running ||
+				after.state.Dead ||
+				after.state.Status !== "exited" ||
+				after.state.Error !== ""
+			)
+				throw new Error("Container exit was not cleanly observed");
+			exitCode = after.state.ExitCode;
+			oomKilled = after.state.OOMKilled;
+			// A CLI operational error and a candidate failure can share the same code.
+			// Conservatively certify streams only after affirmative CLI success AND
+			// an independently observed zero container exit. Nonzero exits remain
+			// observed facts, with sealed but explicitly unqualified partial captures.
+			attachmentComplete =
+				commandOkay(attachment) &&
+				attachment.exitCode === 0 &&
+				exitCode === 0 &&
+				(!options.bridge || bridgeEvidence?.phase === "completed");
+			if (!attachmentComplete)
+				throw new Error(
+					"Attached streams or Docker start failed; exit alone is insufficient",
+				);
+			await current();
+			if (
+				(await inspectInput(options, () => {
+					if (controller.signal.aborted) throw new Error("Interrupted");
+				})) !== inputVersion
+			)
+				throw new Error(
+					"Immutable input snapshot identity changed after execution",
+				);
+		}
 	} catch (error) {
 		if (!controller.signal.aborted)
 			interrupt(
@@ -1426,18 +1988,44 @@ export async function runGoalDockerJob(
 			failure: "Evidence file was not created",
 		});
 	const complete =
-		attachmentComplete && interrupted === null && !publicationFailed;
+		attachmentComplete &&
+		(scored !== undefined || interrupted === null) &&
+		!publicationFailed;
 	const stdoutEvidence = stdout
 		? await stdout.seal(complete)
 		: unavailable(join(options.evidenceRoot, "stdout.bin"));
 	const stderrEvidence = stderr
 		? await stderr.seal(complete)
 		: unavailable(join(options.evidenceRoot, "stderr.bin"));
-	if (stdoutEvidence.failure || stderrEvidence.failure) {
+	const scoreOutEvidence = scoreStdout
+		? await scoreStdout.seal(scorerComplete && !publicationFailed)
+		: unavailable(join(options.evidenceRoot, "scorer-stdout.bin"));
+	const scoreErrEvidence = scoreStderr
+		? await scoreStderr.seal(scorerComplete && !publicationFailed)
+		: unavailable(join(options.evidenceRoot, "scorer-stderr.bin"));
+	if (scored && scoreCommand && scoreInput)
+		scored.scorer = Object.freeze({
+			path: scored.descriptor.path,
+			sha256: scored.descriptor.sha256,
+			inputSha256: scoreInput.sha256,
+			inputBytes: scoreInput.bytes,
+			exitCode: scoreCommand.exitCode,
+			signal: scoreCommand.signal,
+			closed: scoreCommand.closed,
+			stdout: scoreOutEvidence,
+			stderr: scoreErrEvidence,
+		});
+	if (
+		stdoutEvidence.failure ||
+		stderrEvidence.failure ||
+		(scored &&
+			((scoreStdout && scoreOutEvidence.failure) ||
+				(scoreStderr && scoreErrEvidence.failure)))
+	) {
 		publicationFailed = true;
 		interrupt("failed", "Attached output evidence publication failed");
 	}
-	for (const stream of [stdout, stderr]) {
+	for (const stream of [stdout, stderr, scoreStdout, scoreStderr]) {
 		try {
 			stream?.close();
 		} catch {

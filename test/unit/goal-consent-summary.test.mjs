@@ -16,12 +16,12 @@ test("consent separates read-only references from editable and merely protected 
   const summary = formatGoalExecutionConsent(p);
   assert.match(
     summary,
-    /Read-only reference inputs\n    • reference.txt\n    • protected-ref.txt/,
+    /May read \(never changes\)\n    • reference.txt\n    • protected-ref.txt/,
   );
-  assert.match(summary, /Protection alone does not permit reading content/);
+  assert.match(summary, /Never changes \(this does not allow reading them\)/);
   const changes = summary.slice(
-    summary.indexOf("What it may change"),
-    summary.indexOf("Read-only reference inputs"),
+    summary.indexOf("May change"),
+    summary.indexOf("May read (never changes)"),
   );
   assert.doesNotMatch(changes, /reference.txt|protected-ref.txt/);
 });
@@ -46,19 +46,19 @@ function preview(overrides = {}) {
 
 test("consent uses plain words without overstating sandboxing or all-or-nothing application", () => {
   const summary = formatGoalExecutionConsent(preview());
-  assert.match(summary, /^  csv-parser\n  Make the CSV parser handle quotes\./m);
+  assert.match(summary, /^  csv-parser; Make the CSV parser handle quotes\.$/m);
   assert.match(summary, /This time: Make its tests pass\./);
   assert.match(summary, /`node --test test\/csv.test.mjs` succeeds.*up to 1 min/);
   assert.match(summary, /A model judges that: It handles quotes/);
   assert.match(summary, /You accept that: It reads well/);
   assert.match(summary, /The result is exactly \{"ok":true\}/);
-  assert.match(summary, /What it may change\n    • src\/csv.mjs\n  What it never changes\n    • test\/csv.test.mjs/);
-  assert.match(summary.replace(/\s+/g, " "), /If an edit is detected partway through, files already copied stay changed; the rest are not copied/);
+  assert.match(summary, /May change\n    • src\/csv.mjs\n\n  Never changes \(this does not allow reading them\)\n    • test\/csv.test.mjs/);
+  assert.match(summary.replace(/\s+/g, " "), /when the checks pass, the changes are copied into your files \(Pi stops on conflicting edits; files already copied stay changed\)/);
   assert.doesNotMatch(summary, /nothing is copied|cannot publish|producerId|origin-apply|resultSlot/);
-  assert.match(summary, /Publishing, deployment and credential access are not authorised/);
-  assert.match(summary, /Only command checks run in a sandbox/);
-  assert.match(summary, /Up to 10 tries and 40 model requests. No cost limit/);
-  assert.match(summary, /Fast: every request asks for priority processing/);
+  assert.match(summary, /no publishing, deployment or credential access/);
+  assert.match(summary, /It runs in a sandbox, on a copy of your files/);
+  assert.match(summary, /up to 10 tries\n    • no cost limit/);
+  assert.match(summary, /fast: every request asks for priority processing/);
   assert.match(summary, /a\/luna, thinking medium/);
   assert.match(summary, /Its objective: Explain quoting/);
   assert.match(summary, /The explanation is correct/);
@@ -85,12 +85,12 @@ test("long consent preserves every criterion, scope path, nested workflow and re
   }
   for (let i = 0; i < 6; i++) { assert.ok(summary.includes(`child-${i}`)); assert.ok(summary.includes(`nested-${i}`)); }
   const joined = summary.replace(/\s+/g, " ");
-  assert.match(joined, /Final judgment uses b\/sol, thinking high/);
+  assert.match(joined, /final judgment: b\/sol, thinking high/);
   assert.match(joined, /its 2 tries and 7 requests count toward the limits/);
   assert.match(joined, /Starts from its last changes \(src\/a.ts, src\/b.ts\)/);
   assert.doesNotMatch(summary, /and \d+ more|…/);
   p.definition.goal.authority.allowedEffects = ["read", "verify"];
-  assert.match(formatGoalExecutionConsent(p), /Nothing is written; it only reads and checks/);
+  assert.match(formatGoalExecutionConsent(p), /nothing is written; it only reads and checks/);
   assert.match(formatGoalExecutionConsent({}), /could not be summarized/);
 });
 
@@ -99,17 +99,17 @@ test("the scrollable question keeps all content and choices accessible, includin
   let selected;
   const terminal = { rows: 24 };
   const dialog = new GoalConsentDialog({ terminal, requestRender() {} }, { bold: x => x, fg: (_, x) => x },
-    { matches: () => false }, "Run this Goal?", text, ["Run this Goal", "Change something", "Cancel"], value => { selected = value; });
+    { matches: () => false }, "Run this Goal?", text, ["Run", "Change", "Cancel"], value => { selected = value; });
   const first = dialog.render(40);
   assert.ok(first.length <= 24);
   assert.ok(first.every(line => visibleWidth(line) <= 40));
   assert.match(first.join("\n"), /0: 한글🔑/);
-  assert.match(first.join("\n"), /Change something/);
+  assert.match(first.join("\n"), /Change/);
   assert.doesNotMatch(first.join("\n"), /99: 한글/);
   dialog.handleInput("\x1b[F"); // End, same question, not a second details screen.
   assert.match(dialog.render(40).join("\n"), /99: 한글/);
   dialog.handleInput("\x1b[B"); dialog.handleInput("\r");
-  assert.equal(selected, "Change something");
+  assert.equal(selected, "Change");
   terminal.rows = 40; dialog.invalidate();
   assert.ok(dialog.render(80).length <= 40);
 

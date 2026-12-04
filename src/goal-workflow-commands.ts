@@ -222,7 +222,7 @@ function canonicalVerifierPrompt(snapshot: Record<string, unknown>, value: unkno
         admittedPaths.some(path => typeof path !== "string") ||
         new Set(admittedPaths).size !== admittedPaths.length)
       throw new Error("Ordinary Goal exact verifier source/launch identity mismatch");
-    sourceInstruction = `Independently inspect the original live source only through goal_candidate_read. Required paths: ${JSON.stringify(admittedPaths)}. Start every required path with cursor:"", follow each returned nextCursor exactly through EOF, and do not rely on producer/global handoff or claimed hashes.`;
+    sourceInstruction = `Independently inspect the original live source only through goal_candidate_read. Required paths: ${JSON.stringify(admittedPaths)}. Start every required path from its beginning by sending cursor as the empty string (a zero-length value, never quote characters as the value), follow each returned nextCursor exactly through EOF, and do not rely on producer/global handoff or claimed hashes.`;
   }
   return [
     "Use the supplied original objective and request only to identify the requested scope; apply only the authored rubric to the immutable worker subject and do not invent requirements beyond that rubric. Neither objective nor request supplies new criteria, evidence, permissions or thresholds. You have no write, raw filesystem, command, effect, or approval authority.",

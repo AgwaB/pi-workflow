@@ -1,10 +1,9 @@
 import { Text } from "@earendil-works/pi-tui";
 import { goalTaskLabel } from "./goal-labels.js";
-import type {
-	ExtensionAPI,
-	ExtensionCommandContext,
-	ExtensionContext,
-} from "@earendil-works/pi-coding-agent";
+// Namespace import (M2): an older/newer Pi without these runtime exports must
+// still load the workflow extension; Goal paid lanes then stay refused.
+import * as piCodingAgent from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, lstatSync, openSync } from "node:fs";
@@ -30,6 +29,8 @@ import { compileWorkflow } from "./compiler.js";
 import { createWorkflowGoalEngineRuntime, type WorkflowGoalEngineRuntime } from "./goal-workflow-engine-runtime.js";
 import { installGoalHostSessionIssuer } from "./goal-host-session.js";
 import type { WorkflowGoalPolicyHost } from "./goal-workflow-runtime.js";
+import { bindWorkflowGoalSdkHost, bindWorkflowGoalOfflineSdkInstallation } from "./goal-execution-sdk-host.js";
+import { goalHostModel, goalHostModelCost, installGoalProviderRegistrationAttribution, recordGoalHostProviderRegistry, type GoalHostProviderRegistry } from "./goal-provider-extension.js";
 import type { WorkflowGoalRecoveryPlan } from "./goal-workflow-recovery.js";
 import {
 	formatLogs,
@@ -211,6 +212,43 @@ export async function stopActiveWorkflowUiForTests(cwd: string): Promise<void> {
 }
 const workflowUiSessionControllers = new Map<string, AbortController>();
 
+/**
+ * JD (parallel-jc-review F1): `/workflow goal campaign` runs its shards detached from the command handler, the same way a
+ * normal `/workflow goal` run returns after its consent and keeps going under extension-owned tracking (startWorkflowFeedbackTracking
+ * -> watchWorkflowFeedback). Pi's interactive mode runs extension commands one at a time, so a handler that awaited all runs
+ * held pause / cancel / status typed in the same session until the campaign ended. One runner per cwd; the extension owns
+ * it: session_start / session_shutdown detach it (the campaign is held as paused, resumable with Run).
+ */
+interface GoalCampaignRunner {
+	readonly campaignId: string;
+	readonly controller: AbortController;
+	detaching: boolean;
+	done?: Promise<void>;
+}
+const goalCampaignRunners = new Map<string, GoalCampaignRunner>();
+/** JD-TUI: `${cwd}\0${runId}` of Goal runs a campaign started. Their completion notice is shown but never starts a session-model
+ * turn (each of up to hundreds of runs would otherwise send one unaccounted chat request with the session model). */
+const goalCampaignRunIds = new Set<string>();
+
+/** Stop this cwd's campaign runner because its Pi session ends: the campaign is held as paused (never settled as UNKNOWN here). */
+async function detachGoalCampaignRunner(cwd: string, store?: import("./goal-campaign.js").GoalCampaignStore): Promise<void> {
+	const runner = goalCampaignRunners.get(cwd);
+	if (!runner) return;
+	runner.detaching = true;
+	if (store) await store.requestControl("pause").catch(() => undefined);
+	runner.controller.abort();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	await Promise.race([runner.done ?? Promise.resolve(), new Promise<void>((resolveWait) => { timer = setTimeout(resolveWait, 10_000); timer.unref?.(); })]);
+	if (timer) clearTimeout(timer);
+	if (goalCampaignRunners.get(cwd) === runner) goalCampaignRunners.delete(cwd);
+}
+const goalCampaignRunnerStores = new Map<string, import("./goal-campaign.js").GoalCampaignStore>();
+
+/** Tests: the detached runner of `cwd` (undefined when none is active). */
+export function goalCampaignRunnerForTests(cwd: string): Promise<void> | undefined {
+	return goalCampaignRunners.get(cwd)?.done;
+}
+
 export const WORKFLOW_LIST_TOOL = "workflow_list" as const;
 export const WORKFLOW_RUN_TOOL = "workflow_run" as const;
 export const WORKFLOW_DYNAMIC_TOOL = "workflow_dynamic" as const;
@@ -360,7 +398,17 @@ const WORKFLOW_DYNAMIC_TOOL_PARAMETERS = {
 	required: ["task"],
 } as const;
 
+/** HQ: this workflow extension's own module file (the path the SDK loader reports for it). */
+function goalWorkflowExtensionSelfPath(): string | undefined {
+	try { return fileURLToPath(import.meta.url); } catch { return undefined; }
+}
+
 export default function workflowExtension(pi: ExtensionAPI): void {
+	// HO: runs during the SDK loader's factory call, before the host binds its ExtensionRunner, so the
+	// host's own bindCore records each queued provider registration with the SDK-bound extension path.
+	// HV: the host loader's own getExtensions is wrapped too, to capture exclusive-launch facts (noExtensions,
+	// additionalExtensionPaths) from the loader that built this runner; the result is never altered.
+	installGoalProviderRegistrationAttribution(piCodingAgent.ExtensionRunner, goalWorkflowExtensionSelfPath(), piCodingAgent.DefaultResourceLoader);
 	let workflowCompletionCache: Array<{ name: string }> = [];
 	let releaseNativeHostContext: (() => void) | undefined;
 	const goalDraftFiles = new Map<string, import("./goal-draft-store.js").GoalDraftFile>();
@@ -369,6 +417,7 @@ export default function workflowExtension(pi: ExtensionAPI): void {
 		: undefined;
 	pi.on("session_start", async (event, ctx) => {
 		goalDraftFiles.clear();
+		await detachGoalCampaignRunner(ctx.cwd, goalCampaignRunnerStores.get(ctx.cwd));
 		releaseNativeHostContext?.();
 		releaseNativeHostContext = captureWorkflowNativeHostContext(pi, ctx);
 		invalidateWorkflowUiSession(ctx.cwd);
@@ -407,6 +456,8 @@ export default function workflowExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		goalDraftFiles.clear();
+		// JD: the campaign runner stops with its session; the campaign is held as paused (resume, then Run).
+		await detachGoalCampaignRunner(ctx.cwd, goalCampaignRunnerStores.get(ctx.cwd));
 		releaseNativeHostContext?.();
 		releaseNativeHostContext = undefined;
 		invalidateWorkflowUiSession(ctx.cwd);
@@ -1281,8 +1332,9 @@ function watchWorkflowFeedback(
 			if (run.status === "running" || Date.now() < nextDeliveryAttemptAt) return;
 
 			try {
+				const campaignRun = goalCampaignRunIds.has(key);
 				const outcome = await deliverWorkflowFeedback(ctx, api, run, {
-					signal,
+					signal, ...(campaignRun ? { triggerTurn: false, includeSummaryInstruction: false } : {}),
 				});
 				if (outcome.status !== "busy") clear();
 			} catch (error) {
@@ -4329,7 +4381,7 @@ function workflowGoalPolicyHost(
 	if (!goalProduct || !ctx.hasUI || ctx.mode !== "tui") return undefined;
 	let runtimeDefaults: WorkflowGoalPolicyHost["currentRuntime"] | undefined;
 	let models: WorkflowGoalPolicyHost["availableModels"] | undefined;
-	return {
+	const host: WorkflowGoalPolicyHost = {
 		executionFoundation: "workflow-engine",
 		runtime: goalProduct.runtime,
 		get currentRuntime() {
@@ -4338,8 +4390,25 @@ function workflowGoalPolicyHost(
 		get availableModels() {
 			return models ??= availableWorkflowModels(ctx) ?? [];
 		},
-		confirm: (preview) => confirmGoalPreview(ctx, preview, consentOptions),
+		// IU: inside a consented campaign only, the shard's one-use campaign confirm stands in for the consent screen at the
+		// same F1 place (goal-workflow-runtime.ts:8730, :9296); everywhere else the person is asked as before.
+		confirm: consentOptions.campaignConfirm ?? ((preview) => confirmGoalPreview(ctx, preview, consentOptions)),
 	};
+	// Pi aliases this public SDK import to its OWN host copy. Retain the actual
+	// original registry, not a reconstructed context or an active auth lookup.
+	// This fixed installed layout is qualified later, without SDK discovery or
+	// fallback if the host version/layout is unsupported. No consent is issued.
+	// Provider-extension requirement is observed from the host's ACTUAL registry at Goal
+	// preparation (extension provider overrides included), not guessed from models.json.
+	recordGoalHostProviderRegistry(ctx.modelRegistry as unknown as GoalHostProviderRegistry | undefined);
+	// Missing runtime exports (unsupported Pi) => host stays unbound => SDK lanes refused.
+	const { getPackageDir, VERSION } = piCodingAgent as Partial<typeof piCodingAgent>;
+	if (typeof getPackageDir === "function" && typeof VERSION === "string") {
+		bindWorkflowGoalSdkHost(host, ctx.modelRegistry,
+			join(getPackageDir(), "node_modules", "@earendil-works", "pi-ai"), VERSION);
+		bindWorkflowGoalOfflineSdkInstallation(host, getPackageDir());
+	}
+	return host;
 }
 
 interface GoalConsentOptions {
@@ -4347,6 +4416,8 @@ interface GoalConsentOptions {
 	onChange?: () => void;
 	/** Pending tool consent is revoked when its call or originating session is cancelled. */
 	signal?: AbortSignal;
+	/** IU: a campaign shard's one-use confirm (goal-campaign.ts goalCampaignRunConfirm); never set outside a campaign run. */
+	campaignConfirm?: (preview: object) => Promise<boolean>;
 }
 
 let goalConsentPreviewObserver: ((preview: object) => void) | undefined;
@@ -4374,10 +4445,27 @@ async function confirmGoalPreview(ctx: ExtensionContext, preview: object, option
 		return accepted === true;
 	}
 	const choice = await (await import("./goal-consent-dialog.js")).showGoalConsentDialog(ctx, title, summary,
-		[accept, ...(!exception && options.onChange ? [consent.GOAL_CONSENT_CHANGE] : []), consent.GOAL_CONSENT_CANCEL], signal);
+		[accept, ...(!exception ? [consent.GOAL_CONSENT_CHANGE] : []), consent.GOAL_CONSENT_CANCEL], signal);
 	signal.throwIfAborted();
-	if (choice === consent.GOAL_CONSENT_CHANGE) options.onChange?.();
+	if (choice === consent.GOAL_CONSENT_CHANGE) {
+		// IH: Run / Change / Cancel on every Goal consent. The draft tool hands the change back to the model;
+		// elsewhere nothing starts and the requested change is left in the editor to send to Pi.
+		if (options.onChange) options.onChange();
+		else await goalConsentChangeToEditor(ctx, preview, signal);
+	}
 	return choice === accept;
+}
+
+/** IH: "Change" outside the draft tool: nothing starts; ask what should change and leave it in the editor. */
+async function goalConsentChangeToEditor(ctx: ExtensionContext, preview: object, signal: AbortSignal): Promise<void> {
+	const definition = (preview as { definition?: { name?: unknown } }).definition;
+	const name = typeof definition?.name === "string" && definition.name ? definition.name : "this Goal";
+	const wanted = typeof ctx.ui.input === "function" ? await ctx.ui.input("What should change?", undefined, { signal }) : undefined;
+	signal.throwIfAborted();
+	if (wanted?.trim() && typeof ctx.ui.setEditorText === "function") {
+		ctx.ui.setEditorText(`Change the Goal ${name}: ${wanted.trim()}`);
+		ctx.ui.notify("Not started. Your change is in the editor; send it to Pi to revise the Goal.", "info");
+	} else ctx.ui.notify("Not started. Tell Pi what to change, then run the Goal again.", "info");
 }
 
 /** Goal name, attempt, worker notes and other verdicts for the judgment dialog; empty when unreadable. */
@@ -4555,11 +4643,14 @@ async function handleWorkflowGoalCommand(
 		if (action === "list" || (action === "status" && !id)) {
 			if (extra.length || (action === "list" && id)) throw new Error("Ordinary Goal list takes no identifier");
 			const runs = await commands.listOrdinaryWorkflowGoals(ctx.cwd);
+			// IU: campaign progress (runs done, cost vs stop line, current run, time left) comes first in status.
+			const campaigns = action === "status" && ctx.hasUI ? await (await import("./goal-campaign.js")).readGoalCampaignStatusLines(ctx.cwd) : [];
 			// In the TUI both read as text: status in full, list one line per run.
-			if (ctx.hasUI && runs.length) {
-				const statuses = await commands.readOrdinaryWorkflowGoalStatuses(ctx.cwd,
-					(runId) => hasLiveWorkflowGoalAdmission(ctx.cwd, runId));
-				emit(ctx, action === "status" ? statuses.text : statuses.listText, "info");
+			if (ctx.hasUI && (runs.length || campaigns.length)) {
+				const statuses = runs.length ? await commands.readOrdinaryWorkflowGoalStatuses(ctx.cwd,
+					(runId) => hasLiveWorkflowGoalAdmission(ctx.cwd, runId)) : null;
+				emit(ctx, action === "status" ? [...campaigns, ...(statuses ? [statuses.text] : [])].join("\n\n")
+					: statuses!.listText, "info");
 				return;
 			}
 			emit(ctx, runs.length ? JSON.stringify({ namespace: "ordinary-workflow-engine", runs: runs.map(run => ({
@@ -4593,6 +4684,10 @@ async function handleWorkflowGoalCommand(
 	assertWorkflowActionAllowedForRole("goal");
 	if (typeof ctx.ui.input !== "function" || typeof ctx.ui.select !== "function")
 		throw new Error("Goal authoring UI unavailable; no definition or run was created.");
+	if (suffix === "campaign" || suffix.startsWith("campaign ")) {
+		await workflowGoalCampaignCommand(suffix.slice("campaign".length).trim(), ctx, api, goalProduct);
+		return;
+	}
 	if (suffix === "run" || suffix.startsWith("run ")) {
 		const parsed = parseWorkflowRunArgs(suffix);
 		if (!parsed.specPath || !parsed.task)
@@ -4605,6 +4700,15 @@ async function handleWorkflowGoalCommand(
 	const createArgs = suffix === "create" ? "" :
 		suffix.startsWith("create ") ? suffix.slice("create ".length).trim() : suffix;
 	const manual = suffix.startsWith("create ") && /^--manual(?:\s|$)/.test(createArgs);
+	if (!manual && createArgs) {
+		// IU: a request naming a sealed science shard plan goes to the one campaign consent (Run / Change / Cancel).
+		const reference = await (await import("./goal-campaign.js")).goalCampaignPlanReference(ctx.cwd, createArgs);
+		if (reference) {
+			await workflowGoalCampaignCommand(`${relative(ctx.cwd, reference.planPath)}${reference.stopLineUsd ? ` --stop-line ${reference.stopLineUsd}` : ""}`,
+				ctx, api, goalProduct);
+			return;
+		}
+	}
 	if (!manual) {
 		// The session model reads the conversation and the project, drafts the
 		// Goal and asks the person to confirm it in one dialog.
@@ -4854,6 +4958,439 @@ async function handleWorkflowGoalCommand(
 		launch: workflowSlashLaunchCapture("run", "named-workflow", "off", objective, "goal"),
 	});
 	emit(ctx, formatHumanRunLaunch(run), run.status === "blocked" ? "warning" : "info");
+}
+
+/** IU: live pin and launch facts of this session (the runtime re-verifies its own pin and exclusive launch per run).
+ * IX-M1: the sign-in identity (provider-extension package, version, manifest identity, entry, dependencies, provenance)
+ * of every model the campaign may use is part of the consent and of the live binding, so a sign-in change is drift. */
+async function goalCampaignLiveTerms(ctx: ExtensionContext, api: ExtensionAPI, binding: { stopLineMicros: number; perRunCeiling: number;
+	readonly infraRestart?: import("./goal-campaign.js").GoalCampaignInfraRestartRule;
+	readonly unknownTrials?: import("./goal-campaign.js").GoalCampaignUnknownTrialRule;
+	readonly partition?: import("./goal-campaign.js").GoalCampaignPartition;
+	readonly reclassified?: import("./goal-campaign.js").GoalCampaignReclassification;
+	readonly unknownBound?: import("./goal-campaign.js").GoalCampaignUnknownBoundRule },
+	plan: import("./goal-campaign.js").GoalCampaignPlan) {
+	const campaign = await import("./goal-campaign.js");
+	const runtime = currentRuntimeDefaults(ctx, api);
+	const pin = runtime.model ?? "no model selected";
+	const signIn = campaign.goalCampaignSignIn(campaign.goalCampaignModels(plan, pin));
+	const { getPackageDir, VERSION } = piCodingAgent as Partial<typeof piCodingAgent>;
+	const facts = JSON.stringify({ schema: "goal-campaign-launch-facts-v1", cwd: await realpath(ctx.cwd), node: process.version,
+		pi: typeof VERSION === "string" ? VERSION : null, piPackage: typeof getPackageDir === "function" ? getPackageDir() : null,
+		mode: ctx.mode, runtime, signIn });
+	// JK: the sealed infra-restart rule is part of the consent; a live recompute keeps exactly what was consented.
+	return { stopLineMicros: binding.stopLineMicros, perRunCeiling: binding.perRunCeiling,
+		pin, signIn, launchFactsSha256: createHash("sha256").update(facts).digest("hex"),
+		...(binding.infraRestart !== undefined ? { infraRestart: binding.infraRestart } : {}),
+		// JV-C4: the sealed unknown-trial allowance is part of the consent as well.
+		...(binding.unknownTrials !== undefined ? { unknownTrials: binding.unknownTrials } : {}),
+		// JP: the sealed worker partition is part of the consent; a live recompute keeps exactly what was consented.
+		...(binding.partition !== undefined ? { partition: binding.partition } : {}),
+		// KP: a continuation's consented unknown-trial reclassification is part of its binding as well.
+		...(binding.reclassified !== undefined ? { reclassified: binding.reclassified } : {}),
+		// LD: a continuation's consented corrected unknown-trial bound rule is part of its binding as well.
+		...(binding.unknownBound !== undefined ? { unknownBound: binding.unknownBound } : {}) };
+}
+
+/**
+ * IU: `/workflow goal campaign <plan> [--stop-line <usd>]` (one consent, then each shard as a normal Goal run),
+ * `/workflow goal campaign resume|pause|cancel <campaign-id>`. Runs one shard at a time in this live session, or (JL) up to the
+ * plan's sealed concurrency at once (each still a normal Goal run with its own host-bound supervisor, engine.ts watchRun key
+ * `${cwd}\0${runId}`).
+ */
+async function workflowGoalCampaignCommand(args: string, ctx: ExtensionContext, api: ExtensionAPI,
+	goalProduct: { runtime: WorkflowGoalEngineRuntime } | undefined): Promise<void> {
+	const campaign = await import("./goal-campaign.js");
+	const commands = await import("./goal-workflow-commands.js");
+	const consentText = await import("./goal-consent-summary.js");
+	const [sub, ...rest] = args.split(/\s+/u).filter(Boolean);
+	if (!sub) throw new Error("Usage: /workflow goal campaign <shard plan .json> [--stop-line <usd>] [--worker <k>/<n>] | resume|continue|pause|cancel <campaign-id> (continue: [--stop-line <usd>])");
+	if (!goalProduct) throw new Error("Goal interactive workflow session unavailable.");
+	const signal = workflowUiSignalForCwd(ctx.cwd);
+	if (sub === "pause" || sub === "cancel") {
+		if (rest.length !== 1) throw new Error(`Usage: /workflow goal campaign ${sub} <campaign-id>`);
+		const store = await campaign.openGoalCampaign(ctx.cwd, rest[0]!);
+		await store.requestControl(sub);
+		// JL: pause starts no next run and lets every run in flight finish; cancel stops every run in flight at once.
+		// KI (a6 2026-11-22 ROOT-CAUSE): this now holds for one run at a time too. Before KI a campaign pause paused the current
+		// Goal run (controlWorkflowGoal "pause" -> pauseWorkflowGoalGracefully + stopRun), which revokes the run's native host
+		// lifetime (engine.ts cleanupWorkflowOwnedRun -> queue.stop(); goal-host-work.ts stop/holdStarts.deny) and leaves its
+		// stop fence flag set, so the in-place resume reset goal.main to pending and no scheduling pass ever ran it again.
+		// A run in flight is bounded by its own request ceiling (and the runner's JD deadline), so letting it finish is safe.
+		const going = (await store.readLedger()).runs.filter((run) => run.status === "running" && run.goalRunId);
+		for (const current of sub === "cancel" ? going : []) {
+			const { run } = await commands.resolveOrdinaryWorkflowGoal(ctx.cwd, current.goalRunId!, true);
+			if (run.status === "running") await controlWorkflowGoal(sub, run, ctx, api, goalProduct);
+		}
+		emit(ctx, sub === "pause" ? `Campaign ${store.campaignId} pauses: no next run starts${going.length ? `; ${going.length} run${going.length === 1 ? "" : "s"} going finish${going.length === 1 ? "es" : ""} first (each limited by its own request ceiling)` : ""}.`
+			: `Campaign ${store.campaignId} cancelled.`, "info");
+		return;
+	}
+	// JD (F1): one campaign runner per project in this Pi session; pause / cancel / status work while it runs.
+	const active = goalCampaignRunners.get(ctx.cwd);
+	if (active) {
+		emit(ctx, `Campaign ${active.campaignId} is already running in this session. Pause or cancel it first ` +
+			`(/workflow goal campaign pause ${active.campaignId}); /workflow goal status shows progress.`, "warning");
+		return;
+	}
+	let store: import("./goal-campaign.js").GoalCampaignStore;
+	const width = process.stdout.columns ? process.stdout.columns - 4 : undefined;
+	/** The one campaign consent (Run / Change / Cancel); a continuation names the campaign it continues. */
+	const askCampaignConsent = async (plan: import("./goal-campaign.js").GoalCampaignPlan, terms: import("./goal-campaign.js").GoalCampaignTerms,
+		continues?: string, header?: string) => {
+		// IZ-N2: what earlier campaigns of this table already started and paid, from the per-table journal.
+		const prior = await campaign.readGoalCampaignTablePrior(ctx.cwd, plan.tableSha256);
+		const choice = await (await import("./goal-consent-dialog.js")).showGoalConsentDialog(ctx, campaign.GOAL_CAMPAIGN_TITLE,
+			// The dialog shows the title and the buttons itself: the screen text without its title and button lines.
+			[...(header ? [header, ""] : continues ? [`  The setup changed since campaign ${continues} was consented. This NEW consent continues it from its next unstarted run; ` +
+				`${continues} is then retired and can never be resumed.`, ""] : []),
+				...campaign.formatGoalCampaignConsent(plan, terms, width, prior).split("\n").slice(1, -2)].join("\n"), [...campaign.GOAL_CAMPAIGN_ACTIONS], signal);
+		signal.throwIfAborted();
+		if (choice !== consentText.GOAL_CONSENT_RUN) {
+			emit(ctx, choice === consentText.GOAL_CONSENT_CHANGE ? "Campaign not started. Tell Pi what to change in the plan, then ask again."
+				: "Campaign not started.", "info");
+			return false;
+		}
+		return true;
+	};
+	// LA-S (owner decision 2026-11-25): `continue <id> --stop-line <usd>` raises the shared stop line with the unknown-trial amendment.
+	let continueStopLineMicros: number | undefined;
+	if (sub === "resume" || sub === "continue") {
+		if (sub === "continue" && rest.length === 3 && rest[1] === "--stop-line") {
+			const usd = Number(String(rest[2]).replace(/^\$/u, "").replace(/,/gu, ""));
+			if (!Number.isFinite(usd) || usd <= 0) throw new Error("Usage: /workflow goal campaign continue <campaign-id> [--stop-line <usd>]");
+			continueStopLineMicros = Math.round(usd * 1_000_000);
+			rest.splice(1, 2);
+		}
+		if (rest.length !== 1) throw new Error(`Usage: /workflow goal campaign ${sub} <campaign-id>${sub === "continue" ? " [--stop-line <usd>]" : ""}`);
+		// KD (a5, 2026-11-22): the reopened ledger is re-derived from the runs' own records BEFORE anything else in this command,
+		// and a run's paid cost is priced with the host catalogue (goalHostModelCost). In a fresh Pi that catalogue was only
+		// recorded later, at Goal preparation (goalCampaignLiveTerms), so every paid run read "unknown cost" (one run's worst
+		// case) and the verifier stopped the campaign as tampered. Record the host's ACTUAL registry first, as preparation does.
+		recordGoalHostProviderRegistry(ctx.modelRegistry as unknown as GoalHostProviderRegistry | undefined);
+		store = await campaign.openGoalCampaign(ctx.cwd, rest[0]!);
+	} else {
+		const stopIndex = rest.indexOf("--stop-line");
+		let stopText = stopIndex >= 0 ? rest[stopIndex + 1] : undefined;
+		// JP: `--worker k/n` = this Pi process is worker k of n separate Pi processes over a sealed disjoint partition.
+		const workerIndex = rest.indexOf("--worker");
+		const workerText = workerIndex >= 0 ? rest[workerIndex + 1] : undefined;
+		if (rest.some((_word, i) => i !== stopIndex && i !== stopIndex + 1 && i !== workerIndex && i !== workerIndex + 1)
+			|| (workerIndex >= 0 && !/^[0-9]+\/[0-9]+$/u.test(workerText ?? "")))
+			throw new Error("Usage: /workflow goal campaign <plan> [--stop-line <usd>] [--worker <k>/<n>]");
+		const partition = workerText ? campaign.goalCampaignPartition(Number(workerText.split("/")[0]), Number(workerText.split("/")[1])) : undefined;
+		const plan = await campaign.readGoalCampaignPlan(resolvePath(ctx.cwd, sub));
+		stopText ??= (await ctx.ui.input("Stop line in USD (no next run starts once settled cost reaches it)"))?.trim();
+		const stopUsd = Number(String(stopText ?? "").replace(/^\$/u, "").replace(/,/gu, ""));
+		if (!stopText || !Number.isFinite(stopUsd) || stopUsd <= 0) { emit(ctx, "Campaign not started: a stop line is needed.", "info"); return; }
+		// JK: a new campaign carries the sealed infra-restart rule of its plan (shown on the consent; none without a cost estimate).
+		// JV-C3/C4: new campaigns seal the v2 restart rule and the owner's unknown-trial allowance (2% of the runs, 360 -> 7).
+		// KB (parent decision A): new one-at-a-time campaigns seal infra-restart v3 (backoff 60/300/900 s, 3 per trial).
+		const infraRestart = (plan.concurrency ?? 1) > 1 ? campaign.goalCampaignInfraRestartRuleV2(plan) : campaign.goalCampaignInfraRestartRuleV4(plan);
+		const unknownTrials = campaign.goalCampaignUnknownTrialRule(plan);
+		const terms = await goalCampaignLiveTerms(ctx, api, { stopLineMicros: Math.round(stopUsd * 1_000_000), perRunCeiling: plan.perRunCeiling,
+			...(infraRestart ? { infraRestart } : {}), ...(unknownTrials ? { unknownTrials } : {}), ...(partition ? { partition } : {}) }, plan);
+		if (terms.signIn.startsWith("refused")) { emit(ctx, `Campaign not started: sign-in ${terms.signIn}.`, "warning"); return; }
+		if (!await askCampaignConsent(plan, terms)) return;
+		store = await campaign.createGoalCampaign(ctx.cwd, plan, terms, Date.now());
+	}
+	const tableId = (await campaign.readGoalCampaignPlan(store.consent.planPath)).tableId;
+	const live = async () => {
+		const plan = await campaign.readGoalCampaignPlan(store.consent.planPath);
+		return campaign.goalCampaignBinding(plan, await goalCampaignLiveTerms(ctx, api, store.consent.binding, plan)).bindingSha256;
+	};
+	// KP (a8 run 93): an UNKNOWN of a STARTED run (any engine path) whose cost is not known gets a bounded cost: known Goal work +
+	// known paid requests + every not-settled request of the per-run ceiling at the highest host-catalogue price of one request.
+	const boundUnknown = async (runId: string, outcome: import("./goal-campaign.js").GoalCampaignRunOutcome, knownPaidMicros = 0) => {
+		if (outcome.status !== "unknown" || (typeof outcome.settledCostMicros === "number" && outcome.settledCostMicros >= 0)) return outcome;
+		const plan = await campaign.readGoalCampaignPlan(store.consent.planPath).catch(() => null);
+		if (!plan) return outcome;
+		const models = campaign.goalCampaignModels(plan, "").map((id) => goalHostModel(id.slice(0, Math.max(0, id.indexOf("/"))), id.slice(id.indexOf("/") + 1)));
+		// KQ: only the requests the run's own ceiling ledger opened count at the worst price; its paid frames at the shard's price.
+		const index = campaign.goalCampaignLedgerIndexOfRun((await store.readLedger()).runs, runId); // A9 review RUN-01: also restarted attempts
+		const shard = store.shards.find((entry) => entry.index === index);
+		const boundInput = { perRunCeiling: store.consent.binding.perRunCeiling,
+			requestWorstMicros: campaign.goalCampaignRequestWorstMicros(models), knownPaidMicros,
+			...(shard ? { paidCost: goalHostModelCost(shard.provider, shard.model) } : {}),
+			// LA: an orphaned run (record still running, no supervisor) is bounded with its paid lane at the shard's sealed frame count.
+			...(outcome.orphaned === true && shard ? { orphanPaidFrames: shard.paidFrames } : {}) };
+		// LD: capped by the run's sealed per-run bound (its claim bound = the consent's in-flight bound, else the plan's worst run);
+		// the superseded KQ bound of the same records is kept beside it (a cell recorded under KQ verifies until re-bounded).
+		const runBoundMicros = campaign.goalCampaignSealedRunBoundMicros(store.consent.binding, plan);
+		const bound = await campaign.goalCampaignStartedUnknownBoundMicros(ctx.cwd, runId, { ...boundInput, ...(runBoundMicros !== undefined ? { runBoundMicros } : {}) });
+		const legacy = await campaign.goalCampaignStartedUnknownBoundMicros(ctx.cwd, runId, { ...boundInput, legacyKq: true });
+		return campaign.goalCampaignBoundedUnknownOutcome(outcome, bound, legacy);
+	};
+	const outcomeOf = async (runId: string) => {
+		const { run, tasks } = await commands.resolveOrdinaryWorkflowGoal(ctx.cwd, runId, true);
+		// LA (a8 runs 238/249, reboot): a run still marked running that this process did not admit, with no live supervisor and
+		// no live task process, can never finish: UNKNOWN (orphaned), bounded below (KQ ledger bound) -> unknown-trial under K.
+		if (run.status === "running") return await campaign.goalCampaignRunOrphaned(ctx.cwd, runId, run, goalCampaignRunIds.has(`${ctx.cwd}\0${runId}`))
+			? { status: "unknown" as const, requests: null, settledCostMicros: null, orphaned: true as const } : null;
+		// JV-C5: a blocked (host-work UNKNOWN) run is still UNKNOWN, but its cost is bounded: known orchestration + known paid
+		// frames + the worst case of its unknown frames (goal-paid-unknown evidence). Unreadable -> null (unknown cost, stops).
+		if (run.status === "blocked") {
+			const index = campaign.goalCampaignLedgerIndexOfRun((await store.readLedger()).runs, runId); // A9 review RUN-01: also restarted attempts
+			const shard = store.shards.find((entry) => entry.index === index);
+			const plan = await campaign.readGoalCampaignPlan(store.consent.planPath).catch(() => null);
+			if (!shard || !plan?.cost) return null;
+			let orchestration: number | null = null;
+			try { orchestration = campaign.goalCampaignOutcomeFromStatus(await commands.readOrdinaryWorkflowGoal(ctx.cwd, "status", run, tasks)).settledCostMicros; }
+			catch { orchestration = null; }
+			const evidence = await campaign.goalCampaignRunPaidUnknownEvidence(ctx.cwd, runId, goalHostModelCost(shard.provider, shard.model));
+			// a9r (engine review R5): the run's worst case only from the cost estimate the consent bound (else unknown cost, stops)
+			const runWorstMicros = campaign.goalCampaignConsentedRunWorstMicros(store.consent.binding, plan);
+			if (runWorstMicros === null) return null;
+			return campaign.goalCampaignUnknownRunOutcome({ orchestrationMicros: orchestration, orchestrationWorstMicros: plan.cost.orchestrationWorstRunMicros,
+				evidence, runWorstMicros });
+		}
+		// a9r: a run the campaign's verified journal already finalized as UNKNOWN (JD deadline cancel -> record "interrupted")
+		// reads UNKNOWN (engine review R1: bound to the journal, never to the ledger under verification).
+		const status = campaign.goalCampaignFinalizedUnknownOutcome(
+			campaign.goalCampaignOutcomeFromStatus(await commands.readOrdinaryWorkflowGoal(ctx.cwd, "status", run, tasks)),
+			run.status === "interrupted" ? await campaign.goalCampaignTableJournal(store) : [], runId);
+		// JK: an UNKNOWN run whose own records show it failed in Goal setup before its paid lane started (sealed restart rule).
+		// KF: or one whose only failure is Goal requests that provably never left the process (every receipt sentCount 0).
+		const outcome = status.status !== "unknown" ? status
+			: await campaign.goalCampaignOrchestrationOnlyFailure(ctx.cwd, runId) ? { ...status, orchestrationOnly: true }
+			: await campaign.goalCampaignUnsentOnlyFailure(ctx.cwd, runId) ? { ...status, unsentOnly: true } : status;
+		// JT: the settled cost includes the run's paid frames (its own paid receipts at the host catalogue price, the registry the
+		// consent bound uses); a paid cost that is not known counts at one run's worst case (the consent's in-flight bound).
+		const index = campaign.goalCampaignLedgerIndexOfRun((await store.readLedger()).runs, runId); // A9 review RUN-01: also restarted attempts
+		const shard = store.shards.find((entry) => entry.index === index);
+		const paid = shard
+			? await campaign.goalCampaignRunPaidCost(ctx.cwd, runId, goalHostModelCost(shard.provider, shard.model), shard.paidFrames, outcome.orchestrationOnly === true || outcome.unsentOnly === true)
+			: { known: false, micros: 0, frames: 0 };
+		if (paid.known) return campaign.goalCampaignOutcomeWithPaidCost(outcome, paid, 0); // the worst case is not used
+		// a9r (engine review R5/F9): one run's worst case only from the cost estimate the consent bound, read only when needed; never 0.
+		const worst = campaign.goalCampaignConsentedRunWorstMicros(store.consent.binding, (store.consent.binding.inFlightBoundMicros ?? 0) >= 1 ? null
+			: await campaign.readGoalCampaignPlan(store.consent.planPath).catch(() => null));
+		if (worst === null) return { ...outcome, settledCostMicros: null };
+		return campaign.goalCampaignOutcomeWithPaidCost(outcome, paid, worst);
+	};
+	const boundedOutcomeOf = async (runId: string) => {
+		const outcome = await outcomeOf(runId);
+		return outcome && await boundUnknown(runId, outcome);
+	};
+
+	const planRoot = dirname(store.consent.planPath);
+	// JD (F1): the runner's own stop (session end) joins the UI session signal; either one detaches the campaign (held paused).
+	const runnerController = new AbortController();
+	const runSignal = AbortSignal.any([signal, runnerController.signal]);
+	// JD (F2): a run still marked running long after the plan's worst time per run (a stuck supervisor) is cancelled and is
+	// UNKNOWN to the campaign, instead of waiting forever. Three times the worst estimate, at least one hour; none without an estimate.
+	const deadlineMs = await (async () => {
+		try {
+			const plan = await campaign.readGoalCampaignPlan(store.consent.planPath);
+			return plan.cost && plan.runs > 0 ? Math.max(3_600_000, Math.ceil(3 * plan.cost.worstHours * 3_600_000 / plan.runs)) : null;
+		} catch { return null; }
+	})();
+	const port: import("./goal-campaign.js").GoalCampaignRunPort = {
+		currentBindingSha256: live,
+		async start(shard) {
+			// JL: never start a run once the session that owns the runner ended (the campaign is held paused, nothing launched).
+			if (runSignal.aborted) throw new campaign.GoalCampaignDetachedError();
+			// The same launch as `/workflow goal run` (extension.ts:5252-5330 startWorkflowRunFromRequest with the Goal policy
+			// host); only the consent call is the shard's one-use campaign confirm.
+			const request = campaign.goalCampaignShardRequest(tableId, shard);
+			const host = workflowGoalPolicyHost(ctx, api, goalProduct, { signal: runSignal,
+				campaignConfirm: campaign.goalCampaignRunConfirm(store, shard, tableId, live) });
+			if (!host) throw new Error("Goal interactive host unavailable");
+			const definitionPath = join(planRoot, shard.definitionPath);
+			const profileSelection = await resolveWorkflowExecutionProfileForLaunch(definitionPath, ctx.cwd, undefined, {
+				availableModels: [...host.availableModels], currentRuntime: host.currentRuntime });
+			let launch: Awaited<ReturnType<typeof startWorkflowRunFromRequest>>;
+			try {
+				launch = await startWorkflowRunFromRequest({ workflow: definitionPath, task: request, detach: false,
+					...profileSelection, executionProfileResolved: true }, ctx, api, runSignal,
+					workflowSlashLaunchCapture("run", "named-workflow", "off", request, `goal campaign ${store.campaignId} run ${shard.index}`),
+					undefined, undefined, host);
+			} catch (error) {
+				// JL: the session ended during the launch: the campaign module releases the shard only when its confirm never said yes.
+				if (runSignal.aborted) throw new campaign.GoalCampaignDetachedError();
+				throw error;
+			}
+			goalCampaignRunIds.add(`${ctx.cwd}\0${launch.run.runId}`);
+			// Only a run whose campaign confirm said yes counts as this shard's trial; anything else stops the campaign (UNKNOWN).
+			if (!await campaign.goalCampaignRunConsented(store, shard) ||
+				(launch.run.status !== "running" && launch.run.status !== "completed" && launch.run.status !== "failed"))
+				throw new Error(`Campaign run ${shard.index} did not start with its campaign consent (${launch.run.status})`);
+			return launch.run.runId;
+		},
+		async wait(runId) {
+			// JB (parallel-iz-smoke ROOT-CAUSE): exactly as a normal `/workflow goal` run after consent, the run is driven only by the
+			// host-bound supervisor that start installed (startWorkflowRunFromRequest -> runWorkflowSpec with goalPolicyHost,
+			// engine.ts scheduleOptions + watchRun(cwd, runId, scheduleOptions)); this wait only OBSERVES it the way the normal
+			// completion tracking does (watchWorkflowFeedback: refreshRun until the run is no longer running). It never schedules:
+			// a scheduling pass without the Goal host (waitForRun) blocks every pending Goal task as goal_host_resume_required.
+			let readFailures = 0;
+			const startedAt = Date.now();
+			const pause = async () => {
+				try { await waitForWorkflowFeedbackRetry(workflowFeedbackPollMs, runSignal); }
+				catch (error) { if (runSignal.aborted) throw new campaign.GoalCampaignDetachedError(); throw error; }
+			};
+			for (;;) {
+				// JD: the Pi session that owns this runner ended: the run is left to its own record (campaign held paused).
+				if (runSignal.aborted) throw new campaign.GoalCampaignDetachedError();
+				let record: Awaited<ReturnType<typeof refreshRun>>;
+				try { record = await refreshRun(ctx.cwd, runId); readFailures = 0; }
+				catch (error) {
+					// Run reads stay retryable as in the normal tracking; a run that stays unreadable is UNKNOWN to the campaign.
+					if (++readFailures >= 30) throw error;
+					await pause();
+					continue;
+				}
+				if (record.status !== "running") break;
+				if (deadlineMs !== null && Date.now() - startedAt > deadlineMs) {
+					emit(ctx, `Campaign ${store.campaignId}: run ${runId} is still running after ${Math.round(deadlineMs / 60_000)} min ` +
+						"(3x the plan's worst time per run); Pi cancels it and the campaign stops as UNKNOWN.", "warning");
+					await controlWorkflowGoal("cancel", record, ctx, api, goalProduct, runSignal).catch(() => undefined);
+					return { status: "unknown", requests: null, settledCostMicros: null };
+				}
+				await pause();
+			}
+			return (await boundedOutcomeOf(runId)) ?? { status: "unknown", requests: null, settledCostMicros: null };
+		},
+		// After restart only a finished run can be observed; a run that was going in another session is UNKNOWN.
+		observe: boundedOutcomeOf,
+		// KB (v3): an infra-restart backoff waits here; the Pi session ending detaches the campaign (held paused, wait kept).
+		async idle(ms) {
+			try { await waitForWorkflowFeedbackRetry(ms, runSignal); }
+			catch (error) { if (runSignal.aborted) throw new campaign.GoalCampaignDetachedError(); throw error; }
+		},
+		async resumeInPlace(runId) {
+			const { run } = await commands.resolveOrdinaryWorkflowGoal(ctx.cwd, runId, true);
+			if (run.status !== "interrupted") return false;
+			await controlWorkflowGoal("resume", run, ctx, api, goalProduct);
+			return (await readRunRecord(ctx.cwd, runId)).status === "running";
+		},
+	};
+	if (sub === "continue") {
+		// KB (parent decision B): sanctioned continuation of the SAME table after a table stop whose cause is orchestration-only
+		// (no paid frame sent). The records are re-derived first; then a NEW consent (Run) under the amended rules (infra-restart v3).
+		const verified = await campaign.verifyGoalCampaignLedger(store, port);
+		if (verified.kind === "stopped") { emit(ctx, `Campaign ${store.campaignId} cannot continue: ${verified.reason}.`, "warning"); return; }
+		if (verified.ledger.state === "paused" && store.consent.binding.unknownTrials?.schema === "goal-campaign-unknown-trials-v2") {
+			// LD (parent decision after a8 run 240): a paused worker whose K is already amended continues with its recorded
+			// unknown-trial cells re-bounded under the corrected bound rule (journaled; no other rule changes).
+			if (continueStopLineMicros !== undefined) { emit(ctx, "--stop-line is only for the unknown-trial (K) amendment.", "warning"); return; }
+			const plan = await campaign.readGoalCampaignPlan(store.consent.planPath);
+			const amend = await campaign.goalCampaignBoundAmendmentCheck(store, port);
+			if (!amend.ok) { emit(ctx, `Campaign ${store.campaignId} cannot continue: ${amend.reason}.`, "warning"); return; }
+			const { reclassified: _r, ...keptRules } = store.consent.binding;
+			const terms = await goalCampaignLiveTerms(ctx, api, { ...keptRules, unknownBound: campaign.GOAL_CAMPAIGN_UNKNOWN_BOUND_RULE_LD }, plan);
+			if (terms.signIn.startsWith("refused")) { emit(ctx, `Campaign not continued: sign-in ${terms.signIn}.`, "warning"); return; }
+			const view = await campaign.readGoalCampaignTableView(ctx.cwd, plan.tableSha256, store.consent.binding.inFlightBoundMicros ?? 0);
+			const header = campaign.formatGoalCampaignBoundAmendment(store, verified.ledger, view, amend.rebounds, width);
+			if (!await askCampaignConsent(plan, terms, store.campaignId, header)) return;
+			store = await campaign.continueGoalCampaignWithBoundAmendment(ctx.cwd, plan, terms, Date.now(), store, port,
+				`${campaign.GOAL_CAMPAIGN_UNKNOWN_BOUND_REASON}: re-bound ${amend.rebounds.map((r) => `run ${r.index} ${r.fromMicros} -> ${r.toMicros} micros`).join(", ") || "none"}`);
+		} else if (verified.ledger.state === "paused") {
+			// LA (owner decision 2026-11-25): a paused worker continues under the amended unknown-trial allowance (K v1 -> v2);
+			// only that rule changes; its orphaned open runs are settled first by the continuation (UNKNOWN, bounded -> unknown-trial).
+			const plan = await campaign.readGoalCampaignPlan(store.consent.planPath);
+			const amend = await campaign.goalCampaignUnknownTrialAmendmentCheck(store, plan, port);
+			if (!amend.ok) { emit(ctx, `Campaign ${store.campaignId} cannot continue: ${amend.reason}.`, "warning"); return; }
+			const { unknownTrials: _k, reclassified: _r, ...keptRules } = store.consent.binding;
+			const stopLineMicros = continueStopLineMicros ?? amend.plan.amendedStopLineMicros ?? store.consent.binding.stopLineMicros;
+			const terms = await goalCampaignLiveTerms(ctx, api, { ...keptRules, unknownTrials: amend.plan.toRule, stopLineMicros }, plan);
+			if (terms.signIn.startsWith("refused")) { emit(ctx, `Campaign not continued: sign-in ${terms.signIn}.`, "warning"); return; }
+			const view = await campaign.readGoalCampaignTableView(ctx.cwd, plan.tableSha256, store.consent.binding.inFlightBoundMicros ?? 0);
+			const header = campaign.formatGoalCampaignUnknownTrialAmendment(store, verified.ledger, view, amend.plan, width, stopLineMicros);
+			if (!await askCampaignConsent(plan, terms, store.campaignId, header)) return;
+			store = await campaign.continueGoalCampaignWithUnknownTrialAmendment(ctx.cwd, plan, terms, Date.now(), store, port,
+				`${campaign.GOAL_CAMPAIGN_UNKNOWN_TRIALS_V2_REASON}: unknown-trial allowance K ${amend.plan.fromRule.max} -> ${amend.plan.toRule.max} ` +
+				`(${amend.plan.recorded} recorded + ${amend.plan.orphans.length} orphaned: ${amend.plan.orphans.map((o) => o.index).join(", ") || "none"})` +
+				(stopLineMicros !== store.consent.binding.stopLineMicros ? `; shared stop line ${store.consent.binding.stopLineMicros} -> ${stopLineMicros} micros` : ""));
+		} else {
+		if (continueStopLineMicros !== undefined) { emit(ctx, "--stop-line is only for continuing a paused campaign under the unknown-trial amendment.", "warning"); return; }
+		// a9r: a one-worker campaign stopped by an UNKNOWN before the fix has no table stop yet; record it (idempotent).
+		await campaign.goalCampaignRecordUnpartitionedUnknownStop(store);
+		const check = await campaign.goalCampaignTableStopReleaseCheck(store, port);
+		if (!check.ok) { emit(ctx, `Campaign ${store.campaignId} cannot continue the table: ${check.reason}.`, "warning"); return; }
+		const plan = await campaign.readGoalCampaignPlan(store.consent.planPath);
+		const trial = check.plan.unknownTrial;
+		const toRule = trial ? store.consent.binding.infraRestart ?? null : campaign.goalCampaignInfraRestartRuleV4(plan);
+		if (!toRule) { emit(ctx, "Campaign cannot continue: the plan has no cost estimate (no restart rule).", "warning"); return; }
+		const { infraRestart: _old, reclassified: _prior, ...kept } = store.consent.binding;
+		// KP: an unknown-trial release keeps every sealed rule; the new consent carries the reclassification of the stopping run.
+		const terms = await goalCampaignLiveTerms(ctx, api, { ...kept, infraRestart: toRule, ...(trial ? { reclassified: {
+			schema: "goal-campaign-unknown-trial-reclassification-v1" as const, stopSeq: check.plan.stopSeq, index: check.plan.index,
+			goalRunId: check.plan.goalRunId, settledCostMicros: trial.settledCostMicros } } : {}) }, plan);
+		if (terms.signIn.startsWith("refused")) { emit(ctx, `Campaign not continued: sign-in ${terms.signIn}.`, "warning"); return; }
+		const view = await campaign.readGoalCampaignTableView(ctx.cwd, plan.tableSha256, store.consent.binding.inFlightBoundMicros ?? 0);
+		const header = campaign.formatGoalCampaignContinuation(store, await store.readLedger(), view, check.plan, toRule, width);
+		if (!await askCampaignConsent(plan, terms, store.campaignId, header)) return;
+		store = await campaign.continueGoalCampaignAfterTableStop(ctx.cwd, plan, terms, Date.now(), store, port, trial
+			? `code fix KP: table stop ${check.plan.stopSeq}: run ${check.plan.index} (${check.plan.goalRunId}) is a started run that ended UNKNOWN; ` +
+				"its cost was left unbounded by a Pi defect (no unknown-trial cell). Recorded as unknown-trial " +
+				`${trial.cellNumber}/${trial.max} at its bounded cost ${trial.settledCostMicros} micros under the sealed K rule (unchanged).`
+			: `table stop ${check.plan.stopSeq}: run ${check.plan.index} (${check.plan.goalRunId}) failed in Goal setup before any paid frame ` +
+			"(orchestration-only); restarted under infra-restart v3 with backoff" + (check.plan.clearedTamperVerdict
+				? `; ${store.campaignId}'s "tampered" ledger mark (written by a reopen check without host model prices) set aside after full re-verification`
+				: ""));
+		}
+	}
+	if (sub === "resume") {
+		// IX-M2: a reopened campaign never runs from its records alone: the ledger is re-derived from the runs' own records,
+		// then the person sees progress, cost and the stop line and chooses Run or Cancel.
+		const resumed = await campaign.confirmGoalCampaignResume(store, port, async (text) => {
+			const choice = await (await import("./goal-consent-dialog.js")).showGoalConsentDialog(ctx, "Resume this campaign?", text,
+				[consentText.GOAL_CONSENT_RUN, consentText.GOAL_CONSENT_CANCEL], signal);
+			signal.throwIfAborted();
+			return choice === consentText.GOAL_CONSENT_RUN;
+		});
+		if (resumed !== "resumed") {
+			if (resumed === "over") { emit(ctx, campaign.formatGoalCampaignStatus(await store.readLedger()), "info"); return; }
+			emit(ctx, resumed === "tampered" ? `Campaign ${store.campaignId} stopped: its records were changed outside Pi or do not match the runs.`
+				: resumed === "superseded" ? `Campaign ${store.campaignId} was continued by ${await campaign.goalCampaignSuccessor(store)} and cannot be resumed; resume that one instead.`
+				: `Campaign ${store.campaignId} not resumed.`, resumed === "declined" ? "info" : "warning");
+			return;
+		}
+		// IX-L1: the state is NOT flipped to running here; a setup change while held asks for a NEW consent.
+		const ledger = await store.readLedger();
+		let liveNow: string | null = null;
+		try { liveNow = await live(); } catch { liveNow = null; }
+		const kind = campaign.goalCampaignResumeKind(ledger, liveNow);
+		if (kind === "stopped" || kind === "complete") { emit(ctx, campaign.formatGoalCampaignStatus(ledger), "info"); return; }
+		if (kind === "new-consent") {
+			const plan = await campaign.readGoalCampaignPlan(store.consent.planPath);
+			const terms = await goalCampaignLiveTerms(ctx, api, store.consent.binding, plan);
+			if (terms.signIn.startsWith("refused")) { emit(ctx, `Campaign not resumed: sign-in ${terms.signIn}.`, "warning"); return; }
+			if (!await askCampaignConsent(plan, terms, store.campaignId)) return;
+			store = await campaign.createGoalCampaign(ctx.cwd, plan, terms, Date.now(), store);
+		}
+		await store.requestControl("resume");
+	}
+	// JD (F1): the runs go on detached from this command (as a normal Goal run does after its consent), so Pi keeps taking
+	// input: pause / cancel / status typed in this session act while a run is in progress. The extension owns the runner.
+	if (goalCampaignRunners.has(ctx.cwd) || signal.aborted) {
+		emit(ctx, `Campaign ${store.campaignId} not started: another campaign started in this session meanwhile.`, "warning");
+		return;
+	}
+	const runner: GoalCampaignRunner = { campaignId: store.campaignId, controller: runnerController, detaching: false };
+	goalCampaignRunners.set(ctx.cwd, runner);
+	goalCampaignRunnerStores.set(ctx.cwd, store);
+	const running = store;
+	emit(ctx, `Campaign ${running.campaignId} running. Pi stays usable: /workflow goal status shows progress; ` +
+		`/workflow goal campaign pause ${running.campaignId} or cancel ${running.campaignId} acts at any time.`, "info");
+	runner.done = (async () => {
+		try {
+			const last = await campaign.runGoalCampaign(running, port, Date.now,
+				(step) => {
+					if (step.kind === "ran" && !runSignal.aborted) emit(ctx, `Campaign ${running.campaignId}: run ${step.index} ${step.status}.`, "info");
+					if (step.kind === "waiting" && !runSignal.aborted) emit(ctx, `Campaign ${running.campaignId}: run ${step.index} waits for its infra-restart ` +
+						`backoff until ${new Date(step.until).toISOString()} (nothing else of this worker to start).`, "info");
+				});
+			if (runSignal.aborted) return;
+			emit(ctx, campaign.formatGoalCampaignStatus(await running.readLedger()), last.kind === "complete" ? "info" : "warning");
+		} catch (error) {
+			if (!runSignal.aborted) emit(ctx, `Campaign ${running.campaignId} stopped with an error: ${error instanceof Error ? error.message : String(error)}`, "error");
+		} finally {
+			if (goalCampaignRunners.get(ctx.cwd) === runner) goalCampaignRunners.delete(ctx.cwd);
+			if (goalCampaignRunnerStores.get(ctx.cwd) === running) goalCampaignRunnerStores.delete(ctx.cwd);
+		}
+	})();
 }
 
 /**
@@ -6025,6 +6562,7 @@ function parseThinkingLevel(value: string): ThinkingLevel {
 const WORKFLOW_GOAL_ACTION_COMPLETIONS = [
 	{ value: "create", label: "create", description: "Prepare a Goal from this conversation" },
 	{ value: "run", label: "run", description: "Run a saved Goal definition" },
+	{ value: "campaign", label: "campaign", description: "Run a sealed shard plan as Goal runs after one consent" },
 	{ value: "status", label: "status", description: "Show a Goal run's result and next step" },
 	{ value: "list", label: "list", description: "One line per Goal run" },
 	{ value: "pause", label: "pause", description: "Pause after the current model request (resume continues it)" },

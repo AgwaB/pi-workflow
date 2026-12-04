@@ -54,11 +54,18 @@ export interface GoalExecutionBridgeLimits {
  * SDK/provider loops, pause/resume and approval lifetimes are NOT implemented;
  * hosts must fit the finite operation/job deadlines, never extend them via frames.
  */
+/** Host-only restriction, never serialized into a frame/reply or an authority
+ * token. Exact monotonic min(wall, operation) deadline, including reply delivery.
+ * Captured before callback scheduling; delayed work/turns cannot renew it. */
+export interface GoalExecutionBridgeOperationContext {
+	readonly deadline: number;
+}
 export interface GoalExecutionBridgeOptions {
 	readonly limits: GoalExecutionBridgeLimits;
 	readonly onRequest: (
 		frame: GoalExecutionBridgeFrame,
 		signal: AbortSignal,
+		operation: Readonly<GoalExecutionBridgeOperationContext>,
 	) => GoalExecutionBridgeResponse | Promise<GoalExecutionBridgeResponse>;
 }
 /** Trusted non-TTY pipe implementation. write resolves only after write callback
@@ -333,6 +340,9 @@ export function createGoalExecutionBridge(
 		};
 		operations.push(operation);
 		operationDeadline = performance.now() + limits.operationMs;
+		const context: Readonly<GoalExecutionBridgeOperationContext> = Object.freeze({
+			deadline: Math.min(deadline, operationDeadline),
+		});
 		const cap = setTimeout(
 			() => fail("Bridge operation deadline expired; outcome UNKNOWN"),
 			limits.operationMs,
@@ -340,7 +350,7 @@ export function createGoalExecutionBridge(
 		try {
 			handling = true;
 			const result = await wait<Record<string, unknown>>(() => {
-				const returned = onRequest(frame, life.signal);
+				const returned = onRequest(frame, life.signal, context);
 				if (nativePromise(returned)) {
 					// SAFETY: intrinsic then on a native promise; the callback only returns exact frozen fields.
 					return Promise.prototype.then.call(returned, (value: unknown) => {

@@ -61,13 +61,14 @@ function storage() {
 		},
 	};
 }
-// This is an offline host-port fixture, NOT a production UI or proof of human consent.
+// Host-port fixture. The paid check stands in for the Goal consent envelope: it is
+// synchronous and asks nothing (there is no second paid screen any more).
 function fixture(overrides = {}) {
 	const durable = overrides.durable ?? storage();
 	const owner = {},
 		origin = {},
 		stop = new AbortController();
-	const seen = { captures: 0, effects: 0, prompts: [], signals: [] };
+	const seen = { captures: 0, effects: 0, paidChecks: 0, signals: [] };
 	let current = true,
 		ownerCurrent = true;
 	const options = {
@@ -93,8 +94,10 @@ function fixture(overrides = {}) {
 			assert.ok(current, "snapshot changed");
 		},
 		assertOfflineAuthority() {},
-		presentApproval(prompt, capability) {
-			seen.prompts.push({ prompt, capability });
+		assertPaidAuthority(snapshot, profile) {
+			seen.paidChecks++;
+			assert.equal(profile.kind, "paid");
+			assert.equal(snapshot.snapshotHash, snapshotHash);
 		},
 		async driver(input) {
 			seen.effects++;
@@ -123,19 +126,15 @@ function fixture(overrides = {}) {
 		},
 	};
 }
-async function waiting(f, input = request("operation", "paid")) {
+/** Paid operation captured but not yet acknowledged: nothing is released. */
+async function staged(f, input = request("operation", "paid")) {
 	await f.session.request(input, f.origin);
-	f.session.acknowledgeSubmission(f.origin, identity(input));
-	assert.equal(
-		(await f.session.advance(identity(input))).phase,
-		"waiting-approval",
-	);
+	const status = await f.session.advance(identity(input));
+	assert.equal(status.phase, "capturing");
+	assert.equal(status.snapshotHash, snapshotHash);
+	assert.equal(f.seen.paidChecks, 0);
+	assert.equal(f.seen.effects, 0);
 	return input;
-}
-async function offered(f) {
-	const input = await waiting(f);
-	await f.session.offerApproval(identity(input));
-	return { input, capability: f.seen.prompts[0].capability };
 }
 
 test("session operation bound defaults to GOAL_MAX_EVENTS and can only be narrowed", () => {
@@ -152,28 +151,28 @@ test("immediate stop joins the original creation and flushes durable revocation"
 	assert.equal((await reserved).phase, "revoked");
 	assert.equal(f.durable.records.get(input.operationId).phase, "revoked");
 	assert.equal(f.durable.records.get(input.operationId).revision, 1);
-	assert.equal(f.seen.captures, 0); assert.equal(f.seen.prompts.length, 0); assert.equal(f.seen.effects, 0);
+	assert.equal(f.seen.captures, 0); assert.equal(f.seen.paidChecks, 0); assert.equal(f.seen.effects, 0);
 });
 
-for (const site of ["assertLive", "assertOfflineAuthority"])
+for (const site of ["assertLive", "assertOfflineAuthority", "assertPaidAuthority"])
 	test(`rejecting async ${site} is observed but never accepted as synchronous authority`, () => {
 		const child = spawnSync(process.execPath, ["--unhandled-rejections=strict", "--input-type=module", "-e", `
 			import assert from "node:assert/strict";
 			import { createGoalExecutionSession, goalExecutionRequestFingerprint } from ${JSON.stringify(pathToFileURL(join(build, "goal-execution-session.js")).href)};
 			const site = ${JSON.stringify(site)}, hash = "a".repeat(64);
-			let effects = 0, prompts = 0, creates = 0;
+			let effects = 0, creates = 0;
 			const options = {
 				owner: {}, ownerId: "host", epoch: 1, stopped: new AbortController().signal,
-				profiles: [{id: "offline", kind: "offline", profileHash: hash}],
-				assertLive() {}, assertOfflineAuthority() {},
+				profiles: [{id: "offline", kind: "offline", profileHash: hash}, {id: "paid", kind: "paid", profileHash: hash}],
+				assertLive() {}, assertOfflineAuthority() {}, assertPaidAuthority() {},
 				captureSnapshot: async () => ({candidateHash: hash, profileHash: hash, snapshotHash: hash}),
-				assertSnapshotCurrent: async () => {}, presentApproval() { prompts++; },
+				assertSnapshotCurrent: async () => {},
 				driver: async () => { effects++; return {kind: "known", output: null}; },
 				createExclusive: async () => { creates++; return "created"; }, update: async () => {},
 				[site]: async () => { throw new Error("rejected async authority"); },
 			};
 			const session = createGoalExecutionSession(options);
-			const submission = {operationId: "op", profileId: "offline", expectedCandidateHash: hash};
+			const submission = {operationId: "op", profileId: site === "assertPaidAuthority" ? "paid" : "offline", expectedCandidateHash: hash};
 			const input = {...submission, requestFingerprint: goalExecutionRequestFingerprint(submission)};
 			if (site === "assertLive") {
 				assert.throws(() => session.request(input, {}), /must be synchronous/);
@@ -186,7 +185,7 @@ for (const site of ["assertLive", "assertOfflineAuthority"])
 				assert.equal((await session.advance(key)).phase, "unknown");
 			}
 			await new Promise(setImmediate);
-			assert.equal(effects, 0); assert.equal(prompts, 0);
+			assert.equal(effects, 0);
 		`], { encoding: "utf8" });
 		assert.equal(child.status, 0, child.stderr || child.error?.message);
 	});
@@ -341,58 +340,38 @@ test("fresh coordinators deny durable evidence, including serialized approved re
 		"unknown",
 	);
 	assert.equal((await fresh.session.advance(key)).phase, "unknown");
-	assert.throws(
-		() =>
-			fresh.session.decideApproval(JSON.parse(JSON.stringify(record)), "approve"),
-		/untrusted/,
-	);
+	assert.equal(typeof fresh.session.decideApproval, "undefined");
+	assert.equal(fresh.seen.paidChecks, 0);
 	assert.equal(fresh.seen.effects, 0);
 	assert.equal(fresh.seen.captures, 0);
 });
 
-test("paid release needs the original UI capability; clones, serialized data and cross-owner tokens fail", async () => {
+test("paid release is the synchronous consent-envelope check before approved AND before launch; nothing is asked", async () => {
 	const f = fixture(),
-		{ input, capability } = await offered(f),
+		input = await staged(f),
 		key = identity(input);
-	assert.equal(f.seen.effects, 0);
-	assert.equal((await f.session.advance(key)).phase, "waiting-approval");
-	for (const forged of [
-		{ ...capability },
-		structuredClone(capability),
-		JSON.parse(JSON.stringify(capability)),
-		true,
-		{ approved: true },
-		f.seen.prompts[0].prompt,
-	])
-		assert.throws(() => f.session.decideApproval(forged, "approve"), /untrusted/);
-	const other = fixture();
-	assert.throws(
-		() => other.session.decideApproval(capability, "approve"),
-		/untrusted/,
-	);
-	const decision = f.session.decideApproval(capability, "approve");
-	assert.throws(
-		() => f.session.decideApproval(capability, "approve"),
-		/consumed/,
-	);
-	assert.equal((await decision).phase, "approved");
-	assert.equal(f.seen.effects, 0, "decision does not execute the driver");
-	assert.throws(() => f.session.offerApproval(key), /not offerable/);
+	assert.equal(typeof f.session.offerApproval, "undefined");
+	assert.equal(typeof f.session.decideApproval, "undefined");
+	// No ACK: still captured only, never released.
+	assert.equal((await f.session.advance(key)).phase, "capturing");
+	assert.equal(f.seen.paidChecks, 0);
+	f.session.acknowledgeSubmission(f.origin, key);
 	f.options.driver = async () => {
 		throw new Error("mutable options must not replace fixed driver");
 	};
+	f.options.assertPaidAuthority = () => {
+		throw new Error("mutable options must not replace the fixed paid check");
+	};
 	assert.equal((await f.session.advance(key)).phase, "settled");
+	assert.equal(f.seen.paidChecks, 2, "checked before approved and again right before launch");
 	assert.equal(f.seen.effects, 1);
-	assert.throws(
-		() => f.session.decideApproval(f.session.result(key), "approve"),
-		/untrusted/,
-	);
-	assert.ok(
-		f.durable.writes.every((record) => !Object.hasOwn(record, "capability")),
-	);
+	assert.deepEqual(f.durable.writes.map(record => record.phase), ["requested", "capturing", "capturing", "approved", "running", "settled"]);
+	assert.ok(f.durable.writes.every((record) => record.phase !== "waiting-approval" && !Object.hasOwn(record, "capability")));
+	assert.equal((await f.session.advance(key)).phase, "settled");
+	assert.equal(f.seen.effects, 1, "never reruns");
 });
 
-test("approval is consumed before a suspended currentness check and cannot run while publication is pending", async () => {
+test("paid release cannot launch while the approved publication is pending", async () => {
 	const gate = deferred(),
 		publishing = deferred();
 	const durable = storage();
@@ -406,105 +385,87 @@ test("approval is consumed before a suspended currentness check and cannot run w
 			await durable.update(record, previous);
 		},
 	});
-	const { input, capability } = await offered(f),
+	const input = await staged(f),
 		key = identity(input);
-	const decision = f.session.decideApproval(capability, "approve");
-	assert.throws(
-		() => f.session.decideApproval(capability, "approve"),
-		/consumed/,
-	);
+	f.session.acknowledgeSubmission(f.origin, key);
+	const advancing = f.session.advance(key);
 	await publishing.promise;
-	await f.session.advance(key);
+	assert.equal(f.session.advance(key), advancing, "one original advance, no second release");
 	assert.equal(f.seen.effects, 0);
 	gate.resolve();
-	assert.equal((await decision).phase, "approved");
-	assert.equal((await f.session.advance(key)).phase, "settled");
+	assert.equal((await advancing).phase, "settled");
+	assert.equal(f.seen.effects, 1);
 });
 
-test("denial never releases effects; failed decision publication latches UNKNOWN without returning capability", async () => {
-	for (const decision of ["approve", "deny"]) {
-		const f = fixture({
-			async update(record) {
-				if (record.phase === "approved" || record.phase === "denied")
-					throw new Error("uncertain durable decision");
-			},
-		});
-		const { input, capability } = await offered(f);
-		assert.equal(
-			(await f.session.decideApproval(capability, decision)).phase,
-			"unknown",
-		);
-		assert.throws(
-			() => f.session.decideApproval(capability, "approve"),
-			/consumed/,
-		);
-		assert.equal((await f.session.advance(identity(input))).phase, "unknown");
-		assert.equal(f.seen.effects, 0);
-	}
-	const denied = fixture(),
-		{ input, capability } = await offered(denied);
-	assert.equal(
-		(await denied.session.decideApproval(capability, "deny")).phase,
-		"denied",
-	);
-	assert.equal((await denied.session.advance(identity(input))).phase, "denied");
-	assert.equal(denied.seen.effects, 0);
+test("a refused consent-envelope check or uncertain approved publication latches UNKNOWN; no effect, no retry", async () => {
+	let calls = 0;
+	const refused = fixture({ assertPaidAuthority() { calls++; throw new Error("outside the consented envelope"); } });
+	const input = await staged(refused);
+	refused.session.acknowledgeSubmission(refused.origin, identity(input));
+	const status = await refused.session.advance(identity(input));
+	assert.equal(status.phase, "unknown");
+	assert.match(status.error, /outside the consented envelope/);
+	assert.equal((await refused.session.advance(identity(input))).phase, "unknown");
+	assert.equal(calls, 1, "refusal is final, never asked again or retried");
+	assert.equal(refused.seen.effects, 0);
+	const uncertain = fixture({
+		async update(record) {
+			if (record.phase === "approved") throw new Error("uncertain durable release");
+		},
+	});
+	const other = await staged(uncertain);
+	uncertain.session.acknowledgeSubmission(uncertain.origin, identity(other));
+	assert.equal((await uncertain.session.advance(identity(other))).phase, "unknown");
+	assert.equal((await uncertain.session.advance(identity(other))).phase, "unknown");
+	assert.equal(uncertain.seen.effects, 0);
 });
 
-test("changed snapshot or owner epoch cannot revive approval after currentness fails", async () => {
+test("changed snapshot or owner epoch before paid release is UNKNOWN and cannot be revived", async () => {
 	for (const stale of [
 		(f) => f.setCurrent(false),
 		(f) => f.setOwnerCurrent(false),
 	]) {
 		const f = fixture(),
-			{ input, capability } = await offered(f);
+			input = await staged(f);
 		stale(f);
-		assert.equal(
-			(await f.session.decideApproval(capability, "approve")).phase,
-			"unknown",
-		);
+		try { f.session.acknowledgeSubmission(f.origin, identity(input)); } catch { /* stale owner refuses the ACK */ }
+		assert.equal((await f.session.advance(identity(input))).phase, "unknown");
 		f.setCurrent(true);
 		f.setOwnerCurrent(true);
-		assert.throws(
-			() => f.session.decideApproval(capability, "approve"),
-			/consumed/,
-		);
 		assert.equal((await f.session.advance(identity(input))).phase, "unknown");
 		assert.equal(f.seen.effects, 0);
 	}
 });
 
-test("approval cannot survive post-publication currentness loss or stop before launch", async () => {
+test("paid release cannot survive post-publication currentness loss, a later envelope refusal or stop before launch", async () => {
 	let changed;
 	changed = fixture({
 		async update(record) {
 			if (record.phase === "approved") changed.setCurrent(false);
 		},
 	});
-	const first = await offered(changed);
-	assert.equal(
-		(await changed.session.decideApproval(first.capability, "approve")).phase,
-		"unknown",
-	);
+	const first = await staged(changed);
+	changed.session.acknowledgeSubmission(changed.origin, identity(first));
+	assert.equal((await changed.session.advance(identity(first))).phase, "unknown");
 	assert.equal(changed.seen.effects, 0);
-	for (const action of [(f) => f.setCurrent(false), (f) => f.stop.abort()]) {
-		const f = fixture(),
-			{ input, capability } = await offered(f),
-			key = identity(input);
-		assert.equal(
-			(await f.session.decideApproval(capability, "approve")).phase,
-			"approved",
-		);
-		action(f);
-		assert.ok(
-			["unknown", "revoked"].includes((await f.session.advance(key)).phase),
-		);
-		assert.equal(f.seen.effects, 0);
-		assert.throws(
-			() => f.session.decideApproval(capability, "approve"),
-			/consumed|untrusted/,
-		);
-	}
+	// Re-verification right before launch: the envelope no longer holds -> refusal.
+	let checks = 0;
+	const drift = fixture({ assertPaidAuthority() { if (++checks === 2) throw new Error("ceiling consumed since consent"); } });
+	const second = await staged(drift);
+	drift.session.acknowledgeSubmission(drift.origin, identity(second));
+	assert.equal((await drift.session.advance(identity(second))).phase, "unknown");
+	assert.equal(checks, 2);
+	assert.equal(drift.seen.effects, 0);
+	let f;
+	f = fixture({
+		async update(record) {
+			if (record.phase === "approved") f.stop.abort();
+		},
+	});
+	const third = await staged(f);
+	f.session.acknowledgeSubmission(f.origin, identity(third));
+	assert.ok(["unknown", "revoked"].includes((await f.session.advance(identity(third))).phase));
+	assert.equal(f.seen.effects, 0);
 });
 
 test("capture must exactly match both expected candidate and frozen installed profile", async () => {
@@ -539,15 +500,11 @@ test("snapshot changes during running-intent publication are caught before the e
 	assert.equal(f.seen.effects, 0);
 });
 
-test("stop invalidates offered approvals and blocks late ACK or capture completion", async () => {
+test("stop revokes a staged paid operation and blocks late ACK or capture completion", async () => {
 	const f = fixture(),
-		{ input, capability } = await offered(f);
+		input = await staged(f);
 	await f.session.stop();
 	assert.equal(f.session.status(identity(input)).phase, "revoked");
-	assert.throws(
-		() => f.session.decideApproval(capability, "approve"),
-		/untrusted/,
-	);
 	assert.throws(
 		() => f.session.acknowledgeSubmission(f.origin, identity(input)),
 		/stopped/,
@@ -637,17 +594,6 @@ test("failed stop publication still joins every other admitted creation before r
 	assert.equal(f.seen.effects, 0);
 });
 
-test("stop flush does not join a suspended trusted UI presentation", async () => {
-	const gate = deferred(), entered = deferred();
-	const f = fixture({ presentApproval() { entered.resolve(); return gate.promise; } });
-	const input = await waiting(f);
-	const offering = f.session.offerApproval(identity(input));
-	await entered.promise; await f.session.stop();
-	assert.equal(f.durable.records.get(input.operationId).phase, "revoked");
-	assert.equal(f.seen.effects, 0);
-	gate.resolve(); assert.equal((await offering).phase, "revoked");
-});
-
 test("paid launch rechecks synchronous revocation after the last snapshot-await continuation", async () => {
 	const gate = deferred(), entered = deferred(), durable = storage();
 	let running = false;
@@ -661,8 +607,8 @@ test("paid launch rechecks synchronous revocation after the last snapshot-await 
 		},
 		createExclusive: durable.createExclusive,
 	});
-	const { input, capability } = await offered(f);
-	await f.session.decideApproval(capability, "approve");
+	const input = await staged(f);
+	f.session.acknowledgeSubmission(f.origin, identity(input));
 	const advancing = f.session.advance(identity(input));
 	await entered.promise;
 	gate.resolve();
@@ -748,10 +694,11 @@ test("result is not settled before durable publication; publication failure cann
 	assert.equal(f.seen.effects, 1);
 });
 
-test("absence of installed trusted UI or initial offline authority cannot grant release", async () => {
-	const f = fixture({ presentApproval: undefined }),
-		input = await waiting(f);
-	assert.throws(() => f.session.offerApproval(identity(input)), /not installed/);
+test("absence of the paid consent check or initial offline authority cannot grant release", async () => {
+	const f = fixture({ assertPaidAuthority: undefined }),
+		input = await staged(f);
+	f.session.acknowledgeSubmission(f.origin, identity(input));
+	assert.equal((await f.session.advance(identity(input))).phase, "unknown");
 	assert.equal(f.seen.effects, 0);
 	const g = fixture({ assertOfflineAuthority: undefined }),
 		offlineInput = request();
@@ -762,6 +709,12 @@ test("absence of installed trusted UI or initial offline authority cannot grant 
 		"unknown",
 	);
 	assert.equal(g.seen.effects, 0);
+	// An offline grant is never paid authority and vice versa.
+	const h = fixture({ assertPaidAuthority: undefined, assertOfflineAuthority() {} }),
+		paid = await staged(h);
+	h.session.acknowledgeSubmission(h.origin, identity(paid));
+	assert.equal((await h.session.advance(identity(paid))).phase, "unknown");
+	assert.equal(h.seen.effects, 0);
 });
 
 test("assertion/publication boolean returns cannot masquerade as successful host hooks", async () => {

@@ -393,8 +393,10 @@ function isAuthorityState(
 	value: unknown,
 ): value is WorkflowLaunchAuthorityRecord["state"] {
 	if (!isRecord(value) || !nonEmptyString(value.phase)) return false;
-	if (value.phase === "issued" || value.phase === "registered")
-		return hasExactKeys(value, ["phase"]);
+	if (value.phase === "issued")
+		return hasExactKeys(value, ["phase"]) ||
+			(hasExactKeys(value, ["phase", "capacityDeferred"]) && value.capacityDeferred === true);
+	if (value.phase === "registered") return hasExactKeys(value, ["phase"]);
 	return (
 		value.phase === "consumed" &&
 		hasExactKeys(value, ["phase", "backendRunId", "backendAttemptId"]) &&

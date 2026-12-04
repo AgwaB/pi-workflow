@@ -273,7 +273,8 @@ export function goalDefinitionFromDraft(value: unknown, pathKind: (path: string)
 		try { execution = parseGoalExecutionAuthority(draft.execution, changes); }
 		catch (error) { throw new GoalDraftError(error instanceof Error ? error.message : "Invalid execution authority."); }
 		if (!changes.length) throw new GoalDraftError("Execution requires exact admitted plan, runner and test candidate files.");
-		effects.push("execute-offline", "request-benchmark");
+		effects.push("execute-offline");
+		if (execution.mode !== "offline-only") effects.push("request-benchmark");
 	}
 	const generations = positiveInteger(draft.maxTries, "maxTries", 100) ?? GOAL_DRAFT_DEFAULTS.generations;
 	const requests = positiveInteger(draft.maxRequests, "maxRequests") ?? GOAL_DRAFT_DEFAULTS.requests;
@@ -314,6 +315,7 @@ export function goalDraftInstruction(objective: string): string {
 		`Prepare it and call ${GOAL_DRAFT_TOOL}:`,
 		"1. Look at the project to find how success can be checked. Prefer a command that runs the relevant tests (for example node --test test/x.test.mjs or npm test). Use a rubric or the user's own judgment only when no command can check it.",
 		"2. Find the exact files the work needs to change or create (not directories), as few as you can. Explicitly list required existing read-only model inputs in references, not changes or protect; never infer read permission from protection.",
+		"If the user names a sealed science shard plan (a SHARD-PLAN .json file), do not draft a Goal: tell them to run /workflow goal campaign <plan> --stop-line <usd>, which asks once for the whole campaign.",
 		"3. Ask the user one short question only if something essential is missing, such as no way to check the result, or an unclear scope. Otherwise do not ask.",
 		`4. Call ${GOAL_DRAFT_TOOL}. It shows the user one confirmation dialog; you cannot answer it.`,
 		"Then tell the user in their language, in plain words, what you chose and what happened. Do not show JSON or internal field names.",

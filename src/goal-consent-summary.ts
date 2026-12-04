@@ -3,6 +3,9 @@
  * preview object; these summaries say in plain language what a person agrees
  * to. Long summaries scroll in the same dialog; authority is never omitted.
  */
+import { describeGoalProviderExtension, describeGoalProviderProvenance, goalHostModelCost } from "./goal-provider-extension.js";
+import { goalRequestCostBoundMicros } from "./goal-cost-bound.js";
+import { SCIENCE_MINIMUM_ALLOCATION, type ScienceStructure } from "./goal-execution-science-request-plan.js";
 import { sliceByColumn, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { parseGoalExecutionAuthority, type GoalExecutionAuthority } from "./goal-execution-policy.js";
 
@@ -21,8 +24,8 @@ function withWidth<T>(width: number | undefined, format: () => T): T {
 	try { return format(); } finally { lineWidth = previous; }
 }
 export const GOAL_CONSENT_TITLE = "Run this Goal?";
-export const GOAL_CONSENT_RUN = "Run this Goal";
-export const GOAL_CONSENT_CHANGE = "Change something";
+export const GOAL_CONSENT_RUN = "Run";
+export const GOAL_CONSENT_CHANGE = "Change";
 export const GOAL_CONSENT_APPLY_EXCEPTION = "Apply this profile exception";
 export const GOAL_CONSENT_CANCEL = "Cancel";
 
@@ -39,6 +42,37 @@ export function formatCostCap(micros: number): string {
 	const [whole, fraction = ""] = fixed.split(".");
 	return `$${whole}.${fraction.padEnd(2, "0")}`;
 }
+
+/** Paid trial requests can never exceed the campaign ceiling nor the whole-Goal request ceiling. */
+const paidRequestBound = (campaignRequests: number, limits: unknown): number =>
+	isRecord(limits) && typeof limits.requests === "number" ? Math.min(campaignRequests, limits.requests) : campaignRequests;
+/** IH: paid-trial cost bound on the consent: request bound x the most expensive single request
+ * (goal-cost-bound.ts: prompt bytes + framing allowance at the highest input/cache-write price, output
+ * tokens incl. thinking at the highest output price), rounded up to whole cents. The paid lane checks the same
+ * per-request bound. Unknown or zero price: shown as unknown and paid requests are refused. */
+function paidCostBound(plan: { maxPromptBytes: number; profiles: readonly { provider: string; model: string }[] },
+	requests: number, outputTokens: number): string {
+	let worst = 0;
+	for (const profile of plan.profiles) {
+		const bound = goalRequestCostBoundMicros(goalHostModelCost(profile.provider, profile.model), plan.maxPromptBytes, outputTokens);
+		if (bound === undefined) return `paid trial cost unknown (no usable list price for ${profile.provider}/${profile.model}); paid trial requests will be refused`;
+		worst = Math.max(worst, bound);
+	}
+	return `estimated paid-trial cost at most ${formatCostCap(Math.ceil(requests * worst / 10_000) * 10_000)} ` +
+		"(worst case: every allowed request at full size; an estimate, not a cap)";
+}
+
+/** IJ: requests the sealed request plan will contain: profiles x tasks x structures x repetitions x the
+ * structure's built-in role requests (goal-execution-science-request-plan.ts SCIENCE_MINIMUM_ALLOCATION;
+ * the definition carries no allocation override). */
+function plannedPaidRequests(plan: { profiles: readonly unknown[]; tasks: readonly unknown[]; structures: readonly string[]; repetitions: number }): number {
+	const perTrial = plan.structures.reduce((sum, structure) =>
+		sum + (SCIENCE_MINIMUM_ALLOCATION[structure as ScienceStructure] ?? []).reduce((n, role) => n + role.requests, 0), 0);
+	return plan.profiles.length * plan.tasks.length * perTrial * plan.repetitions;
+}
+/** "2 planned (up to 15 if the model needs more)"; the ceiling alone when the plan already reaches it. */
+const plannedPaidLine = (planned: number, ceiling: number): string => planned > 0 && planned < ceiling
+	? `${planned} planned (up to ${ceiling} if the model needs more)` : `${count(ceiling, "request")} planned at most`;
 
 /** Keep literal spaces as well as characters: ordinary word wrapping trims boundary whitespace. */
 export function wrapGoalConsentText(value: string, width: number): string[] {
@@ -70,8 +104,14 @@ const EFFECT_LABELS: Record<string, string> = {
 	"origin-apply": "apply verified changes to your working tree",
 	"workflow-create": "run declared child workflows",
 	"execute-offline": "run fixed offline Python jobs in a restricted container",
-	"request-benchmark": "ask you for a separate exact paid-trial approval",
+	"request-benchmark": "send paid model requests within the request ceiling",
 };
+
+
+const size = (bytes: number): string => bytes >= 1 << 20 && bytes % (1 << 20) === 0 ? `${bytes / (1 << 20)} MiB`
+	: bytes >= 1024 && bytes % 1024 === 0 ? `${bytes / 1024} KiB` : `${bytes} bytes`;
+const count = (n: number, noun: string): string => `${n} ${noun}${n === 1 ? "" : "s"}`;
+
 
 /** Plain-language effects; running child workflows is listed only when some are declared. */
 export function describeGoalEffects(effects: readonly string[], hasChildWorkflows: boolean): string {
@@ -145,12 +185,36 @@ function modelLines(profile: unknown): string[] {
 	for (const role of roles) counts.set(role.runtime, (counts.get(role.runtime) ?? 0) + 1);
 	const usual = [...counts].sort((a, b) => b[1] - a[1])[0]?.[0];
 	if (!usual) return bullet("Unknown");
-	return [...bullet(usual, 1), ...roles.filter((role) => role.runtime !== usual)
-		.flatMap((role) => bullet(`${role.role} uses ${role.runtime}`, 1))];
+	return [...bullet(`work: ${usual}`, 1), ...roles.filter((role) => role.runtime !== usual)
+		.flatMap((role) => bullet(`${role.role.toLowerCase()}: ${role.runtime}`, 1))];
 }
 
 function pathLines(paths: readonly string[], none: string): string[] {
 	return paths.length ? paths.flatMap((path) => bullet(/\s/u.test(path) ? JSON.stringify(path) : path)) : bullet(none);
+}
+
+/** IH: the heading of the safety section; the runtime checks the execution consent view shows it. */
+export const GOAL_CONSENT_SAFETY_HEADING = "  Safety";
+
+/** "<ext>@<ver> (identity <id>)" from the provider-extension description, as "sign-in: <ext>@<ver> (<id>)". */
+function signInLine(declared: readonly string[]): string | undefined {
+	const providerLine = describeGoalProviderExtension(declared), provenanceLine = describeGoalProviderProvenance(declared);
+	const provenanceRefusal = provenanceLine?.startsWith("Provenance: refused") ? provenanceLine.replace(/^Provenance: refused\s*(?:—\s*)?/, "") : undefined;
+	if (providerLine === undefined) return provenanceRefusal === undefined ? undefined : `sign-in: refused — ${provenanceRefusal}; paid requests cannot run`;
+	if (providerLine.startsWith("Provider extension: refused"))
+		return `sign-in: ${providerLine.replace(/^Provider extension: /, "")}`;
+	const pin = providerLine.replace(/^Provider extension: /, "").replace(/\(identity /, "(");
+	return provenanceRefusal !== undefined ? `sign-in: ${pin} — refused: ${provenanceRefusal}`
+		: `sign-in: ${pin}, credentials never read`;
+}
+
+/** First line: "<title>; <request>" without repeating the title or the request. */
+function headline(name: string, objective: string, target: string): string[] {
+	const request = oneLine(objective || target).trim();
+	const first = !name ? request : !request || request.startsWith(name) ? request || name : `${name}; ${request}`;
+	const lines = para(first);
+	if (target && !oneLine(objective).includes(target.trim())) lines.push(...para(`This time: ${oneLine(target)}`));
+	return lines;
 }
 
 function executionConsent(preview: unknown): string {
@@ -158,9 +222,7 @@ function executionConsent(preview: unknown): string {
 		return "This Goal could not be summarized, so it should not be started. Cancel and check the definition.";
 	const definition = preview.definition;
 	const goal = definition.goal as Json;
-	const lines: string[] = ["", ...para(text(definition.name) || "Goal"), ...para(text(goal.objective))];
-	const target = runTarget(preview);
-	if (target) lines.push(...para(`This time: ${target}`, "  ", 2));
+	const lines: string[] = ["", ...headline(text(definition.name), text(goal.objective), runTarget(preview))];
 	const criteria = Array.isArray(goal.criteria) ? goal.criteria : [];
 	lines.push("", criteria.length > 1 ? "  Finished when all of these hold" : "  Finished when");
 	for (const criterion of criteria) lines.push(...bullet(criterionSentence(criterion)));
@@ -174,53 +236,59 @@ function executionConsent(preview: unknown): string {
 		try { execution = parseGoalExecutionAuthority(authority.execution, allowed); }
 		catch { return "This Goal's execution authority could not be summarized. Cancel and check the definition."; }
 	}
-	const references = Array.isArray(authority.referencePaths)
-		? authority.referencePaths.map(String)
-		: [];
-	lines.push("", "  What it may change", ...pathLines(writes ? allowed : [], "No files"),
-	);
-	if (references.length)
-		lines.push(
-			"",
-			"  Read-only reference inputs",
-			...pathLines(references, "None"),
-		);
-	if (protectedPaths.length) lines.push("  What it never changes", ...pathLines(protectedPaths, "Nothing listed"),
-			...bullet("Protection alone does not permit reading content."),
-		);
-	if (execution) {
-		const limit = execution.limits;
-		lines.push("", "  Restricted execution",
-			...bullet(`Installed image: ${execution.imageId}`),
-			...bullet(`Plan: ${execution.planPath}; Python runner: ${execution.runnerPath}; offline check: ${execution.offlineTestPath}.`),
-			...bullet("Copied, consent-bound inputs only. No host shell, host credentials or Docker socket in the container; no container network. No image pull."),
-			...bullet(`Up to ${limit.jobs} jobs, ${timeLimit(limit.jobTimeoutMs)} each; ${limit.memoryMiB} MiB memory, ${limit.pids} processes, ${limit.scratchMiB} MiB temporary space; input ${limit.inputBytes} bytes, output ${limit.outputBytes} bytes.`),
-			...bullet(`Campaign ceilings: ${limit.campaignRequests} requests, ${limit.outputTokensPerRequest} output tokens per request, concurrency ${limit.campaignConcurrency}, ${limit.trials} trials. These do not increase the whole Goal's limits.`),
-			...bullet("This is NOT approval to spend on trials. Before any paid request, Pi must freeze and show the exact experiment, models, settings, inputs, request/token counts and estimated cost risk, then wait for your separate decision. Changed inputs or pause/cancel revoke that decision."));
+	const references = Array.isArray(authority.referencePaths) ? authority.referencePaths.map(String) : [];
+	lines.push("", "  May change", ...pathLines(writes ? allowed : [], "No files"));
+	if (references.length) lines.push("", "  May read (never changes)", ...pathLines(references, "None"));
+	if (protectedPaths.length) lines.push("", "  Never changes (this does not allow reading them)", ...pathLines(protectedPaths, "Nothing listed"));
+	const limits = isRecord(goal.limits) ? goal.limits : {};
+	const defaults = isRecord(definition.defaults) ? definition.defaults : {};
+	const plan = execution?.requestPlan, limit = execution?.limits;
+	const paidRequests = plan && limit ? paidRequestBound(limit.campaignRequests, goal.limits) : 0;
+	// Models: work model(s), paid trials (smoke label once), sign-in.
+	lines.push("", "  Models", ...modelLines(preview.profile));
+	if (execution?.mode === "offline-only")
+		lines.push(...bullet("trials: offline only — responses are synthetic, no paid trial requests, cannot be upgraded to paid"));
+	else if (plan && limit)
+		lines.push(...bullet(`paid trials${plan.mode === "smoke" ? " (smoke test, not scientific)" : ""}: ` +
+			`${plan.profiles.map(p => `${p.provider}/${p.model}, thinking ${p.effort}`).join("; ")}; ` +
+			`up to ${limit.outputTokensPerRequest} output tokens each; ${plannedPaidLine(plannedPaidRequests(plan), paidRequests)}`));
+	else if (execution) lines.push(...bullet("paid trials: none planned (no paid trial requests will be sent)"));
+	{
+		// IJ: the sign-in extension is resolved for the work models AND the paid-trial models (a paid trial
+		// model served by a provider extension must name it even when the work model is a stock provider).
+		const declared = [...new Set([...(isRecord(preview.profile) && Array.isArray(preview.profile.roles)
+			? preview.profile.roles.filter(isRecord).map((role) => text(role.model)).filter(Boolean) : []),
+			...(execution?.mode !== "offline-only" && plan ? plan.profiles.map(p => `${p.provider}/${p.model}`) : [])])];
+		const line = signInLine(declared);
+		if (line) lines.push(...bullet(line, 1));
 	}
-	lines.push("", "  When it succeeds");
-	if (!writes) lines.push(...bullet("Nothing is written; it only reads and checks."));
+	// Limits: one request count, tries, cost (paid estimate is not a cap; never contradicted).
+	const tries = typeof preview.generationLimit === "number" ? `up to ${preview.generationLimit} ${preview.generationLimit === 1 ? "try" : "tries"}` : "no limit on tries";
+	lines.push("", "  Limits");
+	lines.push(...bullet(typeof limits.requests === "number"
+		? `up to ${count(limits.requests, "model request")} in total (the model sees how many remain)` : "no limit on model requests"));
+	lines.push(...bullet(tries));
+	const paidCost = plan && limit ? paidCostBound(plan, paidRequests, limit.outputTokensPerRequest) : undefined;
+	if (typeof limits.costMicros === "number") lines.push(...bullet(`estimated cost limit ${formatCostCap(limits.costMicros)}`));
+	if (paidCost !== undefined) lines.push(...bullet(paidCost));
+	if (typeof limits.costMicros !== "number") lines.push(...bullet(paidCost !== undefined ? "no overall cost limit for the work model" : "no cost limit"));
+	if (defaults.fast === "on") lines.push(...bullet("fast: every request asks for priority processing (costs more)"));
+	// Safety: where it runs and what happens to your files.
+	lines.push("", GOAL_CONSENT_SAFETY_HEADING);
+	if (execution) lines.push(...bullet("runs in a pinned container with no network, no host shell and no credentials; only copied inputs"));
+	if (!writes) lines.push(...bullet("nothing is written; it only reads and checks"));
 	else if (effects.includes("origin-apply"))
-		lines.push(...bullet("The checked changes are copied into your files. Pi checks for conflicting edits before copying. If an edit is detected partway through, files already copied stay changed; the rest are not copied.", 2));
-	else lines.push(...bullet("Your files are not changed; the result stays in a separate copy.", 2));
+		lines.push(...bullet("when the checks pass, the changes are copied into your files (Pi stops on conflicting edits; files already copied stay changed)", 2));
+	else lines.push(...bullet("your files stay unchanged (results in a copy)", 2));
+	if (execution?.outputPaths) lines.push(...bullet(`run records are written only to: ${[...execution.outputPaths].join(", ")}`));
+	const exclusions = Array.isArray(preview.exclusions) ? preview.exclusions.map(String) : [];
+	if (exclusions.includes("deployment") || exclusions.includes("credentials"))
+		lines.push(...bullet(execution ? "no publishing or deployment; workers never see credentials" : "no publishing, deployment or credential access"));
 	const workflows = Array.isArray(preview.workflows) ? preview.workflows.filter(isRecord) : [];
 	if (workflows.length) {
 		lines.push("", "  Other workflows it may run");
 		for (const child of workflows) lines.push(...childConsentLines(child));
 	}
-	const limits = isRecord(goal.limits) ? goal.limits : {};
-	const defaults = isRecord(definition.defaults) ? definition.defaults : {};
-	const tries = typeof preview.generationLimit === "number" ? `${preview.generationLimit} tries` : "unlimited tries";
-	const requests = typeof limits.requests === "number" ? `${limits.requests} model requests` : "no limit on model requests";
-	const cost = typeof limits.costMicros === "number" ? `Estimated cost limit: ${formatCostCap(limits.costMicros)}.` : "No cost limit.";
-	lines.push("", "  Limits", ...bullet(`Up to ${tries} and ${typeof limits.requests === "number" ? requests : `${requests}`}. ${cost}`, 2));
-	if (defaults.fast === "on") lines.push(...bullet("Fast: every request asks for priority processing (costs more).", 2));
-	const exclusions = Array.isArray(preview.exclusions) ? preview.exclusions.map(String) : [];
-	if (exclusions.includes("deployment") || exclusions.includes("credentials"))
-		lines.push(...bullet(execution
-			? "Publishing and deployment are not authorised. Workers never receive credentials. Only the original host may access a qualified paid transport's credentials, after your separate exact approval."
-			: "Publishing, deployment and credential access are not authorised. Only command checks run in a sandbox."));
-	lines.push("", "  Models", ...modelLines(preview.profile));
 	if (isRecord(preview.recovery)) {
 		const recovery = preview.recovery;
 		const carried = Array.isArray(recovery.carriedCandidate) ? recovery.carriedCandidate.map(String) : [];
@@ -231,9 +299,25 @@ function executionConsent(preview: unknown): string {
 				: text(recovery.candidateNotCarried) ? `Starts from your current files (${oneLine(text(recovery.candidateNotCarried))}).`
 					: "Starts from your current files.", 2));
 	}
-	lines.push("", ...para(execution
-		? "It keeps working within these limits, but stops for your separate exact approval before any paid trial. You can pause or cancel."
-		: "Once started, it keeps working without asking again until the checks pass or a limit is reached.", "  ", 2));
+	lines.push("", ...para(execution?.mode === "offline-only"
+		? "Once started it keeps working within these limits and never sends paid trial requests. Pause or cancel any time."
+		: plan
+			? "Once started it keeps working without asking again, paid trials included, until the checks pass or a limit is reached. Anything outside what is listed here is refused, not asked. Pause or cancel any time."
+			: "Once started it keeps working without asking again until the checks pass or a limit is reached. Pause or cancel any time.", "  ", 2));
+	if (execution && limit) {
+		// Technical details, last: for review; not needed to decide.
+		lines.push("", "  Details",
+			...bullet(`container image ${execution.imageId.replace(/^(sha256:[0-9a-f]{12})[0-9a-f]*$/u, "$1…")}; plan ${execution.planPath}, runner ${execution.runnerPath}, offline check ${execution.offlineTestPath}`),
+			...bullet(`up to ${count(limit.jobs, "job")} of ${timeLimit(limit.jobTimeoutMs)}; ${limit.memoryMiB} MiB memory, ${limit.pids} processes, ${limit.scratchMiB} MiB temporary space; ` +
+				`inputs up to ${size(limit.inputBytes)}, outputs up to ${size(limit.outputBytes)}; no image pull, no Docker socket`),
+			...bullet(`trial ceilings: ${count(limit.campaignRequests, "request")}, ${limit.outputTokensPerRequest} output tokens per request, concurrency ${limit.campaignConcurrency}, ${count(limit.trials, "trial")}; they never raise the Goal's limits`),
+			...(plan ? bullet(`paid trial inputs (pinned): ${plan.sources.map(s => s.path).join(", ")}; ${count(plan.tasks.length, "task")}, structure ${plan.structures.join("/")}, ${count(plan.repetitions, "repetition")}`) : []),
+			...(plan ? bullet(`requests are counted per HTTP send, or per model stream call when the provider uses its own transport`) : []),
+			...(execution.mode === "offline-only" ? bullet("offline only: no trial credential access; this does not complete the paid comparison. " +
+				"Ordinary Goal planning and checking requests still use your configured model within the Goal's request limit") : []),
+			...(execution.outputPaths ? bullet("run records: each file at most 8192 bytes, all copies within the declared output budget; " +
+				"uncertain writes stop without replay; this is not publishing or deployment") : []));
+	}
 	return lines.join("\n");
 }
 

@@ -1,9 +1,14 @@
+import { workflowGoalRequiresOriginalPreparedLaunch, captureWorkflowGoalPreparedLaunchInputs, bindWorkflowGoalPreparedLaunch, transferWorkflowGoalPreparedLaunch, assertWorkflowGoalPreparedLaunch, captureWorkflowGoalPreparedLaunchOptions } from "./goal-workflow-runtime.js";
+import { assertGoalProviderExtensionPin, assertGoalWorkerExtensions, type GoalProviderExtensionPin } from "./goal-provider-extension.js";
 import { randomBytes } from "node:crypto";
+import { captureLaunchData } from "./prepared-launch-custody.js";
+import { workflowDefinitionFingerprint } from "./execution-profile.js";
 import {
 	assertWorkflowNativeHostContext,
 	buildWorkflowNativeHostExtensionWrapper,
 } from "./workflow-native-host-context.js";
 import { existsSync, readFileSync, rmSync } from "node:fs";
+import { workflowHeadlessBootstrapLaunchOptions } from "./workflow-headless-bootstrap.js";
 import { isWorkflowGoalStrictOutputTask, prepareWorkflowGoalCandidateChannel, prepareWorkflowGoalRequestChannel, assertWorkflowGoalCandidateExtensions, assertWorkflowGoalRequestLaunchCurrent, restrictWorkflowGoalCandidateLaunch } from "./goal-workflow-runtime.js";
 import {
 	copyFile,
@@ -11,6 +16,7 @@ import {
 	mkdir,
 	readFile,
 	readdir,
+	realpath,
 	rename,
 	rm,
 	stat,
@@ -28,7 +34,8 @@ import {
 	sep,
 } from "node:path";
 import { availableParallelism, homedir } from "node:os";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { SHARE_ENV, Worker } from "node:worker_threads";
 
 import type {
 	ArtifactGraphRequiredRead,
@@ -59,8 +66,10 @@ import {
 	summarizeToolResultBudgetAttempts,
 } from "./dynamic-tool-result-budget-metrics.js";
 import {
+	assertRunLeaseOwnership,
 	fromProjectPath,
 	isTerminalTaskStatus,
+	isTerminalWorkflowStatus,
 	nowIso,
 	setTaskTerminal,
 	toProjectPath,
@@ -106,9 +115,10 @@ import {
 	markTaskTimedOut,
 	resultCompletedAfterTimeout,
 } from "./result.js";
-import type {
-	BackendLaunchResult,
-	PreparedWorkflowTaskLaunch,
+import {
+	resolveWorkflowBackend,
+	type BackendLaunchResult,
+	type PreparedWorkflowTaskLaunch,
 } from "./backend.js";
 import { modelTaskRuntimeDeadlineMs } from "./model-task-runtime.js";
 import {
@@ -424,6 +434,7 @@ interface SubagentInterruptResult {
 }
 
 interface SubagentApi {
+	supportsHeadlessBootstrapV1?(): boolean;
 	supportsExplicitExtensionIsolation?(): boolean;
 	runSubagent(options: Record<string, unknown>): Promise<SubagentResultEnvelope>;
 	supportsExplicitExtensionIsolation?(): boolean;
@@ -599,7 +610,7 @@ export async function assertSubagentExtensionsLoadable(
 			)
 		: undefined;
 	const piSdk = await import("@earendil-works/pi-coding-agent");
-	const resourceLoader = new piSdk.DefaultResourceLoader({
+	const loaderOptions = {
 		cwd,
 		agentDir: piSdk.getAgentDir(),
 		additionalExtensionPaths: extensions?.length ? extensions : undefined,
@@ -610,11 +621,15 @@ export async function assertSubagentExtensionsLoadable(
 		noPromptTemplates: true,
 		noThemes: true,
 		noContextFiles: true,
-	}) as ExtensionPreflightLoader;
-	await resourceLoader.reload();
-	const errors = resourceLoader
-		.getExtensions()
-		.errors.map(({ path, error }) => ({ path, error }))
+	};
+	// JM: extension factories load synchronously (~25 s for a real agent dir). On the
+	// host thread that froze every concurrent Goal run's authenticated exchanges past
+	// their deadline, so the SAME loader of the SAME SDK copy runs in a worker thread.
+	// Only a worker that cannot start or answer falls back to the original in-thread load.
+	const loaded = await extensionPreflightErrorsInWorker(piSdk, loaderOptions)
+		?? await extensionPreflightErrorsInThread(piSdk, loaderOptions);
+	const errors = loaded
+		.map(({ path, error }) => ({ path, error }))
 		.sort(
 			(left, right) =>
 				left.path.localeCompare(right.path) ||
@@ -627,6 +642,159 @@ export async function assertSubagentExtensionsLoadable(
 			...errors.map(({ path, error }) => `- ${path}: ${error}`),
 		].join("\n"),
 	);
+}
+
+type ExtensionPreflightError = { path: string; error: string };
+type ExtensionPreflightSdk = {
+	DefaultResourceLoader: new (options: never) => unknown;
+	getPackageDir?: () => string;
+};
+
+async function extensionPreflightErrorsInThread(
+	piSdk: ExtensionPreflightSdk,
+	loaderOptions: Record<string, unknown>,
+): Promise<ExtensionPreflightError[]> {
+	const resourceLoader = new piSdk.DefaultResourceLoader(loaderOptions as never) as ExtensionPreflightLoader;
+	await resourceLoader.reload();
+	return resourceLoader.getExtensions().errors;
+}
+
+const EXTENSION_PREFLIGHT_WORKER = `"use strict";
+const { parentPort, workerData } = require("node:worker_threads");
+const sdkReady = import(workerData.sdkUrl);
+sdkReady.catch(() => undefined);
+parentPort.on("message", ({ id, options }) => {
+	(async () => {
+		const sdk = await sdkReady;
+		const loader = new sdk.DefaultResourceLoader(options);
+		await loader.reload();
+		const errors = loader.getExtensions().errors.map(({ path, error }) => ({ path: String(path), error: String(error) }));
+		parentPort.postMessage({ id, ok: true, errors });
+	})().catch(error => parentPort.postMessage({ id, ok: false, message: String((error && error.stack) || error) }));
+});
+`;
+
+/** The exact SDK copy this module imported (never a re-resolved one), or undefined. */
+function extensionPreflightSdkUrl(piSdk: ExtensionPreflightSdk): string | undefined {
+	if (typeof piSdk.getPackageDir !== "function" || process.env.PI_PACKAGE_DIR) return undefined;
+	try {
+		const packageDir = piSdk.getPackageDir();
+		const manifest = JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8")) as {
+			name?: unknown; main?: unknown; exports?: { "."?: { import?: unknown } };
+		};
+		const entry = manifest.exports?.["."]?.import ?? manifest.main;
+		if (manifest.name !== "@earendil-works/pi-coding-agent" || typeof entry !== "string") return undefined;
+		const file = resolve(packageDir, entry);
+		return existsSync(file) ? pathToFileURL(file).href : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Same loader, same options, off the host thread; undefined only when no worker answer exists. */
+async function extensionPreflightErrorsInWorker(
+	piSdk: ExtensionPreflightSdk,
+	loaderOptions: Record<string, unknown>,
+): Promise<ExtensionPreflightError[] | undefined> {
+	const sdkUrl = extensionPreflightSdkUrl(piSdk);
+	if (!sdkUrl) return undefined;
+	const host = extensionPreflightWorkerHost(sdkUrl);
+	if (!host) return undefined;
+	const id = ++host.nextId;
+	return await new Promise<ExtensionPreflightError[] | undefined>((resolvePreflight) => {
+		// JO: bounded — a worker that never answers is dropped and the caller falls back in-thread.
+		const deadline = setTimeout(() => {
+			host.pending.delete(id);
+			retireExtensionPreflightWorker(host);
+			resolvePreflight(undefined);
+		}, EXTENSION_PREFLIGHT_ANSWER_MS);
+		deadline.unref?.();
+		host.pending.set(id, (value) => { clearTimeout(deadline); resolvePreflight(value); });
+		refreshExtensionPreflightWorkerHold(host);
+		try {
+			host.worker.postMessage({ id, options: JSON.parse(JSON.stringify(loaderOptions)) });
+		} catch {
+			settleExtensionPreflight(host, id, undefined);
+		}
+	});
+}
+
+// JO: one warm preflight worker per SDK copy. A worker per launch re-imported the whole SDK in a
+// fresh isolate before every task launch (~0.3-0.7 s idle, seconds under load); the in-thread
+// original was warm. The worker holds the event loop only while an answer is pending and is
+// terminated after an idle period, so it never keeps a finished host process alive.
+const EXTENSION_PREFLIGHT_ANSWER_MS = 180_000;
+const EXTENSION_PREFLIGHT_IDLE_MS = 30_000;
+type ExtensionPreflightWorkerHost = {
+	worker: Worker;
+	sdkUrl: string;
+	nextId: number;
+	pending: Map<number, (value: ExtensionPreflightError[] | undefined) => void>;
+	idle?: ReturnType<typeof setTimeout>;
+	retired: boolean;
+};
+let extensionPreflightWorker: ExtensionPreflightWorkerHost | undefined;
+
+function extensionPreflightWorkerHost(sdkUrl: string): ExtensionPreflightWorkerHost | undefined {
+	const current = extensionPreflightWorker;
+	if (current && !current.retired && current.sdkUrl === sdkUrl) return current;
+	if (current) retireExtensionPreflightWorker(current);
+	let worker: Worker;
+	try {
+		worker = new Worker(EXTENSION_PREFLIGHT_WORKER, { eval: true, env: SHARE_ENV, workerData: { sdkUrl } });
+	} catch {
+		return undefined;
+	}
+	const host: ExtensionPreflightWorkerHost = { worker, sdkUrl, nextId: 0, pending: new Map(), retired: false };
+	worker.unref();
+	worker.on("message", (message: { id?: unknown; ok?: unknown; errors?: unknown }) => {
+		if (typeof message?.id !== "number") return;
+		const errors = message.ok === true && Array.isArray(message.errors) &&
+			message.errors.every((entry: unknown) => !!entry && typeof (entry as ExtensionPreflightError).path === "string" &&
+				typeof (entry as ExtensionPreflightError).error === "string")
+			? (message.errors as ExtensionPreflightError[]) : undefined;
+		settleExtensionPreflight(host, message.id, errors);
+	});
+	worker.once("error", () => retireExtensionPreflightWorker(host));
+	worker.once("exit", () => retireExtensionPreflightWorker(host));
+	extensionPreflightWorker = host;
+	return host;
+}
+
+function settleExtensionPreflight(
+	host: ExtensionPreflightWorkerHost,
+	id: number,
+	value: ExtensionPreflightError[] | undefined,
+): void {
+	const resolvePreflight = host.pending.get(id);
+	if (!resolvePreflight) return;
+	host.pending.delete(id);
+	resolvePreflight(value);
+	refreshExtensionPreflightWorkerHold(host);
+}
+
+function refreshExtensionPreflightWorkerHold(host: ExtensionPreflightWorkerHost): void {
+	if (host.retired) return;
+	if (host.idle) { clearTimeout(host.idle); host.idle = undefined; }
+	if (host.pending.size > 0) {
+		host.worker.ref();
+		return;
+	}
+	host.worker.unref();
+	host.idle = setTimeout(() => retireExtensionPreflightWorker(host), EXTENSION_PREFLIGHT_IDLE_MS);
+	host.idle.unref?.();
+}
+
+function retireExtensionPreflightWorker(host: ExtensionPreflightWorkerHost): void {
+	if (host.retired) return;
+	host.retired = true;
+	if (host.idle) clearTimeout(host.idle);
+	if (extensionPreflightWorker === host) extensionPreflightWorker = undefined;
+	const waiting = [...host.pending.values()];
+	host.pending.clear();
+	for (const resolvePreflight of waiting) resolvePreflight(undefined);
+	host.worker.unref();
+	void host.worker.terminate().catch(() => undefined);
 }
 
 // @agwab/pi-subagent 0.4.x does not expose a supported per-run env option.
@@ -2753,6 +2921,7 @@ export async function cleanupSubagentRun(
 	cwd: string,
 	run: WorkflowRunRecord,
 ): Promise<void> {
+	await discardSubagentCapacityContinuations(cwd, run);
 	const errors: unknown[] = [];
 	for (const task of run.tasks) {
 		if (task.status !== "running") continue;
@@ -2897,6 +3066,195 @@ export async function interruptSubagentTask(
 	};
 }
 
+// Scheduling must settle retry eligibility before prepareDagTask captures the
+// complete launchRetry DATA. Keep the same gate here for direct legacy callers.
+export async function prepareSubagentTaskRetryBackoff(
+	cwd: string,
+	run: WorkflowRunRecord,
+	task: WorkflowTaskRunRecord,
+): Promise<BackendLaunchResult | undefined> {
+	if (!((task.launchRetry?.attempts ?? 0) > 0)) return undefined;
+	const backoffRemainingMs = launchRetryBackoffRemainingMs(task);
+	if (backoffRemainingMs !== undefined && backoffRemainingMs > 0) {
+		const message = `waiting until ${task.launchRetry?.nextEligibleAt} before retrying transient-model launch after rate-limit backoff`;
+		const shouldWriteBackoffState =
+			task.statusDetail !== "retry_model_failure" || task.lastMessage !== message;
+		task.statusDetail = "retry_model_failure";
+		task.lastMessage = message;
+		if (shouldWriteBackoffState) await writeRunRecord(cwd, run);
+		return { kind: "capacity", message, retryAfterMs: backoffRemainingMs };
+	}
+	if (backoffRemainingMs !== undefined && task.launchRetry) {
+		delete task.launchRetry.nextEligibleAt;
+		delete task.launchRetry.retryAfterMs;
+	}
+	return undefined;
+}
+
+// Process-local custody only. JSON is a currentness fence, never an issuer.
+// Only the three explicit pre-register capacity exits below can enroll here.
+type CapacityContinuation = {
+	cwd: string; owner: string; run: WorkflowRunRecord; task: WorkflowTaskRunRecord;
+	compiled: CompiledTask; launch: PreparedWorkflowTaskLaunch;
+	assertData: () => void; runBinding: string; taskBinding: string;
+};
+const capacityContinuations = new Map<string, CapacityContinuation>();
+// Read-only regression observation; cannot issue, recover or dispatch authority.
+export function capacityContinuationCountForTests(runId: string): number {
+	return [...capacityContinuations.values()].filter(entry => entry.run.runId === runId).length;
+}
+/** Non-authority disposal only: drop retained graphs, never prepare/rebind/issue. */
+export async function discardSubagentCapacityContinuations(cwd: string, run: WorkflowRunRecord,
+	task?: WorkflowTaskRunRecord): Promise<void> {
+	const candidates = [...capacityContinuations].filter(([, entry]) =>
+		entry.run.runId === run.runId &&
+		(!task || entry.task.taskId === task.taskId && entry.task.specId === task.specId));
+	if (candidates.length === 0) return;
+	const canonical = await realpath(cwd);
+	for (const [key, entry] of candidates)
+		if (entry.cwd === canonical) capacityContinuations.delete(key);
+}
+/** Lease-view sweep for terminal/missing tasks, ended runs and abandoned attempts. */
+export async function pruneSubagentCapacityContinuations(cwd: string, run: WorkflowRunRecord): Promise<void> {
+	const canonical = await realpath(cwd);
+	for (const [key, entry] of capacityContinuations) {
+		if (entry.cwd !== canonical || entry.run.runId !== run.runId) continue;
+		const task = run.tasks.find(task => task.taskId === entry.task.taskId && task.specId === entry.task.specId);
+		let keep = false;
+		try {
+			const attempt = task && workflowTaskAttemptIdentity(task, workflowTaskSessionId(run, task));
+			const record = task?.launchAuthority?.records.find(record => record.grant.attemptKey === attempt);
+			keep = !isTerminalWorkflowStatus(run.status) &&
+				task?.status === "pending" && !task.backendHandle && !task.pid && record?.state.phase === "issued" &&
+				record.grant.identitySha256 === entry.launch.authority?.identitySha256;
+		} catch { /* malformed/changed DATA can only discard, never grant */ }
+		if (!keep) capacityContinuations.delete(key);
+	}
+}
+const capacityDispatches = new WeakSet<PreparedWorkflowTaskLaunch>();
+const capacityRunProgress = new Set(["tasks", "status", "degradation", "taskSummary", "updatedAt", "usage", "foreachBatches"]);
+const capacityTaskProgress = new Set(["status", "statusDetail", "startedAt", "lastMessage", "timing", "promptMetadata", "foreachBatch"]);
+function capacityBinding(value: object, progress: ReadonlySet<string>): string {
+	return workflowDefinitionFingerprint(Object.fromEntries(Object.entries(value).filter(([key]) => !progress.has(key))));
+}
+function capacityOwner(cwd: string, run: WorkflowRunRecord, task: WorkflowTaskRunRecord): string {
+	return JSON.stringify([cwd, run.runId, task.taskId, task.specId]);
+}
+function capacityKey(owner: string, attempt: string, identity: string): string {
+	return JSON.stringify([owner, attempt, identity]);
+}
+async function rememberPreSpawnCapacity(cwd: string, run: WorkflowRunRecord, task: WorkflowTaskRunRecord,
+	compiled: CompiledTask, launch: PreparedWorkflowTaskLaunch | undefined): Promise<void> {
+	const grant = launch?.authority;
+	if (!launch || !grant) return;
+	const record = task.launchAuthority?.records.find(record => record.grant === grant);
+	if (record?.state.phase !== "issued") return;
+	assertCurrentWorkflowLaunchAuthority(run, task, grant, SUBAGENT_HEADLESS_BACKEND_ID);
+	assertWorkflowGoalPreparedLaunch(cwd, run, task, compiled, launch);
+	// Persist refusal-only history, so a lost capacity owner is never mistaken
+	// for a legacy crash BEFORE backend entry. This flag cannot authorize launch.
+	record.state.capacityDeferred = true;
+	await writeRunRecord(cwd, run);
+	const checkCompiled = captureLaunchData(compiled), checkLaunch = captureLaunchData(launch);
+	const canonical = await realpath(cwd);
+	const owner = capacityOwner(canonical, run, task);
+	for (const [key, entry] of capacityContinuations)
+		if (entry.owner === owner) capacityContinuations.delete(key);
+	capacityContinuations.set(capacityKey(owner, grant.attemptKey, grant.identitySha256), {
+		cwd: canonical, owner, run, task, compiled, launch,
+		assertData() { checkCompiled(); checkLaunch(); },
+		runBinding: capacityBinding(run, capacityRunProgress), taskBinding: capacityBinding(task, capacityTaskProgress),
+	});
+}
+// Preserve equal DATA references (including the private seal's pinned objects),
+// but replace EVERY changed/missing progress field from the current lease view.
+// Never persist the old run snapshot, nor merge it over sibling/stop state.
+function copyCurrentCapacityData(target: object, source: object, skip: ReadonlySet<string> = new Set()): void {
+	const into = target as Record<string, unknown>, from = source as Record<string, unknown>;
+	for (const key of Object.keys(into)) if (!skip.has(key) && !Object.hasOwn(from, key)) delete into[key];
+	for (const [key, value] of Object.entries(from)) {
+		if (!skip.has(key) && workflowDefinitionFingerprint({ value: into[key] }) !== workflowDefinitionFingerprint({ value })) into[key] = value;
+	}
+}
+/** Production consumer, not an issuer/rebind/test hook. Take is destructive even
+ * on failed validation. A fresh module/process cannot recover private custody. */
+export async function continueSubagentTaskAfterCapacity(cwd: string, run: WorkflowRunRecord,
+	task: WorkflowTaskRunRecord, compiled: CompiledTask, leaseSignal: AbortSignal | undefined,
+	stopSignal: AbortSignal,
+): Promise<BackendLaunchResult | undefined> {
+	const canonical = await realpath(cwd), owner = capacityOwner(canonical, run, task);
+	const attempt = workflowTaskAttemptIdentity(task, workflowTaskSessionId(run, task));
+	const record = task.launchAuthority?.records.find(record => record.grant.attemptKey === attempt);
+	const key = record && capacityKey(owner, attempt, record.grant.identitySha256);
+	const entry = key ? capacityContinuations.get(key) : undefined;
+	let hadOwner = false;
+	// Delete before any validation await or use; mismatched attempts retire too.
+	for (const [candidate, held] of capacityContinuations) {
+		if (held.owner === owner) {
+			hadOwner = true; capacityContinuations.delete(candidate);
+		}
+	}
+	// Denial-only history belongs to this attempt, not the lifetime of the task.
+	const capacityHistory = record?.state.phase === "issued" && record.state.capacityDeferred === true;
+	// The lease-view sweep can already have dropped a changed attempt's owner.
+	// Do not turn an unsanctioned retry/key edit into first issuance. Only an
+	// older official resume generation may leave its terminated capacity behind;
+	// missing/mismatched provenance fails closed. This never recovers old custody.
+	const abandonedCapacity = task.launchAuthority?.records.some(prior => {
+		if (prior.grant.attemptKey === attempt || prior.state.phase !== "issued" ||
+			prior.state.capacityDeferred !== true) return false;
+		const provenance = task.launchBootstrap?.records.find(candidate =>
+			candidate.identitySha256 === prior.grant.launchBootstrapSha256 &&
+			candidate.attempt.key === prior.grant.attemptKey);
+		return !provenance || provenance.attempt.resume >= (task.resumeEvents?.length ?? 0);
+	});
+	if (!entry && !record && !hadOwner && !capacityHistory && !abandonedCapacity) return undefined; // first issuance
+	// SDK-absent legacy crash after issue but BEFORE backend entry: preserve the
+	// old prepare -> provenance -> issue -> register recovery. Root always needs
+	// its original private owner; registered/consumed or prior capacity never use
+	// this fallback. Persisted backend claim data also refuses rollback to issued.
+	if (!entry && !hadOwner && record?.state.phase === "issued" && !capacityHistory && !abandonedCapacity &&
+		!task.backendFiles && task.status === "pending" && !task.backendHandle && !task.pid &&
+		!workflowGoalRequiresOriginalPreparedLaunch(run, task)) return undefined;
+	const refuse = (): never => { throw new Error("workflow pre-spawn capacity continuation refused: original issued owner unavailable or changed; run /workflow resume to prepare a fresh launch"); };
+	if (!entry || !record || record.state.phase !== "issued" || task.status !== "pending" || task.backendHandle || task.pid) return refuse();
+	const original = entry.launch.authority;
+	if (!original || record.grant.identitySha256 !== original.identitySha256 || record.grant.attemptKey !== original.attemptKey ||
+		entry.task.launchAuthority?.records.find(record => record.grant === original)?.state.phase !== "issued" ||
+		capacityBinding(entry.run, capacityRunProgress) !== entry.runBinding || capacityBinding(entry.task, capacityTaskProgress) !== entry.taskBinding ||
+		capacityBinding(run, capacityRunProgress) !== entry.runBinding || capacityBinding(task, capacityTaskProgress) !== entry.taskBinding ||
+		workflowDefinitionFingerprint(compiled) !== workflowDefinitionFingerprint(entry.compiled)) return refuse();
+	entry.assertData();
+	assertCurrentWorkflowLaunchAuthority(run, task, record.grant, SUBAGENT_HEADLESS_BACKEND_ID);
+	assertCurrentWorkflowLaunchAuthority(entry.run, entry.task, original, SUBAGENT_HEADLESS_BACKEND_ID);
+	await assertRunLeaseOwnership(cwd, run.runId, leaseSignal);
+	await throwIfLaunchStopped(cwd, run.runId, leaseSignal, stopSignal);
+	// Rebase only after validating DATA; the original seal is never transferred.
+	// Changed pinned DATA is rejected by its unchanged original observers below.
+	copyCurrentCapacityData(entry.task, task);
+	const tasks = run.tasks.map(current => current === task ? entry.task : current);
+	copyCurrentCapacityData(entry.run, run, new Set(["tasks"]));
+	entry.run.tasks = tasks;
+	if (workflowDefinitionFingerprint(entry.run) !== workflowDefinitionFingerprint(run)) return refuse();
+	entry.assertData();
+	assertWorkflowGoalPreparedLaunch(cwd, entry.run, entry.task, entry.compiled, entry.launch);
+	await assertPreparedLaunchMatchesRecordedProvenance(cwd, entry.run, entry.task, entry.compiled,
+		SUBAGENT_HEADLESS_BACKEND_ID, entry.launch, original.launchBootstrapSha256);
+	await assertRunLeaseOwnership(cwd, run.runId, leaseSignal);
+	await throwIfLaunchStopped(cwd, run.runId, leaseSignal, stopSignal);
+	capacityDispatches.add(entry.launch);
+	try {
+		return await resolveWorkflowBackend(entry.run).launchTask(cwd, entry.run, entry.task,
+			entry.compiled, leaseSignal, stopSignal, entry.launch);
+	}
+	finally {
+		capacityDispatches.delete(entry.launch);
+		// Propagate only this launch's effects into the scheduler's fresh view.
+		copyCurrentCapacityData(task, entry.task);
+		copyCurrentCapacityData(run, entry.run, new Set(["tasks"]));
+	}
+}
+
 export async function launchSubagentTask(
 	cwd: string,
 	run: WorkflowRunRecord,
@@ -2915,23 +3273,14 @@ export async function launchSubagentTask(
 		(task.launchRetry?.attempts ?? 0) > 0 &&
 		(task.launchRetry?.reason ?? "").startsWith("model_rate_limit");
 	if ((task.launchRetry?.attempts ?? 0) > 0) {
-		const backoffRemainingMs = launchRetryBackoffRemainingMs(task);
-		if (backoffRemainingMs !== undefined && backoffRemainingMs > 0) {
-			const message = `waiting until ${task.launchRetry?.nextEligibleAt} before retrying transient-model launch after rate-limit backoff`;
-			const shouldWriteBackoffState =
-				task.statusDetail !== "retry_model_failure" || task.lastMessage !== message;
-			task.statusDetail = "retry_model_failure";
-			task.lastMessage = message;
-			if (shouldWriteBackoffState) await writeRunRecord(cwd, run);
-			return {
-				kind: "capacity",
-				message,
-				retryAfterMs: backoffRemainingMs,
-			};
-		}
-		if (backoffRemainingMs !== undefined && task.launchRetry) {
-			delete task.launchRetry.nextEligibleAt;
-			delete task.launchRetry.retryAfterMs;
+		// Expiry cleanup belongs before initial compiler capture, not after a
+		// retained launch has pinned the original retry DATA.
+		const retainedExpiredData = preparedLaunch && capacityDispatches.has(preparedLaunch) &&
+			(launchRetryBackoffRemainingMs(task) ?? 0) <= 0;
+		const backoff = retainedExpiredData ? undefined : await prepareSubagentTaskRetryBackoff(cwd, run, task);
+		if (backoff) {
+			await rememberPreSpawnCapacity(cwd, run, task, compiledTask, preparedLaunch);
+			return backoff;
 		}
 		const jitterMs = transientRetryJitterMs();
 		task.statusDetail = "retry_model_failure";
@@ -2965,6 +3314,7 @@ export async function launchSubagentTask(
 		task.startedAt = undefined;
 		task.lastMessage = message;
 		if (shouldWriteBackoffState) await writeRunRecord(cwd, run);
+		await rememberPreSpawnCapacity(cwd, run, task, compiledTask, preparedLaunch);
 		return {
 			kind: "capacity",
 			message,
@@ -3010,9 +3360,10 @@ export async function launchSubagentTask(
 			provenance,
 		);
 		issueWorkflowLaunchAuthority(task, authority);
-		sealedLaunch = { ...basePreparedLaunch, authority };
+		sealedLaunch = transferWorkflowGoalPreparedLaunch(cwd, run, task, compiledTask, basePreparedLaunch, authority);
 		await writeRunRecord(cwd, run);
 	}
+	assertWorkflowGoalPreparedLaunch(cwd, run, task, compiledTask, sealedLaunch);
 	await assertPreparedSubagentTaskLaunch(sealedLaunch);
 	const launchAuthority = sealedLaunch.authority;
 	if (!launchAuthority)
@@ -3023,6 +3374,21 @@ export async function launchSubagentTask(
 	);
 	const authorityBindingSha256 =
 		launchBootstrap.effectivePolicy.externalLaunchGrantSha256;
+	// Pin the primitive digest, not a mutable persisted provenance object.
+	const headlessBootstrapSha256 = launchBootstrap.effectiveLaunch.headlessBootstrapSha256;
+	const bootstrapOptionsFor = (api: SubagentApi | undefined) => workflowHeadlessBootstrapLaunchOptions({
+		bootstrap: sealedLaunch.headlessBootstrap,
+		expectedSha256: headlessBootstrapSha256,
+		noExtensions: sealedLaunch.noExtensions,
+		model: compiledTask.runtime.model, thinking: compiledTask.runtime.thinking,
+		tools: compiledTask.runtime.tools, skillDiscovery: sealedLaunch.resourcePolicy?.skillDiscovery,
+		api,
+	});
+	// New route only: probe before child claim/files/spawn; legacy load order is unchanged.
+	// Descriptor DATA cannot provide the missing original auth/physical-release bridge.
+	const headlessBootstrapOptions = bootstrapOptionsFor(sealedLaunch.headlessBootstrap === undefined
+		? undefined : await loadSubagentApi());
+	assertWorkflowGoalPreparedLaunch(cwd, run, task, compiledTask, sealedLaunch);
 	const toolResultBudgetConfiguration = sealedLaunch.toolResultBudget;
 	const effectiveLaunchTools =
 		compiledTask.runtime.tools === undefined && sealedLaunch.nativeHost === undefined
@@ -3061,6 +3427,7 @@ export async function launchSubagentTask(
 				waitingForGlobalWorkerSlot: true,
 			});
 			await writeRunRecord(cwd, run).catch(() => undefined);
+			await rememberPreSpawnCapacity(cwd, run, task, compiledTask, sealedLaunch);
 			return {
 				kind: "capacity",
 				message: liveModelWorkerAdmission.message,
@@ -3106,7 +3473,7 @@ export async function launchSubagentTask(
 		await throwIfLaunchStopped(cwd, run.runId, leaseSignal, workflowStopSignal);
 		await assertPreparedSubagentTaskLaunch(sealedLaunch);
 		const durableBarrierAvailable = hasDurableLaunchBarrierApi(api);
-		if ((compiledTask.runtime.tools?.includes("goal_candidate_write") || sealedLaunch.extensions.some(path => path.endsWith("/budget.mjs"))) && !durableBarrierAvailable)
+		if ((headlessBootstrapOptions.headlessBootstrap !== undefined || compiledTask.runtime.tools?.includes("goal_candidate_write") || sealedLaunch.extensions.some(path => path.endsWith("/budget.mjs"))) && !durableBarrierAvailable)
 			throw new Error("Goal coding worker requires original durable READY/release launch authority");
 		if (
 			!durableBarrierAvailable &&
@@ -3188,7 +3555,9 @@ export async function launchSubagentTask(
 		const taskTimeoutMs = modelTaskRuntimeDeadlineMs(
 			compiledTask.runtime.maxRuntimeMs,
 		);
+		assertWorkflowGoalPreparedLaunch(cwd, run, task, compiledTask, sealedLaunch);
 		const subagentOptions: Record<string, unknown> = {
+			...headlessBootstrapOptions,
 			cwd: task.cwd,
 			backend: "headless",
 			task: compiledTask.compiledPrompt,
@@ -3242,6 +3611,7 @@ export async function launchSubagentTask(
 					sealedLaunch,
 					launchAuthority.launchBootstrapSha256,
 				);
+				assertWorkflowGoalPreparedLaunch(cwd, run, task, compiledTask, sealedLaunch);
 				const sealedResourcePolicy = assertWorkflowResourcePolicyMatchesTask(
 					compiledTask,
 					sealedLaunch.resourcePolicy,
@@ -3263,6 +3633,7 @@ export async function launchSubagentTask(
 						maxTotalChars: toolResultBudgetConfiguration.maxTotalChars,
 					};
 				}
+				captureWorkflowGoalPreparedLaunchOptions(cwd, run, task, compiledTask, sealedLaunch, subagentOptions);
 				await assertPreparedSubagentTaskLaunch(sealedLaunch);
 				assertWorkflowGoalRequestLaunchCurrent(sealedLaunch.extensions);
 				registerWorkflowLaunchAuthority(
@@ -3284,6 +3655,13 @@ export async function launchSubagentTask(
 						throwIfAborted(workflowStopSignal);
 						await assertPreparedSubagentTaskLaunch(sealedLaunch);
 						assertWorkflowGoalRequestLaunchCurrent(sealedLaunch.extensions);
+						// After the last await, recheck the original sealed descriptor and
+						// exact frozen forwarded object. No absent/present or CLI fallback.
+						bootstrapOptionsFor(api);
+						if (Object.hasOwn(subagentOptions, "headlessBootstrap") !== (headlessBootstrapOptions.headlessBootstrap !== undefined) ||
+							subagentOptions.headlessBootstrap !== headlessBootstrapOptions.headlessBootstrap)
+							throw new Error("Workflow headless bootstrap forwarding changed");
+						assertWorkflowGoalPreparedLaunch(cwd, run, task, compiledTask, sealedLaunch, subagentOptions);
 						return runSubagentWithWorkflowWorkerRole(api, subagentOptions);
 					},
 					{
@@ -6468,6 +6846,7 @@ export async function prepareSubagentTaskLaunch(
 	compiledTask: CompiledTask,
 	requireArtifactBinding = false,
 ): Promise<PreparedWorkflowTaskLaunch> {
+	const launchInputs = captureWorkflowGoalPreparedLaunchInputs(cwd, run, task, compiledTask);
 	const fastModeConfig = resolveWorkflowFastModeConfig(compiledTask.runtime);
 	const resourcePolicy = resolveWorkflowResourcePolicy(compiledTask);
 	const tools = compiledTask.runtime.tools;
@@ -6686,11 +7065,18 @@ export async function prepareSubagentTaskLaunch(
 	const requestChannel = await prepareWorkflowGoalRequestChannel(cwd, run, task, compiledTask);
 	if (candidateChannel || requestChannel) {
 		const fast = generatedExtensions.filter(extension => extension.kind === "openai-fast").map(extension => extension.path);
+		const providerPin = (requestChannel as { providerExtension?: GoalProviderExtensionPin } | undefined)?.providerExtension;
 		extensions = [
 			...(candidateChannel ? [candidateChannel.extensionPath] : []),
+			...(providerPin ? [providerPin.entry] : []),
 			...(requestChannel ? [requestChannel.extensionPath] : []),
 			...fast,
 		];
+		// OWNER DECISION fence: Goal channel extensions + at most one pinned provider entry, re-verified now.
+		if (providerPin) assertGoalProviderExtensionPin(providerPin);
+		assertGoalWorkerExtensions(extensions, [
+			...(candidateChannel ? [candidateChannel.extensionPath] : []),
+			...(requestChannel ? [requestChannel.extensionPath] : []), ...fast], providerPin);
 		for (let index = generatedExtensions.length - 1; index >= 0; index -= 1)
 			if (!extensions.includes(generatedExtensions[index]!.path)) generatedExtensions.splice(index, 1);
 	}
@@ -6708,6 +7094,7 @@ export async function prepareSubagentTaskLaunch(
 		...(toolResultBudget === undefined ? {} : { toolResultBudget }),
 		...(artifactBinding === undefined ? {} : { artifactBinding }),
 	};
+	bindWorkflowGoalPreparedLaunch(requestChannel, cwd, run, task, compiledTask, launch, launchInputs);
 	return launch;
 }
 

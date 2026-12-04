@@ -91,11 +91,12 @@ test("execution consent discloses all ceilings, input paths and separate paid au
   const { definition } = goalDefinitionFromDraft({ name: "campaign", objective: "all original criteria", changes: paths,
     checks: [{ kind: "rubric", statement: "every criterion" }], execution: authority() }, () => "missing");
   const message = formatGoalExecutionConsent({ definition, generationLimit: 10, exclusions: ["deployment", "credentials"] });
-  for (const value of [authority().imageId, ...paths, "10 jobs", "512 MiB memory", "64 processes", "64 MiB temporary",
-    "1048576 bytes", "80 requests", "8192 output tokens", "concurrency 2", "32 trials",
-    "NOT approval to spend", "separate decision", "Workers never receive credentials", "no container network"])
+  // IH: plain main view; ceilings and technical facts stay listed under Details at the end.
+  for (const value of [authority().imageId.slice(0, 19), ...paths, "10 jobs", "512 MiB memory", "64 processes", "64 MiB temporary",
+    "inputs up to 1 MiB", "80 requests", "8192 output tokens", "concurrency 2", "32 trials",
+    "keeps working without asking again", "workers never see credentials", "no network"])
     assert(message.includes(value), value);
-  assert(!message.includes("without asking again"));
+  assert(!message.includes("separate decision")); // ID: consent is the only decision
   assert(!message.includes("Only command checks run in a sandbox"));
 });
 

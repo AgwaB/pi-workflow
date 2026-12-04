@@ -347,7 +347,7 @@ function goalConsentUi(ui, decide) {
           assert.ok(frame.includes("Cancel") || frame.some(line => line.trim() === "Cancel"));
           const preview = opened; opened = undefined;
           Promise.resolve(decide(execution ? "Confirm Goal execution" : "Confirm Goal profile exception", preview))
-            .then(accepted => done(accepted ? execution ? "Run this Goal" : "Apply this profile exception" : "Cancel"), reject);
+            .then(accepted => done(accepted ? execution ? "Run" : "Apply this profile exception" : "Cancel"), reject);
         } catch (error) { reject(error); }
       });
     },
@@ -2352,6 +2352,8 @@ test("ordinary run writes preserve published Goal profile evidence across final 
 for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget, sourceMode, codex, closure, catalog, rubric, backendLateUnknown, originApply, commandOracle, scopeDirectory, recoveryMode, generationLimit, noProgress, hostWorkWait] of [[false, false, false],
   [false, false, false, undefined, false, 6, undefined, false, false, undefined, undefined, undefined,
     false, undefined, false, undefined, undefined, undefined, true],
+  [false, false, false, undefined, false, 6, undefined, false, false, undefined, undefined, undefined,
+    false, undefined, false, undefined, undefined, undefined, "transient-watch-errors"],
   ...["stop-before-publication", "stop-after-publication", "stop-after-guard-before-publication", "stop-after-guard-after-publication"].map(mode =>
     [false, false, false, undefined, false, 6, undefined, false, false, undefined, undefined, undefined,
       false, undefined, false, undefined, undefined, undefined, mode]),
@@ -2472,7 +2474,7 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
   [true, false, false, undefined, true, "uncapped"],
   [false, false, false, undefined, false, "accounting-ack"],
   [false, false, false, undefined, false, 5, "no-read", false, false, "foreach actual backend late UNKNOWN", undefined, true],
-  [false, false, false, undefined, false, "cost1"]]) test(hostWorkWait ? typeof hostWorkWait === "string" ? `ordinary Goal native host work ${hostWorkWait} settles ordinary stopped state` : "ordinary Goal native host work waits outside physical lease and survives busy wake" : backendLateUnknown ? "ordinary Goal actual backend late UNKNOWN blocks queued second native API before provider launch" : rubric ? `ordinary Goal original SDK model rubric ${rubric}${rubric === "warm" || rubric === "replan warm" ? " same-live reattachment retains the original captured profile" : ""}${originApply ? " with origin apply" : ""}` : catalog === "ordinary child maxDepth one" ? "ordinary child maxDepth one runs plain artifact graph" : catalog ? `ordinary Goal admitted catalog ${typeof catalog === "string" && catalog.startsWith("children ") ? catalog : `child ${typeof catalog === "string" ? catalog : requestBudget === 2 ? "success" : "exhausted root cap"}`}` : closure ? ordinaryClosureProducerName : `ordinary candidate workers invoke admitted physical callbacks and preserve bytes across replan${codex ? " with captured Codex SSE" : ""}${sourceMode ? ` with scoped source ${sourceMode}` : ""}${uncertain ? " with UNKNOWN outcome" : ""}${custom ? " with explicit custom agent" : ""}${warm ? " with explicit same-live-session resume" : ""}${evidenceFailure ? ` with evidence ${evidenceFailure}` : ""}${commandMode ? " through registered Goal commands" : ""}${requestBudget !== undefined ? ` with native request budget ${requestBudget}` : ""}${originApply ? " with origin apply" : ""}${commandOracle ? ` judged by ${commandOracle === "multiple" ? "two sandboxed commands" : commandOracle === "mixed" ? "a sandboxed command and an exact value" : "a sandboxed command"}` : ""}${scopeDirectory ? " refuses a directory scope before consent" : ""}${recoveryMode ? ` recovering an interrupted run${recoveryMode === "cap-used" ? " whose requests used the cap" : recoveryMode === "generations-used" ? " whose generations used the limit" : ""}` : ""}${generationLimit ? ` stopped by a generation limit of ${generationLimit}` : ""}${noProgress === "plan" ? " stopped when the plan repeats" : noProgress ? " stopped when a failed candidate repeats" : ""}`, { timeout: hostWorkWait || backendLateUnknown || rubric || catalog || requestBudget === "candidate-policy-configuration-custody" || warm && commandMode ? testTimeoutMs(30_000) : undefined }, async t => {
+  [false, false, false, undefined, false, "cost1"]]) test(hostWorkWait ? hostWorkWait === "transient-watch-errors" ? "ordinary Goal native host work keeps its only watcher through transient watch errors" : typeof hostWorkWait === "string" ? `ordinary Goal native host work ${hostWorkWait} settles ordinary stopped state` : "ordinary Goal native host work waits outside physical lease and survives busy wake" : backendLateUnknown ? "ordinary Goal actual backend late UNKNOWN blocks queued second native API before provider launch" : rubric ? `ordinary Goal original SDK model rubric ${rubric}${rubric === "warm" || rubric === "replan warm" ? " same-live reattachment retains the original captured profile" : ""}${originApply ? " with origin apply" : ""}` : catalog === "ordinary child maxDepth one" ? "ordinary child maxDepth one runs plain artifact graph" : catalog ? `ordinary Goal admitted catalog ${typeof catalog === "string" && catalog.startsWith("children ") ? catalog : `child ${typeof catalog === "string" ? catalog : requestBudget === 2 ? "success" : "exhausted root cap"}`}` : closure ? ordinaryClosureProducerName : `ordinary candidate workers invoke admitted physical callbacks and preserve bytes across replan${codex ? " with captured Codex SSE" : ""}${sourceMode ? ` with scoped source ${sourceMode}` : ""}${uncertain ? " with UNKNOWN outcome" : ""}${custom ? " with explicit custom agent" : ""}${warm ? " with explicit same-live-session resume" : ""}${evidenceFailure ? ` with evidence ${evidenceFailure}` : ""}${commandMode ? " through registered Goal commands" : ""}${requestBudget !== undefined ? ` with native request budget ${requestBudget}` : ""}${originApply ? " with origin apply" : ""}${commandOracle ? ` judged by ${commandOracle === "multiple" ? "two sandboxed commands" : commandOracle === "mixed" ? "a sandboxed command and an exact value" : "a sandboxed command"}` : ""}${scopeDirectory ? " refuses a directory scope before consent" : ""}${recoveryMode ? ` recovering an interrupted run${recoveryMode === "cap-used" ? " whose requests used the cap" : recoveryMode === "generations-used" ? " whose generations used the limit" : ""}` : ""}${generationLimit ? ` stopped by a generation limit of ${generationLimit}` : ""}${noProgress === "plan" ? " stopped when the plan repeats" : noProgress ? " stopped when a failed candidate repeats" : ""}`, { timeout: hostWorkWait || backendLateUnknown || rubric || catalog || requestBudget === "candidate-policy-configuration-custody" || warm && commandMode ? testTimeoutMs(30_000) : undefined }, async t => {
   const { runWorkflowSpec, stopRun, resumeRun, stopWorkflowWatchersForTests } = await import("../../.tmp/unit/engine.js");
   const closureGenerations = closure === "replan-three-criteria" ? 3 : closure === "replan" ? 2 : 1;
   const { readRunRecord, readCompiledWorkflow, supervisorPath, flushPendingIndexUpdatesForTests } = await import("../../.tmp/unit/store.js");
@@ -2664,11 +2666,38 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
   const candidatePolicyRejection = candidatePolicyConfigurationCustody ? Promise.withResolvers() : undefined;
   const cwd = await realpath(await mkdtemp(join(closure ? dirname(process.env.PIWF_TEST_ORDINARY_CLOSURE_RECEIPT) : tmpdir(), "goal-coding-callback-")));
   const goalFence = goalSessionFence(t);
-  const hostWorkStop = typeof hostWorkWait === "string" ? Promise.withResolvers() : undefined;
+  const hostWorkStop = typeof hostWorkWait === "string" && hostWorkWait.startsWith("stop-") ? Promise.withResolvers() : undefined;
   const hostWorkLateReady = typeof hostWorkWait === "string" && hostWorkWait.startsWith("stop-after-guard-")
     ? Promise.withResolvers() : undefined;
   let hostWorkStopError;
-  if (hostWorkWait) {
+  if (hostWorkWait === "transient-watch-errors") {
+    // a9r (2026-11-30, disk full for a few seconds): consecutive failing watcher ticks must not drop the ONLY scheduler of an admitted
+    // Goal run; before the fix the third error unwatched the run and the settled host work below was never reconciled.
+    const { setDynamicControllerHooksForTests } = await import("../../.tmp/unit/engine.js");
+    let failuresLeft = 0, thrown = 0;
+    const calls = new Map(), enough = Promise.withResolvers();
+    t.after(() => {
+      setDynamicControllerHooksForTests();
+      assert.ok(calls.size > 0);
+      for (const count of calls.values()) assert.equal(count, 1, "one original work invocation per generation, no replay");
+      assert.ok(thrown >= 5, `the watcher kept polling through ${thrown} consecutive transient errors`);
+    });
+    setDynamicControllerHooksForTests({
+      onSchedulerObservation(observation) {
+        if (observation.phase !== "watch-refresh" || observation.boundary !== undefined || observation.cwd !== cwd || failuresLeft <= 0) return;
+        failuresLeft--; thrown++;
+        if (failuresLeft === 0) enough.resolve();
+        throw Object.assign(new Error("TEST_ONLY injected ENOSPC: no space left on device"), { code: "ENOSPC" });
+      },
+      async onGoalPostProducerWork(context) {
+        assert.equal(context.cwd, cwd);
+        calls.set(context.generation, (calls.get(context.generation) ?? 0) + 1);
+        if (calls.size > 1) return; // the transient errors hit while the FIRST generation's host work is waiting
+        failuresLeft = 5;
+        await Promise.race([enough.promise, new Promise(resolve => setTimeout(resolve, testMs(15_000)))]);
+      },
+    });
+  } else if (hostWorkWait) {
     const { setDynamicControllerHooksForTests } = await import("../../.tmp/unit/engine.js");
     const { withRunLease, requestWorkflowStop, workflowStopIntentPath } = await import("../../.tmp/unit/store.js");
     const calls = new Map(), release = Promise.withResolvers(), scheduled = Promise.withResolvers();
@@ -8670,9 +8699,24 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
         };
         const abort = () => rejectPublication(t.signal.reason);
         t.signal.addEventListener("abort", abort, { once: true });
-        setDynamicControllerHooksForTests({ onWatcherScheduleResult(context) {
-          if (context.cwd === cwd && context.runId === run.runId) observe().catch(rejectPublication);
-        } });
+        let physicalRelease;
+        let physicalReleaseObserved = false;
+        setDynamicControllerHooksForTests({
+          async onHumanJudgmentPublication(context) {
+            if (context.cwd !== cwd || context.runId !== run.runId) return;
+            if (context.phase === "before-publication-read") {
+              const { queueRunLeaseAfterRelease } = await import("../../.tmp/unit/store.js");
+              physicalRelease = queueRunLeaseAfterRelease(cwd, run.runId).wait(t.signal);
+              void physicalRelease.then(() => { physicalReleaseObserved = true; }, () => {});
+            } else {
+              assert.equal(physicalReleaseObserved, false,
+                "human publication ACK cannot substitute for the original physical lease release");
+            }
+          },
+          onWatcherScheduleResult(context) {
+            if (context.cwd === cwd && context.runId === run.runId) observe().catch(rejectPublication);
+          }
+        });
         let heldDecisionLease;
         let heldDecisionRunBytes;
         let injectedDecisionContention = false;
@@ -8715,6 +8759,9 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
             await new Promise(resolve => setTimeout(resolve, 10));
           } while (performance.now() < decisionDeadline && !t.signal.aborted);
           assert.match(response, /your judgment is recorded/);
+          assert.ok(physicalRelease, "the original human decision lease owns its release observation");
+          await physicalRelease;
+          assert.equal(physicalReleaseObserved, true);
           if (humanMultiple) assert.equal(observedDecisionContention, true);
           invocationCompleted = true;
           await observe();
@@ -9193,6 +9240,15 @@ for (const [uncertain, custom, warm, evidenceFailure, commandMode, requestBudget
       assert.deepEqual([identity.dev, identity.ino],
         [candidatePolicyTamperedRun.dev, candidatePolicyTamperedRun.ino]);
     };
+    await assertTamperedRunPreserved();
+    // Drive the same fresh-read refresh writer that teardown/UI polling can race
+    // into (subagent refresh binds the writer's pending tool-result budget).
+    // It must refuse the replaced custody instead of republishing stale state.
+    if (!catalog) {
+      const { refreshRun: refreshCustodyRun } = await import("../../.tmp/unit/engine.js");
+      await assert.rejects(refreshCustodyRun(cwd, run.runId), /Goal profile configuration custody/,
+        "a fresh-read refresh cannot republish replaced policy custody");
+    }
     await assertTamperedRunPreserved();
     t.after(assertTamperedRunPreserved);
     assert.equal(root.goalRoot.generations.length, 1, "denied candidate write cannot replan or replace the original generation");
@@ -16394,7 +16450,7 @@ test("declared nested Goal with a model-rubric criterion is admitted for consent
   // The inherited verifier role must have request accounting, or the child's
   // rubric verdict could never be settled.
   await assert.rejects(runWorkflowSpec(parentPath, cwd, { goalPolicyHost: host }),
-    /needs request accounting, which only openai\/ and openai-codex\/ models provide; .*verification uses fixture\/model/);
+    /needs request accounting, which only fetch-injecting provider adapters provide; .*verification uses fixture\/model/);
   assert.equal(previews.length, 0, "an unmetered profile is refused before consent");
   const meteredHost = { ...host, currentRuntime: { model: "openai-codex/gpt-test", thinking: "high" },
     availableModels: [{ provider: "openai-codex", id: "gpt-test", fullId: "openai-codex/gpt-test", reasoning: true }] };

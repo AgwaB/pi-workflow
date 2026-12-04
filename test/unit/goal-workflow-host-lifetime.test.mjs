@@ -1,10 +1,14 @@
 // Synthetic offline lifecycle fixtures. NOT genuine consent or native execution proof.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, realpath, lstat, chmod, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compileWorkflow } from '../../.tmp/unit/compiler.js';
+import { createWorkflowGoalExecutionController } from '../../.tmp/unit/goal-execution-controller.js';
+import { captureGoalExecutionInputs } from '../../.tmp/unit/goal-execution-capture.js';
+import { goalExecutionRequestFingerprint } from '../../.tmp/unit/goal-execution-session.js';
+import { goalHash } from '../../.tmp/unit/goal-json.js';
 import { installGoalHostSessionIssuer } from '../../.tmp/unit/goal-host-session.js';
 import { createWorkflowGoalEngineRuntime } from '../../.tmp/unit/goal-workflow-engine-runtime.js';
 import {
@@ -32,19 +36,23 @@ async function fixture(t, options = {}) {
     authority: { allowedPaths: [], protectedPaths: [], allowedEffects: ['read', 'verify', 'workflow-create'] }, nesting: { maxDepth: 3 },
   } };
   const compiled = await compileWorkflow(definition, { cwd, specPath: join(cwd, 'goal.json') });
-  let rootCurrent = true, rootChecks = 0, phaseChecks = 0;
+  let rootCurrent = true, rootChecks = 0, phaseChecks = 0, sourceHook;
   const host = { executionFoundation: 'workflow-engine', runtime, currentRuntime: { model: 'fixture/model', thinking: 'high' },
     availableModels: [{ provider: 'fixture', id: 'model', fullId: 'fixture/model', reasoning: true }], confirm: async () => true };
   const input = { cwd, host, policy: compiled.tasks.find(task => task.kind === 'goal'), request: 'Ownership only',
     ancestryRootRunId: options.foreignRoot ? 'other-root' : 'root', parentRunId: 'root',
-    assertCurrent: async () => { rootChecks++; if (!rootCurrent) throw new Error('original root observer stopped'); } };
+    assertCurrent: async () => {
+      rootChecks++; if (!rootCurrent) throw new Error('original root observer stopped');
+      if (sourceHook) await sourceHook();
+    } };
   const prepared = await prepareWorkflowGoalPolicy(input);
   assert.ok(prepared);
   if (options.publish !== false) publishWorkflowGoalProfileConfiguration(prepared);
   // The scheduler pass can expire. It must not become the long-lived observer.
   const phaseInput = { ...input, assertCurrent: async () => { phaseChecks++; throw new Error('scheduler pass expired'); } };
   return { input, phaseInput, prepared, runtime, manager, ctx, handlers,
-    stopRoot() { rootCurrent = false; }, rootChecks: () => rootChecks, phaseChecks: () => phaseChecks };
+    stopRoot() { rootCurrent = false; }, setSourceHook(hook) { sourceHook = hook; },
+    rootChecks: () => rootChecks, phaseChecks: () => phaseChecks };
 }
 
 test('original published root lifetime uses initial source observer, never an expired scheduler pass', async t => {
@@ -155,6 +163,110 @@ test('async cleanup cannot await or return its own lifetime drain', async t => {
     ]);
     assert.match(outcome, /cannot join its own/, form);
   }
+});
+
+test('T03 original owner drift retires one controller while paid-release/source continuations remain pending', async t => {
+  for (const cause of ['session', 'profile']) await t.test(cause, async t => {
+    // Existing trusted fixture producer above; its affirmative policy fixture is
+    // NONAUTHORITY, not genuine human consent, SDK auth, or paid qualification.
+    const f = await fixture(t), lifetime = captureWorkflowGoalHostLifetime(f.phaseInput, f.prepared);
+    assert.equal(captureWorkflowGoalHostLifetime(f.phaseInput, f.prepared), lifetime);
+    const rootChecksBefore = f.rootChecks();
+    const parent = await realpath(await mkdtemp('/private/tmp/g-life-controller-'));
+    const releaseEntered = deferred(), releaseGate = deferred();
+    const sourceEntered = deferred(), releaseSource = deferred();
+    const releaseOwned = deferred();
+    let controller, work, sourceWork, ownedDrain;
+    let releaseDone = false, sourceDone = false, drainDone = false;
+    let captures = 0, drivers = 0, cleanupCalls = 0, paidChecks = 0;
+    // The pending continuation is the post-release source re-check (phase
+    // "approved", before launch). There is no paid screen to keep pending.
+    t.after(async () => {
+      releaseGate.resolve(); releaseSource.resolve(); releaseOwned.resolve();
+      await Promise.allSettled([work, sourceWork, controller?.stop()]);
+      async function writable(path) {
+        const info = await lstat(path);
+        if (!info.isDirectory() || info.isSymbolicLink()) return;
+        await chmod(path, 0o700);
+        for (const name of await readdir(path)) await writable(join(path, name));
+      }
+      await writable(parent); await rm(parent, { recursive: true, force: true });
+    });
+    const value = { operationId: 'pending-deny', profileId: 'paid', expectedCandidateHash: goalHash({ fixture: 'T03' }) };
+    const identity = { operationId: value.operationId, requestFingerprint: goalExecutionRequestFingerprint(value) };
+    const options = { lifetime, ownerId: 'original-lifetime-fixture', storeRoot: join(parent, 'journal'),
+      socketPath: join(parent, 'submit.sock'), attemptKey: 'original-submit', maximumOperations: 2,
+      profiles: [{ id: 'paid', kind: 'paid', profileHash: goalHash({ profile: 'T03' }) }],
+      bindOwnedCleanup(drain) { ownedDrain = drain; },
+      async captureInputs(input) {
+        captures++; assert.equal(input.owner, lifetime); assert.equal(input.epoch, 0);
+        assert.equal(input.signal.aborted, false);
+        assert.equal(controller.status(identity).acknowledged, true, 'real submission ACK precedes capture');
+        return captureGoalExecutionInputs({ root: join(parent, 'capture'), owner: input.owner,
+          ownerId: 'original-lifetime-fixture', epoch: input.epoch, operationId: input.request.operationId,
+          expectedCandidateHash: input.request.expectedCandidateHash, profileHash: input.profile.profileHash,
+          writePaths: ['runner.py'], readPaths: [], maxBytes: 4096,
+          files: [{ path: 'runner.py', bytes: Buffer.from('print("NONAUTHORITY")\n'), mode: 0o644 }],
+          async assertSourceCurrent(owner, epoch) {
+            assert.equal(owner, lifetime); assert.equal(epoch, 0);
+            if (controller.status(identity).phase === 'approved') {
+              releaseEntered.resolve(); await releaseGate.promise; releaseDone = true;
+            }
+          } });
+      },
+      assertPaidAuthority({ request }) { paidChecks++; assert.equal(request.operationId, value.operationId); },
+      async driver() { drivers++; throw Error('retired fixture must never launch'); },
+    };
+    controller = await createWorkflowGoalExecutionController(options);
+    await assert.rejects(createWorkflowGoalExecutionController(options), /already allocated/);
+    work = controller.execute(value); void work.catch(() => undefined);
+    await Promise.race([releaseEntered.promise, work.then(() => { throw Error('pending release never entered'); })]);
+    assert.equal(controller.status(identity).phase, 'approved', 'released but not launched');
+    assert.equal(paidChecks, 1);
+    f.setSourceHook(async () => { sourceEntered.resolve(); await releaseSource.promise; });
+    sourceWork = assertWorkflowGoalHostLifetimeSourcesCurrent(lifetime);
+    void sourceWork.then(() => { sourceDone = true; }, () => { sourceDone = true; });
+    await sourceEntered.promise;
+    bindWorkflowGoalHostLifetimeFence(lifetime, () => {
+      cleanupCalls++;
+      assert.equal(workflowGoalHostLifetimeSignal(lifetime).aborted, true, 'revoke BEFORE owned cleanup');
+      return releaseOwned.promise;
+    });
+    if (cause === 'session') f.manager.id = 'foreign-session';
+    else markWorkflowGoalProfilePublicationUnknown(f.prepared);
+    assert.throws(() => assertWorkflowGoalHostLifetimeCurrent(lifetime), /stale|untrusted|configuration is not current/);
+    assert.equal(workflowGoalHostLifetimeSignal(lifetime).aborted, true);
+    const drain = revokeWorkflowGoalHostLifetime(lifetime);
+    assert.equal(controller.stop(), drain, 'stop joins the original lifetime drain, never itself from cleanup');
+    void drain.then(() => { drainDone = true; }, () => { drainDone = true; });
+    await new Promise(setImmediate);
+    assert.equal(cleanupCalls, 1); assert.equal(drainDone, false, 'owned cleanup must still be joined');
+    assert.equal(releaseDone, false); assert.equal(sourceDone, false);
+    releaseOwned.resolve(); await drain; await ownedDrain();
+    assert.equal(releaseDone, false); assert.equal(sourceDone, false,
+      'retirement must not join the original source observer');
+    assert.equal(await lstat(options.socketPath).then(() => true, error => {
+      assert.equal(error.code, 'ENOENT'); return false;
+    }), false, 'owned submission socket is removed before stop returns');
+    f.manager.id = 'session';
+    if (cause === 'profile') assert.throws(() => publishWorkflowGoalProfileConfiguration(f.prepared),
+      { message: 'Goal profile initial publication unavailable' }, 'original publisher refuses to restore UNKNOWN');
+    f.setSourceHook(undefined);
+    assert.throws(() => assertWorkflowGoalHostLifetimeCurrent(lifetime), /revoked/);
+    assert.throws(() => captureWorkflowGoalHostLifetime(f.phaseInput, f.prepared), cause === 'session'
+      ? { message: 'Goal host foreground session lease is stale or untrusted' }
+      : { message: 'Goal profile configuration is not current' });
+    await assert.rejects(controller.execute({ ...value, operationId: 'new-after-restore' }), /retired|revoked/);
+    releaseGate.resolve(); releaseSource.resolve();
+    assert.equal((await work).phase, 'revoked', 'retired before launch: definite revocation, nothing sent');
+    await assert.rejects(sourceWork, cause === 'session'
+      ? { message: 'Goal host foreground session lease is stale or untrusted' }
+      : { message: 'Goal original host lifetime revoked' });
+    assert.equal(captures, 1); assert.equal(drivers, 0); assert.equal(paidChecks, 1); assert.equal(cleanupCalls, 1);
+    assert(f.rootChecks() > rootChecksBefore, 'long work uses the initial root observer');
+    assert.equal(f.phaseChecks(), 0, 'expired scheduler assertCurrent is never retained');
+    assert.throws(() => controller.result(identity), /not settled/);
+  });
 });
 
 test('cleanup cannot join its own lifetime drain', async t => {

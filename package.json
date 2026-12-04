@@ -8,6 +8,7 @@
   "files": [
     "dist",
     "src",
+    "tsconfig.json",
     "agents",
     "workflows",
     "skills",
@@ -41,14 +42,14 @@
     "pi-workflow": "src/cli.mjs"
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.json --outDir dist --noEmit false",
+    "build": "node tools/release/build-goal-sdk.mjs dist",
     "typecheck": "tsc --noEmit",
     "check:scripts": "node tools/release/check-scripts.mjs",
     "check:release-workflow": "node tools/release/check-publish-workflow.mjs",
     "check:public-surface": "node tools/release/check-public-surface.mjs",
     "validate": "npm run check:scripts && npm run check:release-workflow && npm run check:public-surface && npm run typecheck && npm run test:unit",
     "test": "npm run test:unit",
-    "test:build": "rm -rf .tmp/unit && tsc -p tsconfig.json --outDir .tmp/unit --noEmit false",
+    "test:build": "node tools/release/build-goal-sdk.mjs .tmp/unit",
     "test:unit": "npm run build && npm run test:build && node --test test/unit/*.test.mjs",
     "e2e": "node test/e2e/run.mjs",
     "pack:dry": "npm pack --dry-run --json --ignore-scripts",
