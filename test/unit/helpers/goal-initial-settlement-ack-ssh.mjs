@@ -10,7 +10,8 @@ import net from 'node:net';
 import ssh2 from 'ssh2';
 // Do not inspect/import SDK assets. Only the bootstrap FILE MATERIALIZER is stubbed;
 // its SDK entry stays refused. Transport, callbacks, ledger and currentness are real.
-mock.module('../../../.tmp/unit/goal-initial-sdk-bootstrap.js', { exports: {
+// `namedExports` works on both CI versions; Node 22.19 predates `exports`.
+mock.module('../../../.tmp/unit/goal-initial-sdk-bootstrap.js', { namedExports: {
  prepareInitialSdkBootstrap: async () => Object.freeze({ sdkEntry:'refused', assertCurrent() {} })
 } });
 const { createGoalRequestBudget, openGoalRequestBudgetChannel } = await import('../../../.tmp/unit/workflow-goal-workspace-tools.js');

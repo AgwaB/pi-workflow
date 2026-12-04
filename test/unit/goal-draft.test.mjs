@@ -318,7 +318,7 @@ test("the draft tool saves the draft and asks once: Run, Change or Cancel", asyn
   assert.equal(revised.goal.criteria[0].verifier.config.condition.statement, "Looks right to me");
 });
 
-test("a read-only protected file reaches human consent unchanged and cancellation starts no Goal", async t => {
+test("a read-only protected file stays unchanged through command preflight and no Goal starts without consent", async t => {
   const cwd = await project(t);
   await mkdir(join(cwd, "sealed"));
   const file = join(cwd, "sealed", "BUNDLE.json"), bytes = '{"consumed":true}\n';
@@ -334,10 +334,15 @@ test("a read-only protected file reaches human consent unchanged and cancellatio
     input: async () => { throw new Error("no fixed questions"); },
   }));
   const consent = dialogs.find(dialog => dialog.title.startsWith("Run this Goal?\n"));
-  assert.ok(consent, text(result));
-  assert.deepEqual(consent.options, ["Run", "Change", "Cancel"]);
-  assert.match(consent.title, /sealed\/BUNDLE\.json/);
-  assert.match(text(result), /^The user cancelled\. Nothing was started\./);
+  if (process.platform === "darwin") {
+    assert.ok(consent, text(result));
+    assert.deepEqual(consent.options, ["Run", "Change", "Cancel"]);
+    assert.match(consent.title, /sealed\/BUNDLE\.json/);
+    assert.match(text(result), /^The user cancelled\. Nothing was started\./);
+  } else {
+    assert.equal(consent, undefined);
+    assert.match(text(result), /^The Goal could not be prepared: Goal command verifier requires the macOS sandbox/);
+  }
   assert.equal(await readFile(file, "utf8"), bytes);
   assert.equal((await stat(file)).mode & 0o7777, 0o444);
   const saved = JSON.parse(await readFile(join(cwd, ".pi", "workflows", "sealed-csv.json"), "utf8"));

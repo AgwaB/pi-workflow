@@ -2,12 +2,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, chmod, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { prepareGoalWorkspaceHost, observeGoalWorkspaceReferences } from '../../.tmp/unit/goal-workspace-host.js';
 import { goalHash } from '../../.tmp/unit/goal-json.js';
 
 async function fixture(t) {
-  const root = await realpath(await mkdtemp('/private/tmp/goal-native-input-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'goal-native-input-')));
   const origin = join(root, 'origin'); await mkdir(origin);
   const code = 'print("original bounded candidate")\n'.repeat(500);
   const reference = 'reference outside candidate\n'.repeat(2000);

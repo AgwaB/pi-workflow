@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { realCommandVerifierOnly } from './helpers/goal-command-verifier-platform.mjs';
 import { compileScienceShardTableV1 } from '../../.tmp/unit/goal-execution-science-shard-table.js';
 import { parseGoalWorkflowSpec } from '../../.tmp/unit/goal-workflow-schema.js';
 import { goalInvocationRequest } from '../../.tmp/unit/goal-workflow-generated-template.js';
@@ -76,13 +77,20 @@ async function session(t, made) {
   const ledger = () => { const [id] = readdirSync(root).filter(n => n.startsWith('campaign-')); return { id, ...JSON.parse(readFileSync(join(root, id, 'ledger.json'), 'utf8')) }; };
   const command = (text) => commands.get('workflow').handler(text, ctx);
   // Fails (times out) when the campaign command keeps the input queue until all runs end.
-  const within = (promise, ms, what) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`${what} still pending after ${ms} ms`)), ms))]);
+  const within = async (promise, ms, what) => {
+    let timer;
+    try {
+      return await Promise.race([promise, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${what} still pending after ${ms} ms`)), ms);
+      })]);
+    } finally { clearTimeout(timer); }
+  };
   const untilRunning = async () => { for (let i = 0; i < 400; i++) { const l = ledger(); if (l.runs[0].status === 'running' && l.runs[0].goalRunId) return l; await new Promise(r => setTimeout(r, 10)); } throw new Error('run 1 never running'); };
   return { asked, notices, sent, ledger, command, within, untilRunning, shutdown, runner: () => goalCampaignRunnerForTests?.(made.dir) };
 }
 
 
-test('KI-1: campaign pause (one run at a time) lets the Goal run in flight finish by itself; it is never stopped/paused', { timeout: 120_000 }, async t => {
+test('KI-1: campaign pause (one run at a time) lets the Goal run in flight finish by itself; it is never stopped/paused', { ...realCommandVerifierOnly, timeout: 120_000 }, async t => {
   const made = makePlan();
   const s = await session(t, made);
   await s.within(s.command('goal campaign SHARD-PLAN.json --stop-line 1000'), 15_000, 'campaign command');

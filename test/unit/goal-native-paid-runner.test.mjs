@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mkdtemp, realpath, readdir, chmod, lstat, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { goalHostWorkFixture } from './helpers/goal-host-work-fixture.mjs';
 import * as protocolModule from '../../.tmp/unit/goal-execution-runner-protocol.js';
@@ -103,7 +104,7 @@ const turn=()=>new Promise(setImmediate);
 async function writable(path) { const st=await lstat(path); if(!st.isDirectory()||st.isSymbolicLink())return;
   await chmod(path,0o700); for(const n of await readdir(path))await writable(join(path,n)); }
 async function integrated(t, fault) {
-  const f=await goalHostWorkFixture(t), parent=await realpath(await mkdtemp('/private/tmp/dr13-'));
+  const f=await goalHostWorkFixture(t), parent=await realpath(await mkdtemp(join(tmpdir(), 'dr13-')));
   const geometry=frozenCell(),trial=geometry.trials[0],cell=geometry.plan.cells[0],actor=cell.agents[0];
   assert(Object.isFrozen(geometry.plan.cells)); assert.equal(geometry.totals.requests,2);
   let store,channel,controller; const receipts=[],coverage=[],sends=[]; let driverCalls=0, bridgeEvidence;

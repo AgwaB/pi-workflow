@@ -6,7 +6,7 @@
 // its synthetic confirmation is NOT human consent or paid authority.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile, mkdtemp, mkdir, writeFile, rm, lstat, chmod, readdir } from "node:fs/promises";
+import { readFile, mkdtemp, mkdir, writeFile, rm, lstat, chmod, readdir, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import ts from "typescript";
@@ -58,7 +58,7 @@ function fixture(mode = "paid") {
 // Same ordinary policy/session producer as goal-workflow-host-lifetime.test.mjs.
 // Do not add execution to this fixture: its admission gates must stay closed.
 async function ordinaryLifetime(t) {
-  const cwd = await mkdtemp(join(tmpdir(), "paid-factory-negative-"));
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), "paid-factory-negative-")));
   t.after(async () => {
     async function writable(path) {
       const info = await lstat(path);

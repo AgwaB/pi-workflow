@@ -14,6 +14,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { realCommandVerifierOnly } from './helpers/goal-command-verifier-platform.mjs';
 import { compileScienceShardTableV1 } from '../../.tmp/unit/goal-execution-science-shard-table.js';
 import { parseGoalWorkflowSpec } from '../../.tmp/unit/goal-workflow-schema.js';
 import { goalInvocationRequest } from '../../.tmp/unit/goal-workflow-generated-template.js';
@@ -82,7 +83,7 @@ async function startCampaign(t, made) {
     cancel: () => command(`goal campaign cancel ${id}`) };
 }
 
-test('JB-RT: the real campaign start+wait keeps the Goal host bound: run 1 reaches its own terminal state, no goal_host_resume_required', { timeout: 180_000 }, async t => {
+test('JB-RT: the real campaign start+wait keeps the Goal host bound: run 1 reaches its own terminal state, no goal_host_resume_required', { ...realCommandVerifierOnly, timeout: 180_000 }, async t => {
   const made = makePlan();
   const f = await startCampaign(t, made);
   await f.done;
@@ -169,7 +170,7 @@ function activePolls(t, f, onPoll = () => {}) {
 }
 
 // The one-shot lstat fault is aimed at the ordinary Goal inventory scan, not refreshRun's exact record.
-test('R5-01: the real serial port bypasses extra running reads, retries outcome reads, and cancels the same ID', { timeout: 20_000 }, async t => {
+test('R5-01: the real serial port bypasses extra running reads, retries outcome reads, and cancels the same ID', { ...realCommandVerifierOnly, timeout: 20_000 }, async t => {
   const f = await liveCampaign(t);
   const probe = join(f.workflowRoot, 'r5-probe');
   mkdirSync(probe);
@@ -205,7 +206,7 @@ test('R5-01: the real serial port bypasses extra running reads, retries outcome 
   assert.deepEqual(fetches, []);
 });
 
-test('R5-01: exhausted observations hold the unreadable Goal as an exact cancellation target', { timeout: 20_000 }, async t => {
+test('R5-01: exhausted observations hold the unreadable Goal as an exact cancellation target', { ...realCommandVerifierOnly, timeout: 20_000 }, async t => {
   const f = await liveCampaign(t);
   const runPath = join(f.workflowRoot, f.id, 'run.json'), readFile = fs.readFile;
   let unreadable = true, failures = 0, stopIntent;
@@ -231,7 +232,7 @@ test('R5-01: exhausted observations hold the unreadable Goal as an exact cancell
   assert.deepEqual(fetches, []);
 });
 
-test('R5-03: a no-estimate campaign keeps a live watcher past one hour', { timeout: 20_000 }, async t => {
+test('R5-03: a no-estimate campaign keeps a live watcher past one hour', { ...realCommandVerifierOnly, timeout: 20_000 }, async t => {
   const f = await liveCampaign(t);
   const now = Date.now;
   let elapsed = 0, stops = 0;
@@ -253,7 +254,7 @@ test('R5-03: a no-estimate campaign keeps a live watcher past one hour', { timeo
   assert.deepEqual(fetches, []);
 });
 
-test('R6-01: real-time observer refresh does not keep a no-estimate orphan alive', { timeout: 20_000 }, async t => {
+test('R6-01: real-time observer refresh does not keep a no-estimate orphan alive', { ...realCommandVerifierOnly, timeout: 20_000 }, async t => {
   const f = await liveCampaign(t);
   assert.equal(await f.store.isWorkflowRunLeaseLive(f.cwd, f.id), true, 'live lease before watcher removal');
   await f.engine.stopWorkflowWatchersForTests([f.cwd]);

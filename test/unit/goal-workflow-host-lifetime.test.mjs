@@ -172,7 +172,7 @@ test('T03 original owner drift retires one controller while paid-release/source 
     const f = await fixture(t), lifetime = captureWorkflowGoalHostLifetime(f.phaseInput, f.prepared);
     assert.equal(captureWorkflowGoalHostLifetime(f.phaseInput, f.prepared), lifetime);
     const rootChecksBefore = f.rootChecks();
-    const parent = await realpath(await mkdtemp('/private/tmp/g-life-controller-'));
+    const parent = await realpath(await mkdtemp(join(tmpdir(), 'g-life-')));
     const releaseEntered = deferred(), releaseGate = deferred();
     const sourceEntered = deferred(), releaseSource = deferred();
     const releaseOwned = deferred();

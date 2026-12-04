@@ -3,7 +3,7 @@
 import test from 'node:test';
 import { initialSdkTest } from './helpers/initial-sdk-lane.mjs';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, access } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, access } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -89,7 +89,7 @@ test('T06 production root-only release producer and all derived pre-consent refu
 });
 
 async function leaseFixture(t) {
-  const cwd = await mkdtemp(join(tmpdir(), 'ga-'));
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), 'ga-')));
   t.after(async () => { setRunLeaseTestHooksForTests(); await rm(cwd, { recursive: true, force: true }); });
   let child, childObserved = 0;
   await withRunLease(cwd, 'child', async () => { child = queueRunLeaseAfterRelease(cwd, 'child'); }, () => { childObserved++; });
