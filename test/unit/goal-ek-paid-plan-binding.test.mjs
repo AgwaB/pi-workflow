@@ -16,7 +16,7 @@ import { captureGoalExecutionInputs, goalExecutionDockerInputs, goalExecutionCap
 import { parseGoalExecutionAuthority } from '../../.tmp/unit/goal-execution-policy.js';
 import { goalHash } from '../../.tmp/unit/goal-json.js';
 import { GOAL_REQUEST_BUDGET_NOTE_TEMPLATE_HASH } from '../../.tmp/unit/goal-request-ceiling.js';
-import { laneSdkPackage, laneSdkUrl, laneFixtureUrl, requireInitialSdkFixture } from './helpers/initial-sdk-lane.mjs';
+import { requireInitialSdkFixture, initialSdkSkip, initialSdkTest } from './helpers/initial-sdk-lane.mjs';
 
 function extract(file, names) {
   const text = readFileSync(new URL(`../../src/${file}`, import.meta.url), 'utf8');
@@ -32,10 +32,12 @@ const { run, planSource, digest } = bind(goalExecutionDockerInputs, goalExecutio
 const runtime = extract('goal-workflow-runtime.ts', ['sealWorkflowGoalRequestPlan']);
 const seal = new Function('compileScienceRequestPlanV1', `${runtime.js}\nreturn sealWorkflowGoalRequestPlan;`)(compileScienceRequestPlanV1);
 
-const CODE = requireInitialSdkFixture('codePythonRuntime');
-const bundle = JSON.parse(readFileSync(`${CODE}/BUNDLE.json`, 'utf8'));
-const PACKET = 'code-07h/inputs/packet-B30.json', packetBytes = readFileSync(`${CODE}/inputs/packet-B30.json`);
-const SHA = bundle.files['inputs/packet-B30.json'];
+const PACKET = 'code-07h/inputs/packet-B30.json';
+const { packetBytes, SHA } = initialSdkSkip ? {} : (() => {
+  const CODE = requireInitialSdkFixture('codePythonRuntime');
+  const bundle = JSON.parse(readFileSync(`${CODE}/BUNDLE.json`, 'utf8'));
+  return { packetBytes: readFileSync(`${CODE}/inputs/packet-B30.json`), SHA: bundle.files['inputs/packet-B30.json'] };
+})();
 // The consented Goal definition's declaration (same shape the /workflow goal author writes).
 const declaration = { mode: 'smoke', approvalId: 'smoke:owner-separate', seed: 1, maxPromptBytes: 1 << 20, repetitions: 1, structures: ['CP'],
   profiles: [{ id: 'luna-low', provider: 'openai-codex', model: 'gpt-6-luna', effort: 'low' }],
@@ -72,7 +74,7 @@ function kernel(auth = 'refuse') {
 const releaseOf = capture => ({ snapshotHash: goalExecutionCapturedSnapshot(capture).snapshotHash,
   planHash: goalExecutionDockerInputs(capture).commitment.requestPlan?.hash ?? null });
 
-test('EK-1 declaration is part of the consented definition; paid-only; sources must be admitted and sha-pinned', () => {
+initialSdkTest('EK-1 declaration is part of the consented definition; paid-only; sources must be admitted and sha-pinned', () => {
   const parsed = parseGoalExecutionAuthority({ ...execution, requestPlan: declaration }, ALLOWED);
   assert.equal(parsed.requestPlan.mode, 'smoke'); assert.ok(Object.isFrozen(parsed.requestPlan));
   assert.equal(parseGoalExecutionAuthority(execution, ALLOWED).requestPlan, undefined, 'definitions without a plan stay plan-less');
@@ -83,7 +85,7 @@ test('EK-1 declaration is part of the consented definition; paid-only; sources m
   assert.throws(() => parseGoalExecutionAuthority({ ...execution, requestPlan: { ...declaration, sources: [{ path: PACKET }] } }, ALLOWED), /exactly/);
 });
 
-test('EK-2 sealing compiles ONLY from declaration + captured bytes; UNKNOWN/missing/mismatch become sealed refusals', () => {
+initialSdkTest('EK-2 sealing compiles ONLY from declaration + captured bytes; UNKNOWN/missing/mismatch become sealed refusals', () => {
   const plan = seal(declaration, files, { cap: 2, used: 0, generationsUsed: 0 });
   assert.equal(plan.ok, true); assert.equal(plan.label, 'smoke-non-scientific'); assert.equal(plan.frames.length, 2);
   const direct = compileScienceRequestPlanV1({ ...declaration, sources: [{ path: PACKET, sha256: SHA, bytes: packetBytes }],
@@ -96,7 +98,7 @@ test('EK-2 sealing compiles ONLY from declaration + captured bytes; UNKNOWN/miss
   assert.equal(seal(declaration, [{ ...files[0], bytes: Buffer.concat([packetBytes, Buffer.from(' ')]) }], { cap: 2, used: 0, generationsUsed: 0 }).code, 'source-hash-mismatch');
 });
 
-test('EK-3 plan stored in the private sealed capture; digest joins the commitment and snapshotHash; no plan = unchanged commitment', async t => {
+initialSdkTest('EK-3 plan stored in the private sealed capture; digest joins the commitment and snapshotHash; no plan = unchanged commitment', async t => {
   const plan = seal(declaration, files, { cap: 2, used: 0, generationsUsed: 0 });
   const withPlan = await sealed(t, plan), without = await sealed(t);
   const a = goalExecutionDockerInputs(withPlan), b = goalExecutionDockerInputs(without);
@@ -109,7 +111,7 @@ test('EK-3 plan stored in the private sealed capture; digest joins the commitmen
   assert.notEqual(goalExecutionCapturedSnapshot(withPlan).snapshotHash, goalExecutionCapturedSnapshot(without).snapshotHash);
 });
 
-test('EK-4 paidRequestPlan reads only the sealed record; the paid release must commit to the plan hash; tampered/foreign/absent refused', async t => {
+initialSdkTest('EK-4 paidRequestPlan reads only the sealed record; the paid release must commit to the plan hash; tampered/foreign/absent refused', async t => {
   const plan = seal(declaration, files, { cap: 2, used: 0, generationsUsed: 0 });
   const cap = await sealed(t, plan), other = await sealed(t, seal({ ...declaration, approvalId: 'smoke:other' }, files, { cap: 2, used: 0, generationsUsed: 0 }), 'op-other');
   const plain = await sealed(t), refused = await sealed(t, seal(declaration, files, undefined), 'op-refused');
@@ -131,7 +133,7 @@ test('EK-4 paidRequestPlan reads only the sealed record; the paid release must c
   }
 });
 
-test('EK-5 sealed smoke definition reaches the first frame: reserve 1 -> auth -> UNKNOWN before wire; loop stops; no second frame', async t => {
+initialSdkTest('EK-5 sealed smoke definition reaches the first frame: reserve 1 -> auth -> UNKNOWN before wire; loop stops; no second frame', async t => {
   const cap = await sealed(t, seal(declaration, files, { cap: 2, used: 0, generationsUsed: 0 })), k = kernel('refuse');
   const out = await run({ plan: planSource(cap, releaseOf(cap)), maximumRequests: 2, bindingId: 'luna-low', deadline: 1e12,
     execute: r => k.execute(r), mayStart() {}, progress() {} });

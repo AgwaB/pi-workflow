@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { initialSdkTest } from './helpers/initial-sdk-lane.mjs';
 import { createHash } from "node:crypto";
 import { mkdir, writeFile, chmod, link, symlink, mkdtemp, realpath } from "node:fs/promises";
 import { join } from "node:path";
@@ -115,7 +116,7 @@ for (const kind of ["exact", "extra-file", "extra-directory", "missing", "symbol
   if (kind === "writable-directory") await chmod(join(dir, "nested"), 0o777);
   assert.throws(() => assertInitialSdkCodeTree(dir, files));
 });
-test("exact staged SDK package source and complete tree are checked without SDK import", () => { assertInitialSdkSourceCurrent(); });
+initialSdkTest("exact staged SDK package source and complete tree are checked without SDK import", () => { assertInitialSdkSourceCurrent(); });
 test("transport failure cannot finish cleanup before a registered fixed terminal", async () => {
   let release; const terminal = new Promise(resolve => release = resolve);
   const owned = observe(operation(new Promise(() => {}), terminal)); owned.stop();

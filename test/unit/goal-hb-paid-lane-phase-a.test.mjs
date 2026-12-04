@@ -8,7 +8,7 @@ import { join } from "node:path";
 import ts from "typescript";
 import { resetGoalProviderRegistrationAttributionForTests as hnReset } from "../../.tmp/unit/goal-provider-extension.js";
 import { hqBoundRegistration } from "./goal-hq-bound-registration.mjs";
-import { laneSdkPackage, laneSdkUrl, laneFixtureUrl, requireInitialSdkFixture } from './helpers/initial-sdk-lane.mjs';
+import { requireInitialSdkFixture, initialSdkSkip, initialSdkTest } from './helpers/initial-sdk-lane.mjs';
 // HN: fake providers enter through the SAME attribution path as production: an attributed SDK-shaped
 // ExtensionRuntime receives registerNativeProvider(provider, extension.path) from the PINNED entry
 // (loader.js: runtime.registerNativeProvider(provider, extension.path)). Checks are not weakened.
@@ -71,16 +71,19 @@ function extension(t, maxTokens = 256) {
   return { calls, binding, observation, raw };
 }
 const H = c => c.repeat(64);
-const CODE = requireInitialSdkFixture('codePythonRuntime');
-const bundle = JSON.parse(readFileSync(`${CODE}/BUNDLE.json`, "utf8"));
-const src = { path: "code-07h/inputs/packet-B30.json", sha256: bundle.files["inputs/packet-B30.json"], bytes: readFileSync(`${CODE}/inputs/packet-B30.json`) };
+const packet = "code-07h/inputs/packet-B30.json";
+const src = initialSdkSkip ? undefined : (() => {
+  const CODE = requireInitialSdkFixture('codePythonRuntime');
+  const bundle = JSON.parse(readFileSync(`${CODE}/BUNDLE.json`, "utf8"));
+  return { path: packet, sha256: bundle.files["inputs/packet-B30.json"], bytes: readFileSync(`${CODE}/inputs/packet-B30.json`) };
+})();
 const MAXP = 1 << 20;
-const plan = compileScienceRequestPlanV1({ approvalId: "smoke:owner", mode: "smoke", seed: 1, maxPromptBytes: MAXP,
+const plan = initialSdkSkip ? undefined : compileScienceRequestPlanV1({ approvalId: "smoke:owner", mode: "smoke", seed: 1, maxPromptBytes: MAXP,
   budget: { requestLimit: 15, generationLimit: 10, requestsUsed: 0, generationsUsed: 0, goalHeadroomRequests: 0, plannedGenerations: 1 },
   profiles: [{ id: "haiku-low", provider: "anthropic", model: "claude-haiku-5-5", effort: "low" }], sources: [src],
   tasks: [{ id: "code-07h", kind: "code-packet", packetPath: src.path }], structures: ["CP"], repetitions: 1 });
-assert.equal(plan.ok, true, JSON.stringify(plan).slice(0, 300)); assert.equal(plan.frames.length, 2);
-const campaign = { schema: "goal-campaign-plan-v1", inputPaths: [src.path, "score.mjs"],
+if (!initialSdkSkip) { assert.equal(plan.ok, true, JSON.stringify(plan).slice(0, 300)); assert.equal(plan.frames.length, 2); }
+const campaign = { schema: "goal-campaign-plan-v1", inputPaths: [packet, "score.mjs"],
   profiles: [{ id: "haiku-low", provider: "anthropic", model: "claude-haiku-5-5", effort: "low" }],
   cells: [{ id: "c1", task: "code-07h", taskKind: "code", structure: "CP", repeats: 1,
     agents: [{ id: "producer", role: "producer", profileId: "haiku-low", after: [], requests: 1, tokens: 256, tools: 0, seconds: 60 },
@@ -109,7 +112,7 @@ function seal(profileHash) {
 }
 const build = (s, prof) => mod.qualify(context, context, s.handle, { declaration: { campaign } }, prof, 15, 15); // HF: live remaining = sealed ceiling here
 
-test("HB-1 phase A: pinned-extension lane profile qualifies as the consented envelope (model/effort/2 requests/maxTokens/provenance/cost)", t => {
+initialSdkTest("HB-1 phase A: pinned-extension lane profile qualifies as the consented envelope (model/effort/2 requests/maxTokens/provenance/cost)", t => {
   assert.equal(typeof lane.goalPaidExtensionLaneProfile, "function", "lane profile producer missing (phase A not lane-aware)");
   const ext = extension(t); const { view, profile, profileHash } = laneProfile(ext);
   const s = seal(profileHash); const parsed = build(s, profile);
@@ -119,7 +122,7 @@ test("HB-1 phase A: pinned-extension lane profile qualifies as the consented env
   assert.equal(parsed.cost.estimatedMaximumMicros, Math.ceil(2 * ((MAXP + 8192) * 2 + 256 * 5))); // IH: 1h cache write 2x input > cacheWrite 1.25
   assert.match(view.text, /maxTokens 256/); assert.match(view.text, /@cortexkit\/pi-anthropic-auth/, "provenance kind+identity committed");
 });
-test("HB-2 profileHash commits the lane view hash; a different lane view (maxTokens) is outside the consent; tamper -> refusal", t => {
+initialSdkTest("HB-2 profileHash commits the lane view hash; a different lane view (maxTokens) is outside the consent; tamper -> refusal", t => {
   const a = laneProfile(extension(t, 256)), b = laneProfile(extension(t, 512));
   assert.notEqual(a.view.viewHash, b.view.viewHash); assert.notEqual(a.profileHash, b.profileHash);
   const tampered = JSON.parse(JSON.stringify(a.profile)); tampered.lane.text += " "; 
@@ -127,7 +130,7 @@ test("HB-2 profileHash commits the lane view hash; a different lane view (maxTok
   const s = seal(a.profileHash);
   assert.throws(() => build(s, b.profile), /PAID_VIEW_PROFILE_DRIFT/, "another lane profile is refused in phase B (PAID_FRAME_OUTSIDE_CONSENT)");
 });
-test("HB-3 phase B consumes exactly the approved lane view hash (open with it; any other hash refuses)", async t => {
+initialSdkTest("HB-3 phase B consumes exactly the approved lane view hash (open with it; any other hash refuses)", async t => {
   const ext = extension(t); const { view, profile } = laneProfile(ext);
   const paid = lane.openGoalPaidLane({ bindings: [ext.binding], ceiling: 15, view, approval: { viewHash: profile.lane.viewHash } });
   const out = await lane.goalPaidLaneFrameExecutor(paid, "haiku-low")({ id: "f0", bindingId: "haiku-low", context: { messages: [] }, deadline: performance.now() + 5000 });

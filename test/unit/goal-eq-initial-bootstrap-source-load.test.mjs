@@ -1,4 +1,4 @@
-import test from "node:test";
+import { initialSdkTest } from './helpers/initial-sdk-lane.mjs';
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, realpath, readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -12,7 +12,7 @@ import { openGoalAuthenticatedLocalChannel } from "../../.tmp/unit/goal-authenti
 // describe and import the COMPILED sibling modules (dist/*.js), never src/*.js,
 // which never exist in the source tree or the published package.
 const root = fileURLToPath(new URL("../../", import.meta.url));
-test("source-loaded bootstrap resolves compiled dist siblings, not absent src/*.js", async () => {
+initialSdkTest("source-loaded bootstrap resolves compiled dist siblings, not absent src/*.js", async () => {
   const jiti = createJiti(import.meta.url, { fsCache: false, moduleCache: false });
   const { prepareInitialSdkBootstrap } = await jiti.import(join(root, "src/goal-initial-sdk-bootstrap.ts"));
   const original = process.cwd(), directory = await realpath(await mkdtemp(join(tmpdir(), "geq-"))), stop = new AbortController();

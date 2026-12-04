@@ -1,14 +1,13 @@
 // Actual SDK Core with NONSECRET fake transport only; no Goal/H1/Root authority is created.
-import test from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
-import { laneSdkPackage, laneSdkUrl, laneFixtureUrl, requireInitialSdkFixture } from './helpers/initial-sdk-lane.mjs';
-const { dispatchReturns } = await import(laneFixtureUrl('dispatchObserver'));
-const { composeInitialNativeRequestBridge } = await import("../../tools/release/goal-initial-sdk-native-bridge.mjs");
-const { Agent } = await import(laneSdkUrl("node_modules/@earendil-works/pi-agent-core/dist/agent.js"));
-const { createAssistantMessageEventStream } = await import(laneSdkUrl("node_modules/@earendil-works/pi-ai/dist/index.js"));
+import { laneSdkUrl, laneFixtureUrl, initialSdkTest } from './helpers/initial-sdk-lane.mjs';
 
-test("an auth observation deadline must not shorten the original native request lifetime", async () => {
+initialSdkTest("an auth observation deadline must not shorten the original native request lifetime", async () => {
+  const { dispatchReturns } = await import(laneFixtureUrl('dispatchObserver'));
+  const { composeInitialNativeRequestBridge } = await import("../../tools/release/goal-initial-sdk-native-bridge.mjs");
+  const { Agent } = await import(laneSdkUrl("node_modules/@earendil-works/pi-agent-core/dist/agent.js"));
+  const { createAssistantMessageEventStream } = await import(laneSdkUrl("node_modules/@earendil-works/pi-ai/dist/index.js"));
   const actions = [], model = { provider: "openai", id: "gpt-4o", api: "openai-responses" };
   let nativeStream, passedSignal, requestSignal, consumed = 0, sends = 0;
   const originalFetch = globalThis.fetch, fakeFetch = async () => { sends++; return {}; }; globalThis.fetch = fakeFetch;

@@ -1,5 +1,6 @@
 // DATA-only selection description. No original issuer, launch, consent or auth is fabricated.
 import test from 'node:test';
+import { initialSdkSkip, initialSdkTest } from './helpers/initial-sdk-lane.mjs';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {spawn} from 'node:child_process';
@@ -24,7 +25,7 @@ test('closed supplier description exists without changing the four-argument bind
  assert.equal(hostApi.bindWorkflowGoalSdkHost.length,4);
 });
 for(const [label,sdkRoot,pair] of [['installed','/installed-sdk',true],['legacy',fixed,false],['CT-path-only',fixed,true]])
- test('supplier description refuses '+label+' without invoking public registry methods',()=>{
+ test('supplier description refuses '+label+' without invoking public registry methods',{ skip: label !== 'installed' && initialSdkSkip },()=>{
   const c=carrier(pair),host={};
   assert.equal(hostApi.bindWorkflowGoalSdkHost(host,c.registry,sdkRoot,'1.5.2').available,true);
   assert.deepEqual(hostApi.describeWorkflowGoalInitialSdkSupplier(host),{status:'refused',reason:'INITIAL_ORIGINAL_HOST_UNQUALIFIED',sdkEntry:'refused',importAdmitted:false});
@@ -50,7 +51,7 @@ test('candidate contract is deeply frozen DATA with explicit original-custody pr
  assert.throws(()=>{descriptor.importAdmitted=true;},TypeError);
  assert.throws(()=>{descriptor.requires.push('forged');},TypeError);
 });
-for(const kind of ['helper-drift','sdk-drift','fast','aborted']) test('supplier refuses '+kind+' before channel/SDK effects',async()=>{
+for(const kind of ['helper-drift','sdk-drift','fast','aborted']) test('supplier refuses '+kind+' before channel/SDK effects',{ skip: kind.endsWith('-drift') && initialSdkSkip },async()=>{
  let channelReads=0,checks=0;
  const channel=new Proxy({}, {get(){channelReads++;throw Error('NONSECRET_CHANNEL_MUST_NOT_OPEN');}});
  const controller=new AbortController();if(kind==='aborted')controller.abort();
@@ -66,7 +67,7 @@ for(const kind of ['helper-drift','sdk-drift','fast','aborted']) test('supplier 
   assert.equal(channelReads,0);assert.equal(checks,kind==='fast'||kind==='aborted'?0:1);
  } finally {fs.lstatSync=original;syncBuiltinESMExports();}
 });
-test('pre-gate import audit detects the current CT package before SDK evaluation',async()=>{
+initialSdkTest('pre-gate import audit detects the current CT package before SDK evaluation',async()=>{
  const loader=fileURLToPath(new URL('./helpers/goal-initial-sdk-import-audit.mjs',import.meta.url));
  const sdk=pathToFileURL(join(source.INITIAL_SDK_PACKAGE,'dist/index.js')).href;
  const result=await new Promise((resolve,reject)=>{

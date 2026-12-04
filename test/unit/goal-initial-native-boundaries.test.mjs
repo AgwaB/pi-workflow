@@ -1,12 +1,12 @@
 // All stubs in this file are mechanical fixtures, never original authority.
 import test from 'node:test'; import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { laneSdkPackage, laneSdkUrl, laneFixtureUrl, requireInitialSdkFixture } from './helpers/initial-sdk-lane.mjs';
-const { dispatchReturns } = await import(laneFixtureUrl('dispatchObserver'));
+import { laneSdkUrl, laneFixtureUrl, initialSdkSkip, initialSdkTest } from './helpers/initial-sdk-lane.mjs';
+const { dispatchReturns } = initialSdkSkip ? {} : await import(laneFixtureUrl('dispatchObserver'));
 const { composeInitialSdkNativeAuth } = await import('../../tools/release/goal-initial-sdk-native-composition.mjs');
 const { composeInitialNativeRequestBridge } = await import('../../tools/release/goal-initial-sdk-native-bridge.mjs');
-const { Agent } = await import(laneSdkUrl('node_modules/@earendil-works/pi-agent-core/dist/agent.js'));
-const { createAssistantMessageEventStream } = await import(laneSdkUrl('node_modules/@earendil-works/pi-ai/dist/index.js'));
+const { Agent } = initialSdkSkip ? {} : await import(laneSdkUrl('node_modules/@earendil-works/pi-agent-core/dist/agent.js'));
+const { createAssistantMessageEventStream } = initialSdkSkip ? {} : await import(laneSdkUrl('node_modules/@earendil-works/pi-ai/dist/index.js'));
 const KEY='sk-NONSECRET_EXISTING_CALLBACK';
 function agentFixture() {
  const model={provider:'openai',id:'gpt-4o',api:'openai-responses'}, controller=new AbortController(), native={result:async()=>({stopReason:'stop',usage:{totalTokens:2}})};
@@ -28,7 +28,7 @@ function actualAgentFixture(callbacks={}) {
  return {model,agent,errors:createAssistantMessageEventStream,get signal(){return signal;},get native(){return native;},
   get consumed(){return consumed;},get sends(){return sends;}};
 }
-test('absent-callback helper runs AFTER reserve; options/callbacks/native stream unchanged', async()=>{
+initialSdkTest('absent-callback helper runs AFTER reserve; options/callbacks/native stream unchanged', async()=>{
  const order=[], payload=()=>{}, response=()=>{}, events=()=>{};
  const f=actualAgentFixture({onPayload:payload,onResponse:response,onProviderStreamEvent:events});
  let options;const originalStream=f.agent.streamFunction;
@@ -43,7 +43,7 @@ test('absent-callback helper runs AFTER reserve; options/callbacks/native stream
   assert.deepEqual(order,['reserve']);assert.equal(options.onPayload,payload);assert.equal(options.onResponse,response);assert.equal(options.onProviderStreamEvent,events);
  } finally {boundary.retire();}
 });
-test('unowned existing public auth callback is preserved but explicitly refused before lookup (F1 boundary)',()=>{
+initialSdkTest('unowned existing public auth callback is preserved but explicitly refused before lookup (F1 boundary)',()=>{
  const f=agentFixture();let lookups=0,reservations=0;const callback=()=>{lookups++;return KEY;};f.agent.getApiKey=callback;
  const originalStream=f.agent.streamFunction;
  assert.throws(()=>composeInitialNativeRequestBridge({agent:f.agent,declaredModel:'openai/gpt-4o',exchange(){reservations++;},createAssistantMessageEventStream:f.errors}),/Goal initial SDK request refused/);

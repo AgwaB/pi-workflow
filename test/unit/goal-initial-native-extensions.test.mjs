@@ -7,7 +7,7 @@ import { holdInitialNativeExtensions, assertInitialNativeExtensionsCurrent, proj
 import { runInitialSdkNativeSupplier } from '../../.tmp/unit/goal-initial-sdk-native-supplier.js';
 import { snapshotMemoryHeadlessArguments, assertMemorySdkParsedArguments } from '../../tools/release/goal-sdk-memory-arguments.mjs';
 import { createMemoryHeadlessRuntime } from '../../tools/release/goal-sdk-memory-runtime.mjs';
-import { laneSdkPackage, laneSdkUrl, laneFixtureUrl, requireInitialSdkFixture } from './helpers/initial-sdk-lane.mjs';
+import { laneSdkPackage, laneSdkUrl, laneFixtureUrl, requireInitialSdkFixture, initialSdkTest } from './helpers/initial-sdk-lane.mjs';
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'sx-')));
 function fixture() {
  const dir=mkdtempSync(join(root,'f-')),candidate=join(dir,'candidate.mjs'),budget=join(dir,'budget.mjs');
@@ -83,7 +83,7 @@ test('Fast explicitly refused before SDK/auth effects; no guessed wrapper filter
   assert.throws(()=>projectInitialNativeExtensions(snapshotMemoryHeadlessArguments(argv([f.candidate,f.budget])),{...f.held.snapshot,fast:true}),/Fast is unsupported before SDK\/auth effects/);
  }finally{f.held.close();}
 });
-test('same SDK discoverAndLoadExtensions + unchanged memory factory load sealed NONSECRET tool exactly once; original budget never evaluates',async()=>{
+initialSdkTest('same SDK discoverAndLoadExtensions + unchanged memory factory load sealed NONSECRET tool exactly once; original budget never evaluates',async()=>{
  const dir=mkdtempSync(join(root,'sdk-')),candidate=join(dir,'not-budget-name.mjs'),budget=join(dir,'not-guessed-name.mjs');
  for(const name of ['workspace','agent','discovery'])mkdirSync(join(dir,name),{mode:0o700});
  const tool='nonsecret_sealed_probe';

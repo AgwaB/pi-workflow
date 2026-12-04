@@ -10,7 +10,9 @@ const body = built.slice(built.indexOf("function installationRoot("), built.inde
 const installationRoot = new Function("basename", "dirname", "join", "INITIAL_SDK_PACKAGE", "fail",
   `${body}; return installationRoot;`)(basename, dirname, join, INITIAL_SDK_PACKAGE, (c) => { throw new Error(`GOAL_SDK_OBSERVATION_${c}`); });
 const pi = (root) => join(root, "node_modules", "@earendil-works", "pi-ai");
-test("pinned CT package root is accepted (gt NO_ISSUER stage=sources)", () => {
+import { initialSdkTest } from './helpers/initial-sdk-lane.mjs';
+
+initialSdkTest("pinned CT package root is accepted (gt NO_ISSUER stage=sources)", () => {
   assert.equal(installationRoot(pi(INITIAL_SDK_PACKAGE)), INITIAL_SDK_PACKAGE);
 });
 test("nested pi-coding-agent layout still accepted", () => {

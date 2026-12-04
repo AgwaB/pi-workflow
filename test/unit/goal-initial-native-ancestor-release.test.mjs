@@ -1,6 +1,7 @@
 // T06 negative boundary only. Real local leases/SSH, controlled channel inputs.
 // NOT genuine human consent, original Root private-seal authority, or family support.
 import test from 'node:test';
+import { initialSdkTest } from './helpers/initial-sdk-lane.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, access } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -113,7 +114,7 @@ async function controlledChannel(t, f, suffix) {
   assert.equal(channel.initialSdkPort.sdkEntry, 'refused');
   return { channel, binding, budget, counts: () => ({ auth, current }) };
 }
-for (const mode of ['ancestor-held', 'ancestor-release-failed', 'foreign-root', 'both-released']) test(`T06 child release/lineage JSON grants no initial auth: ${mode}`, async t => {
+for (const mode of ['ancestor-held', 'ancestor-release-failed', 'foreign-root', 'both-released']) initialSdkTest(`T06 child release/lineage JSON grants no initial auth: ${mode}`, async t => {
   const f = await leaseFixture(t); let ancestorObserved = 0, ancestorWait;
   const exercise = async () => {
     const c = await controlledChannel(t, f, 'rpc');
@@ -164,7 +165,7 @@ for (const mode of ['ancestor-held', 'ancestor-release-failed', 'foreign-root', 
   }
 });
 
-test('T06 actual supplier after controlled child release refuses before SDK import/auth', async t => {
+initialSdkTest('T06 actual supplier after controlled child release refuses before SDK import/auth', async t => {
   const f = await leaseFixture(t), c = await controlledChannel(t, f, 'supplier-rpc');
   let sdkImportRequests = 0;
   const hook = registerHooks({ resolve(specifier, context, next) {

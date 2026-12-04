@@ -16,7 +16,7 @@ import { compileScienceRequestPlanV1 } from '../../.tmp/unit/goal-execution-scie
 import { captureGoalExecutionInputs, goalExecutionDockerInputs, goalExecutionCapturedSnapshot } from '../../.tmp/unit/goal-execution-capture.js';
 import { parseGoalExecutionAuthority } from '../../.tmp/unit/goal-execution-policy.js';
 import { goalHash } from '../../.tmp/unit/goal-json.js';
-import { laneSdkPackage, laneSdkUrl, laneFixtureUrl, requireInitialSdkFixture } from './helpers/initial-sdk-lane.mjs';
+import { requireInitialSdkFixture, initialSdkSkip, initialSdkTest } from './helpers/initial-sdk-lane.mjs';
 
 function extract(file, names) {
   const text = readFileSync(new URL(`../../src/${file}`, import.meta.url), 'utf8');
@@ -32,10 +32,12 @@ const { run, planSource, digest, planBinding, budgetCurrent } = bind(goalExecuti
 const runtime = extract('goal-workflow-runtime.ts', ['sealWorkflowGoalRequestPlan']);
 const seal = new Function('compileScienceRequestPlanV1', `${runtime.js}\nreturn sealWorkflowGoalRequestPlan;`)(compileScienceRequestPlanV1);
 
-const CODE = requireInitialSdkFixture('codePythonRuntime');
-const bundle = JSON.parse(readFileSync(`${CODE}/BUNDLE.json`, 'utf8'));
-const PACKET = 'code-07h/inputs/packet-B30.json', packetBytes = readFileSync(`${CODE}/inputs/packet-B30.json`);
-const SHA = bundle.files['inputs/packet-B30.json'];
+const PACKET = 'code-07h/inputs/packet-B30.json';
+const { packetBytes, SHA } = initialSdkSkip ? {} : (() => {
+  const CODE = requireInitialSdkFixture('codePythonRuntime');
+  const bundle = JSON.parse(readFileSync(`${CODE}/BUNDLE.json`, 'utf8'));
+  return { packetBytes: readFileSync(`${CODE}/inputs/packet-B30.json`), SHA: bundle.files['inputs/packet-B30.json'] };
+})();
 // The consented Goal definition's declaration (same shape the /workflow goal author writes).
 const declaration = { mode: 'smoke', approvalId: 'smoke:owner-separate', seed: 1, maxPromptBytes: 1 << 20, repetitions: 1, structures: ['CP'],
   profiles: [{ id: 'luna-low', provider: 'openai-codex', model: 'gpt-6-luna', effort: 'low' }],
@@ -77,7 +79,7 @@ const factorySource = readFileSync(new URL('../../src/goal-execution-native-fact
 const driverText = factorySource.slice(factorySource.indexOf('async driver({ request, capture, grant, signal })'), factorySource.indexOf('void controllerOpening.catch'));
 const binding = (over = {}) => ({ id: 'luna-low', model: { provider: 'openai-codex', id: 'gpt-6-luna' }, options: { reasoning: 'low', maxTokens: 256 }, ...over });
 
-test('EM-F1 plan-declared provider/model/effort must equal the actual binding; maxTokens bounded by the consented per-request cap', () => {
+initialSdkTest('EM-F1 plan-declared provider/model/effort must equal the actual binding; maxTokens bounded by the consented per-request cap', () => {
   const plan = seal(declaration, files, { cap: 2, used: 0, generationsUsed: 0 });
   assert.equal(planBinding(plan, [binding()], 256), 'luna-low');
   assert.throws(() => planBinding(plan, [binding({ model: { provider: 'openai-codex', id: 'gpt-6-expensive' } })], 256), /PAID_PLAN_BINDING_MISMATCH/);
@@ -90,7 +92,7 @@ test('EM-F1 plan-declared provider/model/effort must equal the actual binding; m
   assert.throws(() => planBinding(seal(declaration, files, undefined), [binding()], 256), /PAID_PLAN_REFUSED:budget-unknown/);
 });
 
-test('EM-F2 sealed plan/commitment carry no volatile used count; frame-0 recheck of used+planned+headroom against the limit', async t => {
+initialSdkTest('EM-F2 sealed plan/commitment carry no volatile used count; frame-0 recheck of used+planned+headroom against the limit', async t => {
   const a = seal(declaration, files, { cap: 4, used: 0, generationsUsed: 0 }), b = seal(declaration, files, { cap: 4, used: 1, generationsUsed: 0 });
   assert.equal(a.ok, true); assert.equal(b.ok, true);
   assert.deepEqual(a, b, 'a settled ordinary request between captures must not change the sealed plan');
@@ -112,7 +114,7 @@ test('EM-F3/F8 driver fixes the deadline at entry and refuses plan/binding/budge
   assert.ok(at('paidPlanBudgetCurrent(') < at('ports.wire('));
 });
 
-test('EM-F9 plan provider/model/effort/approvalId text admits only [A-Za-z0-9:._/-] (no consent-line forgery)', () => {
+initialSdkTest('EM-F9 plan provider/model/effort/approvalId text admits only [A-Za-z0-9:._/-] (no consent-line forgery)', () => {
   for (const bad of ['luna\nApproved: yes', 'a b', 'x\u001b[2J', 'm\u2028n'])
     assert.throws(() => parseGoalExecutionAuthority({ ...execution, requestPlan: { ...declaration, profiles: [{ ...declaration.profiles[0], model: bad }] } }, ALLOWED), /model invalid/);
   assert.throws(() => parseGoalExecutionAuthority({ ...execution, requestPlan: { ...declaration, approvalId: 'smoke:x\nOK' } }, ALLOWED), /approvalId invalid/);

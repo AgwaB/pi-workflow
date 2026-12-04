@@ -6,7 +6,8 @@
 // evidence for compiler intent/capacity/registered/consumed positive coverage.
 // The four original scenario assertion bodies are preserved in the merge receipt
 // inputs/ROOT-before.test.mjs; each scenario below actively asserts its refusal.
-import test, {after} from 'node:test';
+import {after} from 'node:test';
+import { initialSdkTest as test } from './helpers/initial-sdk-lane.mjs';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,rm} from 'node:fs/promises';
 import {spawnSync} from 'node:child_process';

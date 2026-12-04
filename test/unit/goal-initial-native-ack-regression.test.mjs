@@ -1,16 +1,16 @@
 // Controlled ledger/Agent mechanics, never original Goal/H1 authority.
-import test from "node:test";
+
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as immediate } from "node:timers/promises";
 import { createGoalRequestBudget } from "../../.tmp/unit/workflow-goal-workspace-tools.js";
-import { laneSdkPackage, laneSdkUrl, laneFixtureUrl, requireInitialSdkFixture } from './helpers/initial-sdk-lane.mjs';
-const { dispatchReturns } = await import(laneFixtureUrl('dispatchObserver'));
+import { laneSdkUrl, laneFixtureUrl, initialSdkSkip, initialSdkTest as test } from './helpers/initial-sdk-lane.mjs';
+const { dispatchReturns } = initialSdkSkip ? {} : await import(laneFixtureUrl('dispatchObserver'));
 const { composeInitialNativeRequestBridge } = await import("../../tools/release/goal-initial-sdk-native-bridge.mjs");
-const { Agent } = await import(laneSdkUrl("node_modules/@earendil-works/pi-agent-core/dist/agent.js"));
-const { createAssistantMessageEventStream } = await import(laneSdkUrl("node_modules/@earendil-works/pi-ai/dist/index.js"));
+const { Agent } = initialSdkSkip ? {} : await import(laneSdkUrl("node_modules/@earendil-works/pi-agent-core/dist/agent.js"));
+const { createAssistantMessageEventStream } = initialSdkSkip ? {} : await import(laneSdkUrl("node_modules/@earendil-works/pi-ai/dist/index.js"));
 function latch() { let resolve; const promise = new Promise(r => resolve = r); return { promise, resolve }; }
 async function ledger() {
  const directory = await mkdtemp(join(tmpdir(), "gna-")), evidenceRoot = join(directory,"evidence"); await mkdir(evidenceRoot);

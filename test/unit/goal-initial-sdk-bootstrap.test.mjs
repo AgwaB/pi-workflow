@@ -38,7 +38,9 @@ test("actual encrypted sessions have distinct peers; a copied peer DTO is not id
     assert.equal(seen.length, 2); assert.notEqual(seen[0], seen[1]); assert.notEqual(seen[0], { ...seen[0] });
   } finally { await a?.close(); await b?.close(); await server.drain(); process.chdir(original); }
 });
-test("sealed Node-only candidate completes same-peer ACK then refuses with SDK evaluations0", async () => {
+import { initialSdkTest } from './helpers/initial-sdk-lane.mjs';
+
+initialSdkTest("sealed Node-only candidate completes same-peer ACK then refuses with SDK evaluations0", async () => {
   const original = process.cwd(), directory = await realpath(await mkdtemp(join(tmpdir(), "gis-"))), stop = new AbortController();
   process.chdir(directory); await mkdir("rpc", { mode: 0o700 });
   let requestPeer, requests = 0, acknowledged = 0;

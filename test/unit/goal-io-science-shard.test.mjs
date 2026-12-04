@@ -9,19 +9,22 @@ import ts from 'typescript';
 import { compileScienceRequestPlanV1 } from '../../.tmp/unit/goal-execution-science-request-plan.js';
 import { compileScienceShardTableV1, verifyScienceShardTable, scienceShardBinding, aggregateScienceShardTableV1 } from '../../.tmp/unit/goal-execution-science-shard-table.js';
 import { parseGoalExecutionAuthority } from '../../.tmp/unit/goal-execution-policy.js';
-import { requireInitialSdkFixture } from './helpers/initial-sdk-lane.mjs';
+import { requireInitialSdkFixture, initialSdkSkip, initialSdkTest } from './helpers/initial-sdk-lane.mjs';
 
-const REPO = requireInitialSdkFixture('analyzeRepo');
-const CODE = `${REPO}/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1/runtime`;
-const RD = `${REPO}/reports/analysis/goal-live-debug-20261115/parallel-bl/research-c3-correction`;
-const bundle = JSON.parse(readFileSync(`${CODE}/BUNDLE.json`, 'utf8'));
-const manifest = JSON.parse(readFileSync(`${RD}/REVISION-MANIFEST.json`, 'utf8'));
-const pins = manifest.files.filter(f => f.path.startsWith('public/'));
-const codeSource = { path: 'code-07h/inputs/packet-B30.json', sha256: bundle.files['inputs/packet-B30.json'], bytes: readFileSync(`${CODE}/inputs/packet-B30.json`) };
-const researchSources = pins.map(p => ({ path: `research-d/${p.path}`, sha256: p.sha256, bytes: readFileSync(`${RD}/revision-d/${p.path}`) }));
-const sources = [codeSource, ...researchSources];
-const tasks = [{ id: 'code-07h', kind: 'code-packet', packetPath: codeSource.path },
-  { id: 'research-d', kind: 'file-bundle', paths: researchSources.map(s => s.path).sort() }];
+const { sources, tasks } = initialSdkSkip ? {} : (() => {
+  const REPO = requireInitialSdkFixture('analyzeRepo');
+  const CODE = `${REPO}/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1/runtime`;
+  const RD = `${REPO}/reports/analysis/goal-live-debug-20261115/parallel-bl/research-c3-correction`;
+  const bundle = JSON.parse(readFileSync(`${CODE}/BUNDLE.json`, 'utf8'));
+  const manifest = JSON.parse(readFileSync(`${RD}/REVISION-MANIFEST.json`, 'utf8'));
+  const pins = manifest.files.filter(f => f.path.startsWith('public/'));
+  const codeSource = { path: 'code-07h/inputs/packet-B30.json', sha256: bundle.files['inputs/packet-B30.json'], bytes: readFileSync(`${CODE}/inputs/packet-B30.json`) };
+  const researchSources = pins.map(p => ({ path: `research-d/${p.path}`, sha256: p.sha256, bytes: readFileSync(`${RD}/revision-d/${p.path}`) }));
+  const sources = [codeSource, ...researchSources];
+  const tasks = [{ id: 'code-07h', kind: 'code-packet', packetPath: codeSource.path },
+    { id: 'research-d', kind: 'file-bundle', paths: researchSources.map(s => s.path).sort() }];
+  return { sources, tasks };
+})();
 const MODELS = [['opus', 'claude-opus-5-5'], ['sonnet', 'claude-sonnet-5-5'], ['haiku', 'claude-haiku-5-5']];
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const profiles = MODELS.flatMap(([short, model]) => EFFORTS.map(e => ({ id: `${short}-${e}`, provider: 'anthropic', model, effort: e })));
@@ -65,7 +68,7 @@ test('IO-2 refusals: per-run ceiling exceeded (no clamp), invalid ids/structures
   assert.equal(verifyScienceShardTable({ ...table, shards }), false);
 });
 
-test('IO-3 shard-bound request plan over real sources: 20 frames, global repetition in trial ids, handoff worst-case fits 524288', () => {
+initialSdkTest('IO-3 shard-bound request plan over real sources: 20 frames, global repetition in trial ids, handoff worst-case fits 524288', () => {
   const index = table.shards.find(s => s.repetition === 2).index;
   const plan = shardPlan(index);
   assert.equal(plan.ok, true, plan.detail);
@@ -84,7 +87,7 @@ test('IO-3 shard-bound request plan over real sources: 20 frames, global repetit
   assert.equal(shardPlan(index, { budget: BUDGET(45) }).code, 'requests-exceed');
 });
 
-test('IO-4 shard binding refusals: smoke, repetitions>1, malformed binding', () => {
+initialSdkTest('IO-4 shard binding refusals: smoke, repetitions>1, malformed binding', () => {
   const b = scienceShardBinding(table, 1);
   assert.equal(shardPlan(1, { repetitions: 3 }).code, 'shard');
   assert.equal(shardPlan(1, { shard: { ...b, tableSha256: 'x' } }).code, 'shard');
@@ -92,7 +95,7 @@ test('IO-4 shard binding refusals: smoke, repetitions>1, malformed binding', () 
   assert.equal(shardPlan(1, { mode: 'smoke', approvalId: 'smoke:x' }).code, 'shard');
 });
 
-test('IO-5 declaration parser: shard accepted only for scientific repetitions=1 with sha-pinned table', () => {
+initialSdkTest('IO-5 declaration parser: shard accepted only for scientific repetitions=1 with sha-pinned table', () => {
   const allowed = sources.map(s => s.path);
   const limits = { jobs: 4, jobTimeoutMs: 600000, memoryMiB: 256, pids: 32, scratchMiB: 16, inputBytes: 1048576, outputBytes: 33554432,
     campaignRequests: 80, outputTokensPerRequest: 65536, campaignConcurrency: 1, trials: 8 };
@@ -144,7 +147,7 @@ const executor = () => { const seen = []; return { seen, async execute(req) {
   return { result: { disposition: 'known', sdk: { message: { content: [{ type: 'text', text: `OUT<${req.id}>` }] } } }, receipt: { id: req.id } };
 } }; };
 
-test('IO-7 paid loop: sealed scientific shard runs all 20 frames; handoffs are trial-scoped; result not a table row by itself', async () => {
+initialSdkTest('IO-7 paid loop: sealed scientific shard runs all 20 frames; handoffs are trial-scoped; result not a table row by itself', async () => {
   const plan = shardPlan(1), k = executor();
   const out = await run({ plan, maximumRequests: 20, bindingId: table.shards[0].profileId, deadline: 1e12, execute: r => k.execute(r), mayStart() {}, progress() {} });
   assert.equal(out.kind, 'known'); assert.equal(out.progress.known, 20); assert.equal(out.includedInResultTable, false);
@@ -160,7 +163,7 @@ test('IO-7 paid loop: sealed scientific shard runs all 20 frames; handoffs are t
   }
 });
 
-test('IO-8 paid loop refusals before any frame: unsharded scientific, repetition drift, forged cross-trial handoff order', async () => {
+initialSdkTest('IO-8 paid loop refusals before any frame: unsharded scientific, repetition drift, forged cross-trial handoff order', async () => {
   const plan = shardPlan(1);
   const { shard, ...unsharded } = plan;
   const drift = { ...plan, frames: plan.frames.map((f, i) => i ? f : { ...f, repetition: 9 }) };

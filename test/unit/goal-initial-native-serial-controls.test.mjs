@@ -1,11 +1,10 @@
 // Fixed bounded-ACK mechanics with actual SDK Agent producers; NOT Goal/H1/Root authority.
-import test from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate as immediate } from "node:timers/promises";
-const { Agent } = await import(laneSdkUrl("node_modules/@earendil-works/pi-agent-core/dist/agent.js"));
-const { createAssistantMessageEventStream } = await import(laneSdkUrl("node_modules/@earendil-works/pi-ai/dist/index.js"));
 import { composeInitialNativeRequestBridge } from "../../tools/release/goal-initial-sdk-native-bridge.mjs";
-import { laneSdkPackage, laneSdkUrl, laneFixtureUrl, requireInitialSdkFixture } from './helpers/initial-sdk-lane.mjs';
+import { laneSdkUrl, initialSdkSkip, initialSdkTest as test } from './helpers/initial-sdk-lane.mjs';
+const { Agent } = initialSdkSkip ? {} : await import(laneSdkUrl("node_modules/@earendil-works/pi-agent-core/dist/agent.js"));
+const { createAssistantMessageEventStream } = initialSdkSkip ? {} : await import(laneSdkUrl("node_modules/@earendil-works/pi-ai/dist/index.js"));
 function latch(){let resolve,reject;const promise=new Promise((r,j)=>{resolve=r;reject=j;});return{promise,resolve,reject};}
 function message(model,stopReason="stop"){return{role:"assistant",content:[],api:model.api,provider:model.provider,model:model.id,stopReason,timestamp:1,usage:{input:1,output:1,cacheRead:0,cacheWrite:0,totalTokens:2,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}}};}
 async function setup({holdNative=false,timeoutMs=1000}={}){

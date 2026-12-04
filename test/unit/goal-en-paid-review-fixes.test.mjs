@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { compileScienceRequestPlanV1 } from '../../.tmp/unit/goal-execution-science-request-plan.js';
-import { laneSdkPackage, laneSdkUrl, laneFixtureUrl, requireInitialSdkFixture } from './helpers/initial-sdk-lane.mjs';
+import { requireInitialSdkFixture, initialSdkSkip, initialSdkTest } from './helpers/initial-sdk-lane.mjs';
 
 function extract(file, names) {
   const text = readFileSync(new URL(`../../src/${file}`, import.meta.url), 'utf8');
@@ -21,8 +21,8 @@ const factory = extract('goal-execution-native-factory.ts', ['fail', 'runWorkflo
 const run = new Function('createHash', `${factory.js}\nreturn runWorkflowGoalPaidFrames;`)(createHash);
 const runtime = extract('goal-workflow-runtime.ts', ['sealWorkflowGoalRequestPlan']);
 const seal = new Function('compileScienceRequestPlanV1', `${runtime.js}\nreturn sealWorkflowGoalRequestPlan;`)(compileScienceRequestPlanV1);
-const PK = readFileSync(join(requireInitialSdkFixture('codePythonRuntime'), 'inputs/packet-B30.json'));
-const pkSha = createHash('sha256').update(PK).digest('hex');
+const PK = initialSdkSkip ? undefined : readFileSync(join(requireInitialSdkFixture('codePythonRuntime'), 'inputs/packet-B30.json'));
+const pkSha = initialSdkSkip ? undefined : createHash('sha256').update(PK).digest('hex');
 const sha = t => createHash('sha256').update(t, 'utf8').digest('hex');
 const prompt = (text, placeholders) => ({ kind: placeholders ? 'handoff-template' : 'single', text, sha256: sha(text), bytes: Buffer.byteLength(text), ...(placeholders ? { placeholders } : {}) });
 const plan = (frames, limits = { maxPromptBytes: 1 << 20 }) => ({ ok: true, label: 'smoke-non-scientific', scientific: false, includedInResultTable: false,
@@ -44,7 +44,7 @@ test('EN-F4 stop before any wire attempt is "stopped" (not UNKNOWN); known-witho
   assert.match(driverText, /frames\.kind === "stopped"/);
 });
 
-test('EN-F5 single-pass handoff fill, sent-prompt sha/bytes recorded, plan limits enforced at runtime, limits sealed in plan', async () => {
+initialSdkTest('EN-F5 single-pass handoff fill, sent-prompt sha/bytes recorded, plan limits enforced at runtime, limits sealed in plan', async () => {
   const sent = [];
   const p = plan([{ role: 'a', prompt: prompt('A') }, { role: 'b', prompt: prompt('B') },
     { role: 'c', prompt: prompt('[{{HANDOFF:a}}|{{HANDOFF:b}}]', ['{{HANDOFF:a}}', '{{HANDOFF:b}}']) }]);
@@ -67,7 +67,7 @@ test('EN-F5 single-pass handoff fill, sent-prompt sha/bytes recorded, plan limit
   else assert.fail(`compile refused: ${compiled.code} ${compiled.detail}`);
 });
 
-test('EN-F7 sealing uses the actual settled generation count (not a constant 0)', () => {
+initialSdkTest('EN-F7 sealing uses the actual settled generation count (not a constant 0)', () => {
   const declared = { approvalId: 'smoke:x', mode: 'smoke', seed: 1, maxPromptBytes: 1 << 20, repetitions: 1, structures: ['CP'],
     profiles: [{ id: 'p', provider: 'openai-codex', model: 'm', effort: 'low' }], tasks: [{ id: 't', kind: 'code-packet', packetPath: 'p.json' }],
     sources: [{ path: 'p.json', sha256: pkSha }], goalHeadroomRequests: 0, generationLimit: 3, plannedGenerations: 1 };

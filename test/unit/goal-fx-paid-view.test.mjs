@@ -2,7 +2,6 @@
 // screen any more; the same qualification refuses drift at driver entry. SOURCE-DERIVED transpile
 // of the private nodes (no export/test hook). Sealed capture/profile are offline
 // stand-ins keyed by an opaque handle; no network/model/credential/Docker.
-import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -11,7 +10,7 @@ import { compileScienceRequestPlanV1 } from '../../.tmp/unit/goal-execution-scie
 import { goalHash, goalWorkflowHash } from '../../.tmp/unit/goal-json.js';
 import { goalRequestCostBoundMicros, GOAL_PROVIDER_FRAMING_TOKEN_ALLOWANCE } from '../../.tmp/unit/goal-cost-bound.js';
 import { isGoalPaidExtensionLaneProfile, goalPaidExtensionLaneProfileHash } from '../../.tmp/unit/goal-execution-extension-paid-lane.js';
-import { laneSdkPackage, laneSdkUrl, laneFixtureUrl, requireInitialSdkFixture } from './helpers/initial-sdk-lane.mjs';
+import { requireInitialSdkFixture, initialSdkSkip, initialSdkTest as test } from './helpers/initial-sdk-lane.mjs';
 
 const root = process.env.FX_ROOT ?? new URL('../../', import.meta.url).pathname;
 const text = readFileSync(`${root}/src/goal-execution-native-factory.ts`, 'utf8');
@@ -32,17 +31,19 @@ try {
 } catch (error) { mod = { missing: String(error) }; }
 const need = () => assert.ok(mod.qualify, `private producer missing: ${mod.missing ?? ''} (found ${[...nodes.map(nameOf)]})`);
 
-const REPO = requireInitialSdkFixture('analyzeRepo');
-const CODE = `${REPO}/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1/runtime`;
-const bundle = JSON.parse(readFileSync(`${CODE}/BUNDLE.json`, 'utf8'));
 const packet = 'code-07h/inputs/packet-B30.json';
-const src = { path: packet, sha256: bundle.files['inputs/packet-B30.json'], bytes: readFileSync(`${CODE}/inputs/packet-B30.json`) };
+const src = initialSdkSkip ? undefined : (() => {
+  const REPO = requireInitialSdkFixture('analyzeRepo');
+  const CODE = `${REPO}/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1/runtime`;
+  const bundle = JSON.parse(readFileSync(`${CODE}/BUNDLE.json`, 'utf8'));
+  return { path: packet, sha256: bundle.files['inputs/packet-B30.json'], bytes: readFileSync(`${CODE}/inputs/packet-B30.json`) };
+})();
 const MAX_PROMPT = 1 << 20;
-const plan = compileScienceRequestPlanV1({ approvalId: 'smoke:owner-separate', mode: 'smoke', seed: 1, maxPromptBytes: MAX_PROMPT,
+const plan = initialSdkSkip ? undefined : compileScienceRequestPlanV1({ approvalId: 'smoke:owner-separate', mode: 'smoke', seed: 1, maxPromptBytes: MAX_PROMPT,
   budget: { requestLimit: 80, generationLimit: 10, requestsUsed: 0, generationsUsed: 0, goalHeadroomRequests: 0, plannedGenerations: 1 },
   profiles: [{ id: 'luna-low', provider: 'openai-codex', model: 'gpt-6-luna', effort: 'low' }], sources: [src],
   tasks: [{ id: 'code-07h', kind: 'code-packet', packetPath: packet }], structures: ['CP'], repetitions: 1 });
-assert.equal(plan.ok, true); assert.equal(plan.frames.length, 2);
+if (!initialSdkSkip) { assert.equal(plan.ok, true); assert.equal(plan.frames.length, 2); }
 
 const H = c => c.repeat(64);
 const profile = () => ({ schema: 'goal-native-sdk-profile-v3', bindings: [{ id: 'luna-low',

@@ -1,32 +1,32 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { compileScienceRequestPlanV1, scienceResultTableCells, SCIENCE_MINIMUM_ALLOCATION } from '../../.tmp/unit/goal-execution-science-request-plan.js';
-import { laneSdkPackage, laneSdkUrl, laneFixtureUrl, requireInitialSdkFixture } from './helpers/initial-sdk-lane.mjs';
+import { requireInitialSdkFixture, initialSdkSkip, initialSdkTest as test } from './helpers/initial-sdk-lane.mjs';
 
-// Frozen, read-only original inputs (no model, network or credentials).
-const REPO = requireInitialSdkFixture('analyzeRepo');
-const CODE = `${REPO}/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1/runtime`;
-const RD = `${REPO}/reports/analysis/goal-live-debug-20261115/parallel-bl/research-c3-correction`;
-const DRAFT = `${REPO}/reports/analysis/goal-live-debug-20261115/parallel-df-science/APPROVAL-DRAFT.json`;
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
-
-const bundle = JSON.parse(readFileSync(`${CODE}/BUNDLE.json`, 'utf8'));
-const manifest = JSON.parse(readFileSync(`${RD}/REVISION-MANIFEST.json`, 'utf8'));
-const publicPins = manifest.files.filter(file => file.path.startsWith('public/'));
-assert.equal(publicPins.length, 18);
-
-// Expected hashes come from independent frozen records, not from the bytes themselves.
-const codeSource = { path: 'code-07h/inputs/packet-B30.json', sha256: bundle.files['inputs/packet-B30.json'], bytes: readFileSync(`${CODE}/inputs/packet-B30.json`) };
-const researchSources = publicPins.map(pin => ({ path: `research-d/${pin.path}`, sha256: pin.sha256, bytes: readFileSync(`${RD}/revision-d/${pin.path}`) }));
-const sources = [codeSource, ...researchSources];
-const tasks = [
-  { id: 'code-07h', kind: 'code-packet', packetPath: codeSource.path },
-  { id: 'research-d', kind: 'file-bundle', paths: researchSources.map(source => source.path).sort() },
-];
-const draft = JSON.parse(readFileSync(DRAFT, 'utf8'));
-const profiles16 = draft.proposal.profiles.map(p => ({ id: p.id, provider: p.provider, model: p.model, effort: p.requestedEffort }));
+// Frozen, read-only original inputs (no model, network or credentials).
+const { codeSource, researchSources, sources, tasks, profiles16 } = initialSdkSkip ? {} : (() => {
+  const REPO = requireInitialSdkFixture('analyzeRepo');
+  const CODE = `${REPO}/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1/runtime`;
+  const RD = `${REPO}/reports/analysis/goal-live-debug-20261115/parallel-bl/research-c3-correction`;
+  const DRAFT = `${REPO}/reports/analysis/goal-live-debug-20261115/parallel-df-science/APPROVAL-DRAFT.json`;
+  const bundle = JSON.parse(readFileSync(`${CODE}/BUNDLE.json`, 'utf8'));
+  const manifest = JSON.parse(readFileSync(`${RD}/REVISION-MANIFEST.json`, 'utf8'));
+  const publicPins = manifest.files.filter(file => file.path.startsWith('public/'));
+  assert.equal(publicPins.length, 18);
+  // Expected hashes come from independent frozen records, not from the bytes themselves.
+  const codeSource = { path: 'code-07h/inputs/packet-B30.json', sha256: bundle.files['inputs/packet-B30.json'], bytes: readFileSync(`${CODE}/inputs/packet-B30.json`) };
+  const researchSources = publicPins.map(pin => ({ path: `research-d/${pin.path}`, sha256: pin.sha256, bytes: readFileSync(`${RD}/revision-d/${pin.path}`) }));
+  const sources = [codeSource, ...researchSources];
+  const tasks = [
+    { id: 'code-07h', kind: 'code-packet', packetPath: codeSource.path },
+    { id: 'research-d', kind: 'file-bundle', paths: researchSources.map(source => source.path).sort() },
+  ];
+  const draft = JSON.parse(readFileSync(DRAFT, 'utf8'));
+  const profiles16 = draft.proposal.profiles.map(p => ({ id: p.id, provider: p.provider, model: p.model, effort: p.requestedEffort }));
+  return { codeSource, researchSources, sources, tasks, profiles16 };
+})();
 const SAME80 = { requestLimit: 80, generationLimit: 10, requestsUsed: 0, generationsUsed: 0, goalHeadroomRequests: 0, plannedGenerations: 1 };
 const base = { approvalId: 'owner-exact-approval-placeholder', mode: 'scientific', tasks, sources, seed: 0x01a1d5f7, maxPromptBytes: 1 << 20, budget: SAME80 };
 

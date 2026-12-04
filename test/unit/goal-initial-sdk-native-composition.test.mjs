@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
-import test from "node:test";
-import { laneSdkPackage, laneSdkUrl, laneFixtureUrl, requireInitialSdkFixture } from './helpers/initial-sdk-lane.mjs';
+import { laneSdkUrl, laneFixtureUrl, initialSdkSkip, initialSdkTest as test } from './helpers/initial-sdk-lane.mjs';
 
 // Register the read-only dispatch-return observer BEFORE loading Agent/loop.
-const { dispatchReturns } = await import(laneFixtureUrl('dispatchObserver'));
-const { actualFixture, deniedTerminal } = await import('./helpers/goal-composition-real-agent.mjs');
-const { Agent } = await import(laneSdkUrl('node_modules/@earendil-works/pi-agent-core/dist/agent.js'));
+const { dispatchReturns } = initialSdkSkip ? {} : await import(laneFixtureUrl('dispatchObserver'));
+const { actualFixture, deniedTerminal } = initialSdkSkip ? {} : await import('./helpers/goal-composition-real-agent.mjs');
+const { Agent } = initialSdkSkip ? {} : await import(laneSdkUrl('node_modules/@earendil-works/pi-agent-core/dist/agent.js'));
 const { composeInitialSdkNativeAuth } = await import('../../tools/release/goal-initial-sdk-native-composition.mjs');
 
 // Real Agent privately issues every conversational frame. Fake native I/O only;

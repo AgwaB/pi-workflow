@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
+import { initialSdkTest } from './helpers/initial-sdk-lane.mjs';
 
 // Static wiring and NEGATIVE private-handle checks only. No original context,
 // UI, SDK registry, approval, credential source or Goal is manufactured here.
@@ -93,7 +94,7 @@ test('successful original four-argument binding cannot be replaced by a registry
   noCalls(calls);
 });
 
-for (const pair of ['none', 'start-only', 'view-only']) test(`legacy ordinary metadata binding survives ${pair} optional operation pair`, () => {
+for (const pair of ['none', 'start-only', 'view-only']) initialSdkTest(`legacy ordinary metadata binding survives ${pair} optional operation pair`, () => {
   const host = {}, { registry, calls } = metadataRegistry({ pair });
   const status = sdkHost.bindWorkflowGoalSdkHost(host, registry, fixedSdkRoot, '1.5.2');
   assert.deepEqual(status, { available: true }, 'optional initial pair must not break ordinary four-method binding');
@@ -102,7 +103,7 @@ for (const pair of ['none', 'start-only', 'view-only']) test(`legacy ordinary me
   noCalls(calls);
 });
 
-for (const asyncCatalog of [false, true]) test(`CT root plus complete public pair is not installed-host qualification (async catalog=${asyncCatalog})`, () => {
+for (const asyncCatalog of [false, true]) initialSdkTest(`CT root plus complete public pair is not installed-host qualification (async catalog=${asyncCatalog})`, () => {
   const host = {}, { registry, calls } = metadataRegistry({ asyncCatalog });
   const status = sdkHost.bindWorkflowGoalSdkHost(host, registry, fixedSdkRoot, '1.5.2');
   assert.deepEqual(status, { available: true }, 'ordinary status is public metadata compatibility, not initial admission');
@@ -133,7 +134,7 @@ test('host adoption source observer exists without adding a registry or authorit
   assert.equal(sourceObserver.assertInitialSdkHostSourceCurrent.length, 2);
 });
 
-test('chosen host SDK source checks current CT19192 and helper4 without importing the SDK', () => {
+initialSdkTest('chosen host SDK source checks current CT19192 and helper4 without importing the SDK', () => {
   assert.equal(sourceObserver.assertInitialSdkHostSourceCurrent(fixedSdkRoot, '1.5.2'), undefined);
   assert.equal(supplier.assertInitialNativeHelperSourceCurrent(), undefined);
 });
@@ -179,7 +180,7 @@ test('host and supplier share one deeply immutable helper pin table and observer
 });
 
 for (const member of ['getAvailable', 'startRequestAuthOperation', 'getRequestAuthOperationView'])
-  test(`post-bind ${member} member drift never invokes a getter or obtains initial availability`, () => {
+  initialSdkTest(`post-bind ${member} member drift never invokes a getter or obtains initial availability`, () => {
     const host = {}, { registry, calls } = metadataRegistry();
     assert.deepEqual(sdkHost.bindWorkflowGoalSdkHost(host, registry, fixedSdkRoot, '1.5.2'), { available: true });
     const original = registry[member]; let reads = 0;

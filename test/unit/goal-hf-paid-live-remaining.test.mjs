@@ -12,7 +12,7 @@ import ts from 'typescript';
 import { compileScienceRequestPlanV1 } from '../../.tmp/unit/goal-execution-science-request-plan.js';
 import { goalHash, goalWorkflowHash } from '../../.tmp/unit/goal-json.js';
 import { isGoalPaidExtensionLaneProfile, goalPaidExtensionLaneProfileHash } from '../../.tmp/unit/goal-execution-extension-paid-lane.js';
-import { laneSdkPackage, laneSdkUrl, laneFixtureUrl, requireInitialSdkFixture } from './helpers/initial-sdk-lane.mjs';
+import { requireInitialSdkFixture, initialSdkSkip, initialSdkTest } from './helpers/initial-sdk-lane.mjs';
 
 const root = process.env.FX_ROOT ?? new URL('../../', import.meta.url).pathname;
 const text = readFileSync(`${root}/src/goal-execution-native-factory.ts`, 'utf8');
@@ -33,17 +33,19 @@ try {
 } catch (error) { mod = { missing: String(error) }; }
 const need = () => assert.ok(mod.qualify, `private producer missing: ${mod.missing ?? ''} (found ${[...nodes.map(nameOf)]})`);
 
-const REPO = requireInitialSdkFixture('analyzeRepo');
-const CODE = `${REPO}/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1/runtime`;
-const bundle = JSON.parse(readFileSync(`${CODE}/BUNDLE.json`, 'utf8'));
 const packet = 'code-07h/inputs/packet-B30.json';
-const src = { path: packet, sha256: bundle.files['inputs/packet-B30.json'], bytes: readFileSync(`${CODE}/inputs/packet-B30.json`) };
+const src = initialSdkSkip ? undefined : (() => {
+  const REPO = requireInitialSdkFixture('analyzeRepo');
+  const CODE = `${REPO}/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1/runtime`;
+  const bundle = JSON.parse(readFileSync(`${CODE}/BUNDLE.json`, 'utf8'));
+  return { path: packet, sha256: bundle.files['inputs/packet-B30.json'], bytes: readFileSync(`${CODE}/inputs/packet-B30.json`) };
+})();
 const MAX_PROMPT = 1 << 20;
-const plan = compileScienceRequestPlanV1({ approvalId: 'smoke:owner-separate', mode: 'smoke', seed: 1, maxPromptBytes: MAX_PROMPT,
+const plan = initialSdkSkip ? undefined : compileScienceRequestPlanV1({ approvalId: 'smoke:owner-separate', mode: 'smoke', seed: 1, maxPromptBytes: MAX_PROMPT,
   budget: { requestLimit: 80, generationLimit: 10, requestsUsed: 0, generationsUsed: 0, goalHeadroomRequests: 0, plannedGenerations: 1 },
   profiles: [{ id: 'luna-low', provider: 'openai-codex', model: 'gpt-6-luna', effort: 'low' }], sources: [src],
   tasks: [{ id: 'code-07h', kind: 'code-packet', packetPath: packet }], structures: ['CP'], repetitions: 1 });
-assert.equal(plan.ok, true); assert.equal(plan.frames.length, 2);
+if (!initialSdkSkip) { assert.equal(plan.ok, true); assert.equal(plan.frames.length, 2); }
 
 const H = c => c.repeat(64);
 const profile = () => ({ schema: 'goal-native-sdk-profile-v3', bindings: [{ id: 'luna-low',
@@ -81,7 +83,7 @@ const LIMITS = { requestCap: 15, campaignRequests: 15 };
 // settledRequestCount() returns once settled (what workflowGoalHostExecutionBudgetSnapshot reports as used).
 function realLedger() { const budget = createGoalRequestBudget(15); assert.equal(budget.ceilingSnapshot().used, 0); return { budget }; }
 
-test('HF-1 orchestration requests consumed before the paid frames are subtracted (live remaining = 11, not 15)', () => {
+initialSdkTest('HF-1 orchestration requests consumed before the paid frames are subtracted (live remaining = 11, not 15)', () => {
   need(); assert.ok(mod.ceiling, 'paidLiveRequestCeiling missing (static seal-time cap still used)');
   const live = mod.ceiling(LIMITS, { cap: 15, used: 4, remaining: 11 });
   assert.deepEqual({ ...live }, { used: 4, remaining: 11, maximumRequests: 11 });
@@ -89,7 +91,7 @@ test('HF-1 orchestration requests consumed before the paid frames are subtracted
   assert.equal(q.caps.remainingGoalRequests, 11);
 });
 
-test('HF-2 qualification refuses a sealed ceiling larger than the live remainder (old static-cap behaviour)', () => {
+initialSdkTest('HF-2 qualification refuses a sealed ceiling larger than the live remainder (old static-cap behaviour)', () => {
   need(); const s = seal();
   assert.throws(() => build(s, { max: 15, remaining: 11 }), /PAID_VIEW_CEILING_EXCEEDS_REMAINING/);
   assert.throws(() => build(s, { max: 15, remaining: null }), /PAID_VIEW_CEILING_EXCEEDS_REMAINING/);

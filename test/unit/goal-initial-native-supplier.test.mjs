@@ -1,4 +1,4 @@
-import test from 'node:test'; import assert from 'node:assert/strict';
+import { initialSdkTest as test } from './helpers/initial-sdk-lane.mjs'; import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, realpath } from 'node:fs/promises'; import { join } from 'node:path'; import { tmpdir } from 'node:os'; import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { openGoalAuthenticatedLocalChannel } from '../../.tmp/unit/goal-authenticated-local-channel.js';

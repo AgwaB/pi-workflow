@@ -3,6 +3,7 @@
 // Initial peers/authority strings below are explicitly synthetic, never issuers.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { initialSdkTest } from './helpers/initial-sdk-lane.mjs';
 import { mkdtemp, mkdir, readFile, readdir, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,7 +16,7 @@ import { INITIAL_SDK_PACKAGE } from '../../.tmp/unit/goal-initial-sdk-source.js'
 const commitment = 'a'.repeat(64), authority = 'NONSECRET_CONTROLLED_PEER_NOT_ROOT';
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 
-test('T05 producer source retains original budget; installed-host prerequisite remains refused', async () => {
+initialSdkTest('T05 producer source retains original budget; installed-host prerequisite remains refused', async () => {
  const source = await readFile(new URL('../../src/goal-workflow-runtime.ts', import.meta.url), 'utf8');
  const native = await readFile(new URL('../../src/goal-execution-native-budget.ts', import.meta.url), 'utf8');
  // SOURCE identity observations only, not a runtime original-Root positive.
