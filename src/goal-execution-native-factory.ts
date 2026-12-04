@@ -38,7 +38,7 @@ import type { GoalExecutionCodeToolsRequestPlanDeclaration } from "./goal-execut
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import type { ScienceCodeToolsPlan, ScienceRequestPlan, ScienceRefusal } from "./goal-execution-science-request-plan.js";
+import { scienceCodeToolsRequestCeiling, type ScienceCodeToolsPlan, type ScienceRequestPlan, type ScienceRefusal } from "./goal-execution-science-request-plan.js";
 import { goalPaidUnknownEvidenceOf, recordGoalPaidUnknownEvidence } from "./goal-paid-unknown-evidence.js";
 import { goalPaidAnswerTextOf, recordGoalPaidAnswerTexts } from "./goal-paid-answer-text.js";
 import { assertWorkflowGoalHostLifetimeCurrent, assertWorkflowGoalHostPostProducerGenerationCurrent,
@@ -332,20 +332,19 @@ function paidSourceControl(entry: PaidGeneration): unknown {
     phase: entry.status?.phase ?? null, outcome: direct ? "known" : result?.kind ?? null, summary: direct ? result : result?.output ?? null,
     ...(entry.lanePublication ? { extensionLane: entry.lanePublication } : {}) });
 }
-/** Root request ledger ceiling for ONE paid composition (owner decision EF):
- * physical sends never exceed 80 per Root, tokens are never refunded after the
- * physical guard, and a lost ACK settles UNKNOWN (never retried/re-reserved). */
+/** Legacy/stock Root request ceiling (owner decision EF). The explicitly sealed code-tools budget
+ * selects its own bounded ceiling. Reservations are not refunded and lost ACKs stay UNKNOWN. */
 const PAID_ROOT_REQUEST_LEDGER = 80;
 /** HF: paid ceiling from the AUTHORITATIVE whole-Goal Root ledger (engine.budget: the same records the
  * http-send and stream-call ceiling counters reserve into, so requests already consumed by orchestration
  * roles are subtracted). Never the static seal-time cap. Exhausted/inconsistent accounting refuses. */
-function paidLiveRequestCeiling(limits: Readonly<{ requestCap: number | undefined; campaignRequests: number }>,
+function paidLiveRequestCeiling(limits: Readonly<{ requestCap: number | undefined; campaignRequests: number; rootLedgerCeiling?: number }>,
   budget: Readonly<{ cap: number; used: number; remaining: number }>): Readonly<{ used: number; remaining: number; maximumRequests: number }> {
-  const { requestCap, campaignRequests } = limits;
+  const { requestCap, campaignRequests, rootLedgerCeiling = PAID_ROOT_REQUEST_LEDGER } = limits;
   if (!budget || !Number.isSafeInteger(requestCap) || budget.cap !== requestCap || !Number.isSafeInteger(budget.used) || budget.used < 0 ||
       budget.used > budget.cap || budget.remaining !== budget.cap - budget.used || !Number.isSafeInteger(campaignRequests))
     fail("PAID_GOAL_REQUEST_ACCOUNTING_UNKNOWN");
-  const maximumRequests = Math.min(requestCap!, campaignRequests, PAID_ROOT_REQUEST_LEDGER, budget.remaining);
+  const maximumRequests = Math.min(requestCap!, campaignRequests, rootLedgerCeiling, budget.remaining);
   if (maximumRequests < 1) fail("PAID_GOAL_REQUESTS_EXHAUSTED");
   return Object.freeze({ used: budget.used, remaining: budget.remaining, maximumRequests });
 }
@@ -659,12 +658,14 @@ function reserveWorkflowGoalPaidNativeFactory(lifetime: PreparedWorkflowGoalHost
   const context = workflowGoalHostExecutionContext(lifetime);
   if ((context.execution as { mode?: unknown }).mode !== undefined || context.execution.paidApproval !== "required" ||
       !context.allowedEffects.includes("request-benchmark")) fail("PAID_ORIGINAL_ADMISSION_REQUIRED");
-  if (context.requestCap === undefined || context.requestCap > PAID_ROOT_REQUEST_LEDGER ||
-      context.execution.limits.campaignRequests > PAID_ROOT_REQUEST_LEDGER) fail("PAID_ROOT_LEDGER_CEILING");
-  // No phase-A observation or Goal work for a real v2 request in this release.
-  // Code-tools v2: only the ONE qualified live binding (parent qualification identity); fixture/other bindings stay refused.
+  if (context.requestCap === undefined) fail("PAID_ROOT_LEDGER_CEILING");
   const codeToolsDecl = context.execution.requestPlan && "kind" in context.execution.requestPlan
     ? context.execution.requestPlan as GoalExecutionCodeToolsRequestPlanDeclaration : undefined;
+  const rootLedgerCeiling = codeToolsDecl?.limits?.toolBudget === 100 ? scienceCodeToolsRequestCeiling(codeToolsDecl.limits) : PAID_ROOT_REQUEST_LEDGER;
+  const requestLimits = { requestCap: context.requestCap, campaignRequests: context.execution.limits.campaignRequests, rootLedgerCeiling };
+  if (requestLimits.requestCap > rootLedgerCeiling ||
+      requestLimits.campaignRequests > rootLedgerCeiling) fail("PAID_ROOT_LEDGER_CEILING");
+  // Code-tools v2: only the ONE qualified live binding (parent qualification identity); fixture/other bindings stay refused.
   if (codeToolsDecl && !isCodeToolsLiveSpec(codeToolsDecl.host)) fail("PAID_CODE_TOOLS_NO_QUALIFIED_INSTALLED_BINDING");
   let release: PaidRelease | undefined, phaseBUsed = false, ports: WorkflowGoalPaidFixedPorts | undefined;
   const generations = new Map<number, PaidGeneration>();
@@ -752,7 +753,7 @@ function reserveWorkflowGoalPaidNativeFactory(lifetime: PreparedWorkflowGoalHost
             goalExecutionCapturedSnapshotHash(snapshot) !== released.snapshotHash) fail("PAID_RELEASE_REQUEST_MISMATCH");
         try { if (assertGoalExecutionDriverGrantCurrent(grant, lifetime, 0, operationId, profileHash, snapshot.snapshotHash) !== "paid") throw new Error("kind"); }
         catch { fail("PAID_RELEASE_REQUIRED"); }
-        const ledger = paidLiveRequestCeiling({ requestCap: context.requestCap, campaignRequests: context.execution.limits.campaignRequests },
+        const ledger = paidLiveRequestCeiling(requestLimits,
           await workflowGoalHostExecutionBudgetSnapshot(lifetime)); live();
         paidRequestsUnchangedSinceView(entry.requestLedger, ledger.used);
         if (ledger.maximumRequests !== maximumRequests) fail("PAID_GOAL_REQUESTS_CONSUMED_AFTER_VIEW");
@@ -929,7 +930,7 @@ function reserveWorkflowGoalPaidNativeFactory(lifetime: PreparedWorkflowGoalHost
           // Profile hash is sealed in the capture the paid release binds; observation is the
           // original read-only SDK host binding (no auth/import/wire; latch unchanged).
           // HF: live whole-Goal remainder (orchestration requests already consumed are subtracted).
-          entry.requestLedger = paidLiveRequestCeiling({ requestCap: context.requestCap, campaignRequests: context.execution.limits.campaignRequests },
+          entry.requestLedger = paidLiveRequestCeiling(requestLimits,
             await workflowGoalHostExecutionBudgetSnapshot(lifetime)); live();
           const maximumRequests = entry.requestLedger.maximumRequests;
           if (nativePlan.modelInputs.some(input => input.maxTokens > context.execution.limits.outputTokensPerRequest)) fail("EXPLICIT_NATIVE_PLAN_LIMIT");

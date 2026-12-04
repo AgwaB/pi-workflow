@@ -107,6 +107,16 @@ test('HF-3 exhausted / inconsistent ledger refuses; ceiling never exceeds cap/ca
   assert.equal(mod.ceiling({ requestCap: 15, campaignRequests: 15 }, { cap: 15, used: 0, remaining: 15 }).maximumRequests, 15);
 });
 
+test('B100 native phase A/B uses the sealed code-tools Root ceiling without extending the legacy ceiling', () => {
+  need();
+  const budget = { cap: 150, used: 4, remaining: 146 }, limits = { requestCap: 150, campaignRequests: 150 };
+  assert.equal(mod.ceiling(limits, budget).maximumRequests, 80);
+  assert.equal(mod.ceiling({ ...limits, rootLedgerCeiling: 150 }, budget).maximumRequests, 146);
+  const body = text.slice(text.indexOf('function reserveWorkflowGoalPaidNativeFactory'));
+  assert.match(body, /codeToolsDecl\?\.limits\?\.toolBudget === 100 \? scienceCodeToolsRequestCeiling\(codeToolsDecl\.limits\) : PAID_ROOT_REQUEST_LEDGER/);
+  assert.equal(body.match(/paidLiveRequestCeiling\(requestLimits,/g)?.length, 2);
+});
+
 test('HF-4 release binds the staged count: any request consumed after staging refuses before reservation', async () => {
   need(); assert.ok(mod.unchanged);
   const { budget } = realLedger();
