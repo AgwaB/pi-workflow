@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { DefaultResourceLoader, ExtensionRunner, SettingsManager } from "@earendil-works/pi-coding-agent";
 import * as host from "../../.tmp/unit/goal-execution-sdk-host.js";
 import * as pe from "../../.tmp/unit/goal-provider-extension.js";
+import { pinClosureTemp } from "./helpers/pin-closure-temp.mjs";
 
 // HX (HW review F1/F2; failing-first = R/parallel-hw-review/repro/hw-selfswap.mjs): exclusive launch requires each explicit
 // extension path STRING to be exactly the canonical pin entry / workflow entry (realpath(p) === p, lstat regular file), with
@@ -27,7 +28,8 @@ const WORKFLOW = join(ROOT, ".tmp", "unit", "extension.js");
   finally { if (prior === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = prior; rmSync(warm, { recursive: true, force: true }); }
 }
 function fixture(t, { deps = false } = {}) {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "hx-"))), prior = process.env.PI_CODING_AGENT_DIR;
+  const dir = deps ? pinClosureTemp("hx-") : realpathSync(mkdtempSync(join(tmpdir(), "hx-")));
+  const prior = process.env.PI_CODING_AGENT_DIR;
   const nm = join(dir, "npm", "node_modules"), pkg = join(nm, "@cortexkit", "pi-anthropic-auth");
   mkdirSync(join(pkg, "dist"), { recursive: true });
   writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "@cortexkit/pi-anthropic-auth", version: "2.6.0", pi: { extensions: ["dist/index.js"] },
@@ -119,5 +121,5 @@ test("HX F2: the pin identity covers its runtime dependency closure (hoisted dep
   writeFileSync(join(nm, "leaf-x", "index.js"), `import "file:///tmp/outside.js";\n`);
   assert.throws(() => pe.computeGoalProviderExtensionPin(API, dir), /non-package import/);
   rmSync(join(nm, "leaf-x"), { recursive: true }); symlinkSync(join(dir, "work"), join(nm, "leaf-x"));
-  assert.throws(() => pe.computeGoalProviderExtensionPin(API, dir), /refused/);
+  assert.throws(() => pe.computeGoalProviderExtensionPin(API, dir), /dependency leaf-x is a symlink/);
 });

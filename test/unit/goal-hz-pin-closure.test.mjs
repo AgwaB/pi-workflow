@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { DefaultResourceLoader, ExtensionRunner, SettingsManager } from "@earendil-works/pi-coding-agent";
 import * as host from "../../.tmp/unit/goal-execution-sdk-host.js";
 import * as pe from "../../.tmp/unit/goal-provider-extension.js";
+import { pinClosureTemp } from "./helpers/pin-closure-temp.mjs";
 
 // HZ (HY review HY-1/HY-2; failing-first = R/parallel-hz/repro/hz-gaps.sh + hw-selfswap.mjs dep-swap): the pin identity
 // hashes EVERY regular file of the pin package and of each resolved closure package (nested node_modules included), the
@@ -28,8 +29,9 @@ const WORKFLOW = join(ROOT, ".tmp", "unit", "extension.js");
 }
 const DEP_ORIG = `exports.tag = "pinned";\n`;
 /** pin -> @cortexkit/anthropic-auth-core (ESM) -> leaf-x (CJS, main lib/main.js requiring ./impl/format), pin -> hz-dep (CJS). */
-function fixture(t) {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), "hz-"))), prior = process.env.PI_CODING_AGENT_DIR;
+function fixture(t, { missingSdkPeer = false } = {}) {
+  const dir = missingSdkPeer ? pinClosureTemp("hz-") : realpathSync(mkdtempSync(join(tmpdir(), "hz-")));
+  const prior = process.env.PI_CODING_AGENT_DIR;
   const nm = join(dir, "npm", "node_modules"), pkg = join(nm, "@cortexkit", "pi-anthropic-auth");
   mkdirSync(join(pkg, "dist"), { recursive: true });
   writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "@cortexkit/pi-anthropic-auth", version: "2.6.0", pi: { extensions: ["dist/index.js"] },
@@ -119,7 +121,7 @@ test("HZ HY-1 G4/G5/G6: lookup mirrors Node (X/node_modules/node_modules skipped
   assert.match(id(dir), /^[0-9a-f]{64}$/);
 });
 test("HZ: an unresolvable non-SDK peer is refused (only host SDK peers are recorded-not-hashed)", (t) => {
-  const { dir, pkg, entry } = fixture(t);
+  const { dir, pkg, entry } = fixture(t, { missingSdkPeer: true });
   writeFileSync(entry, `import "@earendil-works/pi-ai";\nimport "hz-dep";\nexport default function () {}\n`);
   assert.deepEqual(pe.computeGoalProviderExtensionPin(API, dir).dependencies.map((d) => d.split(" ")[0]),
     ["@cortexkit/anthropic-auth-core@2.6.0", "hz-dep@1.0.0", "leaf-x@1.0.0", "peer:@earendil-works/pi-ai"]);
