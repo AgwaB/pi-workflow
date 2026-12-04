@@ -1,8 +1,8 @@
 // Fixed bounded-ACK mechanics with actual SDK Agent producers; NOT Goal/H1/Root authority.
 import assert from "node:assert/strict";
 import { setImmediate as immediate } from "node:timers/promises";
-import { composeInitialNativeRequestBridge } from "../../tools/release/goal-initial-sdk-native-bridge.mjs";
 import { laneSdkUrl, initialSdkSkip, initialSdkTest as test } from './helpers/initial-sdk-lane.mjs';
+const { composeInitialNativeRequestBridge } = initialSdkSkip ? {} : await import("../../tools/release/goal-initial-sdk-native-bridge.mjs");
 const { Agent } = initialSdkSkip ? {} : await import(laneSdkUrl("node_modules/@earendil-works/pi-agent-core/dist/agent.js"));
 const { createAssistantMessageEventStream } = initialSdkSkip ? {} : await import(laneSdkUrl("node_modules/@earendil-works/pi-ai/dist/index.js"));
 function latch(){let resolve,reject;const promise=new Promise((r,j)=>{resolve=r;reject=j;});return{promise,resolve,reject};}

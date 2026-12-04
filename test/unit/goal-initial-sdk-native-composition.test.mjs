@@ -5,7 +5,7 @@ import { laneSdkUrl, laneFixtureUrl, initialSdkSkip, initialSdkTest as test } fr
 const { dispatchReturns } = initialSdkSkip ? {} : await import(laneFixtureUrl('dispatchObserver'));
 const { actualFixture, deniedTerminal } = initialSdkSkip ? {} : await import('./helpers/goal-composition-real-agent.mjs');
 const { Agent } = initialSdkSkip ? {} : await import(laneSdkUrl('node_modules/@earendil-works/pi-agent-core/dist/agent.js'));
-const { composeInitialSdkNativeAuth } = await import('../../tools/release/goal-initial-sdk-native-composition.mjs');
+const { composeInitialSdkNativeAuth } = initialSdkSkip ? {} : await import('../../tools/release/goal-initial-sdk-native-composition.mjs');
 
 // Real Agent privately issues every conversational frame. Fake native I/O only;
 // no source/Goal authority. Legacy assertions and unreachable phases are mapped

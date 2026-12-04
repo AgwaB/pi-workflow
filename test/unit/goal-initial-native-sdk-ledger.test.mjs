@@ -4,9 +4,9 @@ import { mkdir, mkdtemp, readFile, readdir, writeFile, realpath } from 'node:fs/
 import { join } from 'node:path'; import { pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
 import { guardCounts } from './helpers/goal-initial-native-guards.mjs';
-import { composeInitialNativeRequestBridge } from '../../tools/release/goal-initial-sdk-native-bridge.mjs';
 import { createMemoryHeadlessRuntime } from '../../tools/release/goal-sdk-memory-runtime.mjs';
 import { laneSdkPackage, initialSdkSkip, initialSdkTest as test } from './helpers/initial-sdk-lane.mjs';
+const { composeInitialNativeRequestBridge } = initialSdkSkip ? {} : await import('../../tools/release/goal-initial-sdk-native-bridge.mjs');
 const root = initialSdkSkip ? undefined : await realpath(await mkdtemp(join(tmpdir(), 'gin-')));
 const SDK = initialSdkSkip ? undefined : laneSdkPackage();
 const sdk = initialSdkSkip ? undefined : await import(pathToFileURL(join(SDK, 'dist/index.js')));

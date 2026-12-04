@@ -8,7 +8,7 @@ import { setImmediate as immediate } from "node:timers/promises";
 import { createGoalRequestBudget } from "../../.tmp/unit/workflow-goal-workspace-tools.js";
 import { laneSdkUrl, laneFixtureUrl, initialSdkSkip, initialSdkTest as test } from './helpers/initial-sdk-lane.mjs';
 const { dispatchReturns } = initialSdkSkip ? {} : await import(laneFixtureUrl('dispatchObserver'));
-const { composeInitialNativeRequestBridge } = await import("../../tools/release/goal-initial-sdk-native-bridge.mjs");
+const { composeInitialNativeRequestBridge } = initialSdkSkip ? {} : await import("../../tools/release/goal-initial-sdk-native-bridge.mjs");
 const { Agent } = initialSdkSkip ? {} : await import(laneSdkUrl("node_modules/@earendil-works/pi-agent-core/dist/agent.js"));
 const { createAssistantMessageEventStream } = initialSdkSkip ? {} : await import(laneSdkUrl("node_modules/@earendil-works/pi-ai/dist/index.js"));
 function latch() { let resolve; const promise = new Promise(r => resolve = r); return { promise, resolve }; }
