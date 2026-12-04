@@ -94,7 +94,7 @@ export async function runWorkflowGoalCodeToolsOffline(input: OfflineInput) {
   if (files.some(file => !permitted(input.disclose, 'source', file.bytes))) throw new Error('GOAL_CODE_TOOLS_SOURCE_QUARANTINED');
   await live();
   const staged = await materializeCodeToolsInput(input.docker.stateRoot, manifest, plan.task.candidateManifestSha256, files);
-  const broker = await createCodeToolsDockerBroker({ ...input.docker, commandSeconds: codeToolsCommandSeconds(plan.limits), controlTimeoutMs: CODE_TOOLS_CONTROL_MS });
+  const broker = await createCodeToolsDockerBroker({ ...input.docker, toolBudget: plan.limits.toolBudget, commandSeconds: codeToolsCommandSeconds(plan.limits), controlTimeoutMs: CODE_TOOLS_CONTROL_MS });
   await live();
   if (!(await broker.supportCheckCodeTools()).ok) throw new Error('GOAL_CODE_TOOLS_DOCKER_SUPPORT');
   const ledger = await createOfflineCodeToolsSettlement(attemptPath, scope, input.rootBudget);

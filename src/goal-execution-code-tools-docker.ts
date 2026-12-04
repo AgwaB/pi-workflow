@@ -4,7 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { constants, type BigIntStats } from 'node:fs';
 import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, normalize } from 'node:path';
-import { SCIENCE_CODE_TOOLS_SLOTS } from './goal-execution-science-request-plan.js';
+import { SCIENCE_CODE_TOOLS_SLOTS, SCIENCE_CODE_TOOLS_B100_SLOTS } from './goal-execution-science-request-plan.js';
 
 import { CODE_TOOLS_COMMAND_BYTES, CODE_TOOLS_COMMAND_WRAPPER, CODE_TOOLS_IMAGE_ID } from './goal-execution-code-tools-contract.js';
 export { CODE_TOOLS_IMAGE_ID } from './goal-execution-code-tools-contract.js';
@@ -205,6 +205,7 @@ const decodeJSON = (r: DockerResult): unknown => { if (controlOK(r)) try { retur
 const obj = (v: unknown): Record<string, unknown> | undefined => !!v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : undefined;
 
 export interface CodeToolsDockerOptions {
+  readonly toolBudget?: 100;
   readonly dockerPath: string; readonly endpoint: string; readonly stateRoot: string;
   /** Trusted test/host controls: reductions only, never derived from a command or model input. */
   readonly commandSeconds?: number; readonly controlTimeoutMs?: number; readonly spawn?: CodeToolsDockerSpawn;
@@ -248,7 +249,9 @@ function stream(prefix: Buffer, seen: number, limit: number, complete: boolean):
 
 export async function createCodeToolsDockerBroker(options: CodeToolsDockerOptions): Promise<CodeToolsDockerBroker> {
   const { dockerPath, endpoint, stateRoot, commandSeconds = COMMAND_SECONDS, controlTimeoutMs = 30_000, spawn: launch = spawn } = options;
+  const slots = options.toolBudget ?? SCIENCE_CODE_TOOLS_SLOTS;
   if (!safeAbs(dockerPath) || typeof endpoint !== 'string' || !endpoint.startsWith('unix://') || !safeAbs(endpoint.slice(7))
+    || (slots !== SCIENCE_CODE_TOOLS_SLOTS && slots !== SCIENCE_CODE_TOOLS_B100_SLOTS)
     || !Number.isInteger(commandSeconds) || commandSeconds < 1 || commandSeconds > COMMAND_SECONDS
     || !Number.isInteger(controlTimeoutMs) || controlTimeoutMs < 1 || controlTimeoutMs > 60_000) throw new Error('invalid local code-tools Docker configuration');
   await privateRoot(stateRoot);
@@ -275,9 +278,9 @@ export async function createCodeToolsDockerBroker(options: CodeToolsDockerOption
     if (poisoned) throw new Error('code-tools broker stopped: uncertain cleanup');
     if (typeof trialId !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_./#-]{0,223}$/.test(trialId)
       || typeof actor !== 'string' || !/^[a-z][a-z-]{0,31}$/.test(actor) || !Number.isInteger(toolSlots) || toolSlots < 1
-      || toolSlots > SCIENCE_CODE_TOOLS_SLOTS || !checked || manifestSha256 !== checked.sha256) throw new Error('invalid code-tools role binding');
+      || toolSlots > slots || !checked || manifestSha256 !== checked.sha256) throw new Error('invalid code-tools role binding');
     const allocation = allocations.get(trialId) ?? { slots: 0, actors: new Set<string>() };
-    if (allocation.slots + toolSlots > SCIENCE_CODE_TOOLS_SLOTS || allocation.actors.has(actor)) throw new Error('code-tools role allocation already bound or exceeds B30');
+    if (allocation.slots + toolSlots > slots || allocation.actors.has(actor)) throw new Error(`code-tools role allocation already bound or exceeds B${slots}`);
     allocation.slots += toolSlots; allocation.actors.add(actor); allocations.set(trialId, allocation);
     const nonce = randomBytes(16).toString('hex'), name = `pwf-${trialId.slice(0, 40).replace(/[^A-Za-z0-9_.-]/g, '-')}-${actor}-${nonce}`;
     const label = { [LABEL.trial]: trialId, [LABEL.actor]: actor, [LABEL.nonce]: nonce };

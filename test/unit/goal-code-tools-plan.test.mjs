@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { compileScienceRequestPlanV1, compileScienceCodeToolsPlanV2, scienceCodeToolsRoles } from '../../.tmp/unit/goal-execution-science-request-plan.js';
+import { compileScienceRequestPlanV1, compileScienceCodeToolsPlanV2, scienceCodeToolsRoles, SCIENCE_CODE_TOOLS_INLINE_RESULT_BYTES,
+  SCIENCE_CODE_TOOLS_B100_CONTEXT_BYTES, SCIENCE_CODE_TOOLS_B100_JOB_MS } from '../../.tmp/unit/goal-execution-science-request-plan.js';
 import { compileScienceShardTableV1, verifyScienceShardTable, compileScienceCodeToolsShardTableV2, compileScienceCodeToolsShardPlanV2,
   verifyScienceCodeToolsShardTableV2 } from '../../.tmp/unit/goal-execution-science-shard-table.js';
 import { parseGoalExecutionAuthority } from '../../.tmp/unit/goal-execution-policy.js';
@@ -139,6 +140,25 @@ test('policy parses only explicit v2 declarations and rejects legacy or host aut
   }
   assert.throws(() => parseGoalExecutionAuthority({ ...auth, mode: 'offline-only', requestPlan }, allowed), /offline-only/);
   assert.equal(Object.hasOwn(parseGoalExecutionAuthority(auth, allowed), 'requestPlan'), false);
+});
+
+test('B100 requires an explicit budget, inline wire reserve, a 1M total window and live Root headroom', () => {
+  const b100 = { ...limits, toolBudget: 100, maxContextBytes: SCIENCE_CODE_TOOLS_B100_CONTEXT_BYTES,
+    maxToolResultBytes: SCIENCE_CODE_TOOLS_INLINE_RESULT_BYTES, maxContextTokens: 936_000, maxOutputTokens: 64_000 };
+  const compile = (l, b = { ...budget, requestLimit: 150 }) => compileScienceCodeToolsPlanV2({ ...base, structure: 'S0', limits: l, budget: b });
+  const plan = compile(b100);
+  assert.equal(plan.ok, true, plan.detail);
+  assert.equal(plan.totals.maxModelTurns, 101);
+  assert.equal(compile({ ...b100, toolBudget: 99 }).code, 'protocol');
+  assert.equal(compile({ ...b100, maxContextTokens: 936_001 }).code, 'protocol');
+  assert.equal(compile({ ...b100, maxContextBytes: 6 * 1024 * 1024 }).code, 'context-too-large');
+  assert.equal(compile(b100, { ...budget, requestLimit: 150, requestsUsed: 34 }).code, 'requests-exceed');
+  const { sources: _sources, budget: _budget, ...decl } = base;
+  const requestPlan = { ...decl, structure: 'S0', limits: b100, goalHeadroomRequests: 16, generationLimit: 1, plannedGenerations: 1 };
+  const execution = { ...auth, limits: { ...auth.limits, jobTimeoutMs: SCIENCE_CODE_TOOLS_B100_JOB_MS }, requestPlan };
+  assert.equal(parseGoalExecutionAuthority(execution, allowed).limits.jobTimeoutMs, SCIENCE_CODE_TOOLS_B100_JOB_MS);
+  assert.throws(() => parseGoalExecutionAuthority({ ...execution, limits: { ...execution.limits, jobTimeoutMs: SCIENCE_CODE_TOOLS_B100_JOB_MS + 1 } }, allowed), /jobTimeoutMs/);
+  assert.throws(() => parseGoalExecutionAuthority({ ...execution, requestPlan: { ...requestPlan, limits } }, allowed), /jobTimeoutMs/);
 });
 
 test('v1 research declaration, frame bytes and whole-plan/table hashes match HEAD 3fa5861', () => {

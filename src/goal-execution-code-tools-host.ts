@@ -1,10 +1,10 @@
 // Read-only v2 host qualification. Neither reviewed data nor a capture can dispatch a request.
-import { CODE_TOOLS_IMAGE_ID, parseGoalCodeToolsHostSpec } from './goal-execution-code-tools-contract.js';
+import { CODE_TOOLS_B30_STORE_BYTES, CODE_TOOLS_IMAGE_ID, parseGoalCodeToolsHostSpec } from './goal-execution-code-tools-contract.js';
 import { codeToolsInputManifestSha256, type CodeToolsInputManifest } from './goal-execution-code-tools-docker.js';
 import { goalExecutionCapturedSnapshot, goalExecutionDockerInputs, type CapturedExecutionInputs } from './goal-execution-capture.js';
 import type { GoalExecutionAuthority, GoalExecutionCodeToolsRequestPlanDeclaration } from './goal-execution-policy.js';
 import type { GoalCampaignNativePlanData } from './goal-execution-native-options.js';
-import { SCIENCE_CODE_TOOLS_REQUEST_CEILING, compileScienceCodeToolsPlanV2, scienceCodeToolsRoles, type ScienceCodeToolsPlan, type ScienceRefusal } from './goal-execution-science-request-plan.js';
+import { compileScienceCodeToolsPlanV2, scienceCodeToolsRequestCeiling, scienceCodeToolsRoles, scienceCodeToolsSlots, type ScienceCodeToolsPlan, type ScienceRefusal } from './goal-execution-science-request-plan.js';
 import { goalHash, goalJson } from './goal-json.js';
 
 /** Profile identity for the one exact fixture wire, never a native profile hash. */
@@ -38,7 +38,8 @@ export function qualifyCodeToolsDefinition(authority: GoalExecutionAuthority, pl
   const decl = authority.requestPlan;
   if (!decl || !('kind' in decl) || !decl.host || !decl.shard || !plan.shard || authority.mode !== undefined || authority.outputPaths
     || authority.imageId !== CODE_TOOLS_IMAGE_ID || requestCap === undefined || requestCap !== plan.budgetCheck.limit
-    || requestCap > SCIENCE_CODE_TOOLS_REQUEST_CEILING || authority.limits.campaignRequests !== requestCap
+    || requestCap > scienceCodeToolsRequestCeiling(plan.limits) || authority.limits.campaignRequests !== requestCap
+    || (plan.limits.toolBudget !== 100 && decl.host.retention.maxBytes > CODE_TOOLS_B30_STORE_BYTES)
     || authority.limits.trials !== 1 || authority.limits.jobs !== 1 || authority.limits.campaignConcurrency !== 1
     || authority.limits.memoryMiB !== 512 || authority.limits.pids !== 128 || authority.limits.scratchMiB !== 64
     || plan.limits.maxOutputTokens !== authority.limits.outputTokensPerRequest || decl.goalHeadroomRequests !== plan.budgetCheck.headroom
@@ -74,11 +75,11 @@ export function qualifyCodeToolsNativePlan(nativePlan: GoalCampaignNativePlanDat
 }
 
 export function codeToolsPlanBudgetCurrent(plan: ScienceCodeToolsPlan, used: number, limit: number): void {
-  const roles = scienceCodeToolsRoles(plan.structure);
+  const roles = scienceCodeToolsRoles(plan.structure, plan.limits);
   const { roleFrames, toolSlots, maxModelTurns, requests } = plan.totals, check = plan.budgetCheck;
-  if (roleFrames !== roles.length || roleFrames !== plan.frames.length || toolSlots !== 30 || maxModelTurns !== 30 + roleFrames
+  if (roleFrames !== roles.length || roleFrames !== plan.frames.length || toolSlots !== scienceCodeToolsSlots(plan.limits) || maxModelTurns !== toolSlots + roleFrames
     || requests !== maxModelTurns || check.planned !== maxModelTurns || limit !== check.limit
-    || ![used, limit, check.headroom].every(n => Number.isSafeInteger(n) && n >= 0) || limit > SCIENCE_CODE_TOOLS_REQUEST_CEILING
+    || ![used, limit, check.headroom].every(n => Number.isSafeInteger(n) && n >= 0) || limit > scienceCodeToolsRequestCeiling(plan.limits)
     || used + maxModelTurns + check.headroom > limit
     || roles.some((r, i) => { const f = plan.frames[i]!; return f.index !== i || f.role !== r.role || f.toolSlots !== r.toolSlots
       || f.maxModelTurns !== r.maxModelTurns || goalJson(f.handoffsFrom) !== goalJson(r.handoffsFrom) || goalJson(f.limits) !== goalJson(plan.limits); }))

@@ -2,13 +2,14 @@ import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, opendirSync, readSync,
   realpathSync, renameSync, writeFileSync, type BigIntStats } from 'node:fs';
 import { dirname, isAbsolute, join, normalize } from 'node:path';
-import { SCIENCE_CODE_TOOLS_CONTEXT_BYTES, SCIENCE_CODE_TOOLS_RETENTION_RULE, isScienceCodeToolsProtocol, isScienceShardBinding, scienceCodeToolsRoles,
+import { CODE_TOOLS_B30_STORE_BYTES, CODE_TOOLS_B100_STORE_BYTES } from './goal-execution-code-tools-contract.js';
+import { SCIENCE_CODE_TOOLS_B100_CONTEXT_BYTES, SCIENCE_CODE_TOOLS_RETENTION_RULE, isScienceCodeToolsProtocol, isScienceShardBinding, scienceCodeToolsRoles, scienceCodeToolsSlots,
   type ScienceCodeToolsLimits, type ScienceCodeToolsPlan, type ScienceShardBinding } from './goal-execution-science-request-plan.js';
 
 export const GOAL_PAID_TOOL_RETENTION = SCIENCE_CODE_TOOLS_RETENTION_RULE;
-const KiB = 1024, MAX_DISK = 256 * KiB * KiB, META = 32 * KiB, MAX_BLOB = SCIENCE_CODE_TOOLS_CONTEXT_BYTES;
-const MAX_EVENTS = 132; // B30 + up to four final model turns: 68 model, 60 tool, 4 cleanup events.
-const MAX_FILES = MAX_EVENTS * 5 + 4;
+const KiB = 1024, META = 32 * KiB;
+// Two model events per command or final answer; two tool events per command; one cleanup per role.
+const maxEvents = (scope: GoalPaidToolScope) => 4 * scienceCodeToolsSlots(scope.limits) + 3 * scope.frames.length;
 const HEADER = 'header.json', SEAL = 'seal.json', TEMP = '.pending';
 const HEX = /^[0-9a-f]{64}$/;
 export const goalPaidToolSha256 = (v: Uint8Array | string): string => createHash('sha256').update(v).digest('hex');
@@ -22,6 +23,8 @@ export interface GoalPaidToolCustody {
   readonly imageSha256: string; readonly toolSchemaSha256: string; readonly contextFormatSha256: string;
   readonly retention: GoalPaidToolRetention;
 }
+export const goalPaidToolMaxTurns = (scope: GoalPaidToolScope) => scienceCodeToolsSlots(scope.limits) + scope.frames.length;
+
 /** Derived from a verified v2 plan and independent host custody, not from answer/tool bytes or the stored header. */
 export interface GoalPaidToolScope extends GoalPaidToolCustody {
   readonly shard: ScienceShardBinding; readonly planSha256: string; readonly trialId: string;
@@ -31,7 +34,7 @@ export interface GoalPaidToolScope extends GoalPaidToolCustody {
 }
 export function goalPaidToolScope(plan: ScienceCodeToolsPlan, custody: GoalPaidToolCustody): GoalPaidToolScope {
   check(plan.schema === 'science-request-plan-v2' && isScienceCodeToolsProtocol(plan) && isScienceShardBinding(plan.shard));
-  const frames = scienceCodeToolsRoles(plan.structure).map(({ role, toolSlots, handoffsFrom }) => ({ role, toolSlots, handoffsFrom }));
+  const frames = scienceCodeToolsRoles(plan.structure, plan.limits).map(({ role, toolSlots, handoffsFrom }) => ({ role, toolSlots, handoffsFrom }));
   check(plan.finalRole === frames.at(-1)?.role && plan.frames.length === frames.length && frames.every((f, i) => {
     const p = plan.frames[i]!;
     return p.index === i && p.role === f.role && p.toolSlots === f.toolSlots && p.maxModelTurns === f.toolSlots + 1
@@ -81,7 +84,7 @@ export function goalPaidToolBlob(bytes: Uint8Array): GoalPaidToolBlobInput {
 }
 /** Only model-intent context may use the expanded bound; event validation also applies the sealed plan's cap. */
 export function goalPaidToolContextBlob(bytes: Uint8Array): GoalPaidToolBlobInput {
-  return makeBlob(bytes, MAX_BLOB);
+  return makeBlob(bytes, SCIENCE_CODE_TOOLS_B100_CONTEXT_BYTES);
 }
 function makeBlob(bytes: Uint8Array, cap: number): GoalPaidToolBlobInput {
   check(bytes instanceof Uint8Array && bytes.byteLength <= cap, 'cap');
@@ -167,15 +170,16 @@ function validateScope(v: GoalPaidToolScope): void {
   check(isScienceShardBinding(v.shard) && v.trialId.endsWith(`#r${v.shard.repetition}`));
   fields(v.retention, 'schema policySha256 expiresAtMs maxStoreBytes');
   check(v.retention.schema === GOAL_PAID_TOOL_RETENTION && hex(v.retention.policySha256)
-    && num(v.retention.expiresAtMs, Number.MAX_SAFE_INTEGER, 1) && num(v.retention.maxStoreBytes, MAX_DISK, 2 * META));
+    && num(v.retention.expiresAtMs, Number.MAX_SAFE_INTEGER, 1)
+    && num(v.retention.maxStoreBytes, v.limits?.toolBudget === 100 ? CODE_TOOLS_B100_STORE_BYTES : CODE_TOOLS_B30_STORE_BYTES, 2 * META));
   check(isScienceCodeToolsProtocol({ kind: 'code-tools-v1', resultRule: 'code-tools-trial-terminal-v1', retentionRule: GOAL_PAID_TOOL_RETENTION, limits: v.limits }));
   check(Array.isArray(v.frames) && v.frames.length >= 1 && v.frames.length <= 4);
   for (const f of v.frames) fields(f, 'role toolSlots handoffsFrom');
-  check((['S0', 'M0', 'FR', 'CP'] as const).some(structure => json(scienceCodeToolsRoles(structure)
+  check((['S0', 'M0', 'FR', 'CP'] as const).some(structure => json(scienceCodeToolsRoles(structure, v.limits)
     .map(({ role, toolSlots, handoffsFrom }) => ({ role, toolSlots, handoffsFrom }))) === json(v.frames)));
 }
 export function goalPaidToolRequestId(scope: GoalPaidToolScope, frame: number, turn: number): string {
-  check(num(frame, 3) && num(turn, 30));
+  check(num(frame, 3) && scope.frames[frame] && num(turn, scope.frames[frame].toolSlots));
   return `goal-code-${hashJson(scope)}-f${frame}-t${turn}`;
 }
 
@@ -196,8 +200,8 @@ const POS = 'frame role turn requestId', SLOT = `${POS} slot callId`;
 function refs(e: GoalPaidToolEvent, l: ScienceCodeToolsLimits): GoalPaidToolBlob[] {
   const list: GoalPaidToolBlob[] = [];
   check(e && num(e.frame, 3) && role(e.role));
-  if (e.kind !== 'role-cleanup') check(num(e.turn, 30) && id(e.requestId));
-  if (e.kind === 'tool-intent' || e.kind === 'tool-end') check(num(e.slot, 29) && callId(e.callId));
+  if (e.kind !== 'role-cleanup') check(num(e.turn, scienceCodeToolsSlots(l)) && id(e.requestId));
+  if (e.kind === 'tool-intent' || e.kind === 'tool-end') check(num(e.slot, scienceCodeToolsSlots(l) - 1) && callId(e.callId));
   switch (e.kind) {
     case 'model-intent':
       fields(e, `kind ${POS} context toolsEnabled`);
@@ -447,7 +451,8 @@ class Custody {
     fsyncSync(this.fd);
     check(this.read(name, bytes.length).equals(bytes), 'integrity');
   }
-  inventory(budget: number): Map<string, number> {
+  inventory(scope: GoalPaidToolScope): Map<string, number> {
+    const budget = scope.retention.maxStoreBytes, maxFiles = maxEvents(scope) * 5 + 4;
     this.current();
     const dir = opendirSync(this.path);
     const files = new Map<string, number>();
@@ -455,8 +460,8 @@ class Custody {
     try {
       for (let entry = dir.readSync(); entry; entry = dir.readSync()) {
         const { name } = entry;
-        check(files.size < MAX_FILES, 'cap');
-        const bytes = name === TEMP || /^blob-[a-f0-9]{64}\.bin$/.test(name) ? MAX_BLOB
+        check(files.size < maxFiles, 'cap');
+        const bytes = name === TEMP || /^blob-[a-f0-9]{64}\.bin$/.test(name) ? Math.max(scope.limits.maxContextBytes, 512 * KiB)
           : name === HEADER || name === SEAL || /^event-\d{3}\.json$/.test(name) ? META : 0;
         check(bytes, 'integrity');
         const size = Number(this.stat(name, bytes).size);
@@ -487,7 +492,7 @@ function verifyContent(event: GoalPaidToolEvent, read: (ref: GoalPaidToolBlob) =
   }
 }
 function scan(root: Custody, scope: GoalPaidToolScope, expectedSeal?: string, cleanPrefix = false): GoalPaidToolVerification {
-  const files = root.inventory(scope.retention.maxStoreBytes), trace = new Trace(scope);
+  const files = root.inventory(scope), trace = new Trace(scope);
   const pending = (headSha256: string | null, eventCount: number): GoalPaidToolVerification => {
     check(!expectedSeal, 'pointer');
     return { kind: 'pending', pendingEffect: trace.pendingEffect, eventCount, headSha256 };
@@ -503,7 +508,7 @@ function scan(root: Custody, scope: GoalPaidToolScope, expectedSeal?: string, cl
   const events: GoalPaidToolEvent[] = [];
   const known = new Map<string, number>();
   for (let seq = 0; files.delete(names.event(seq)); seq++) {
-    check(seq < MAX_EVENTS, 'cap');
+    check(seq < maxEvents(scope), 'cap');
     const entry = parse<Entry>(root.read(names.event(seq), META));
     fields(entry, 'seq prevSha256 event sha256');
     check(entry.seq === seq && entry.prevSha256 === head && entry.sha256 === hashJson({ seq, prevSha256: head, event: entry.event }), 'integrity');
@@ -582,7 +587,7 @@ export function createGoalPaidToolEvidence(path: string, expected: GoalPaidToolS
     return Object.freeze({
       append(event: GoalPaidToolEvent, blobs: readonly GoalPaidToolBlobInput[] = []) {
         try {
-          check(!closed && !poisoned && !sealed && seq < MAX_EVENTS, 'state');
+          check(!closed && !poisoned && !sealed && seq < maxEvents(scope), 'state');
           const clean = snapshot(event), references = refs(clean, scope.limits), supplied = new Map<string, Buffer>();
           check(Array.isArray(blobs) && blobs.length <= references.length);
           for (const { ref, data } of blobs) {

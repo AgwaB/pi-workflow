@@ -1,7 +1,7 @@
 // V2-only host descriptor and conservative, offline price envelope. Not a grant.
 import { createHash } from 'node:crypto';
 import { CODE_TOOLS_SIGN_IN, CODE_TOOLS_QUALIFICATION_PINS, isCodeToolsAnthropicModel, type CodeToolsAnthropicModel } from './goal-code-tools-qualification-pins.js';
-import { SCIENCE_CODE_TOOLS_INLINE_RESULT_BYTES, scienceCodeToolsRoles, type ScienceCodeToolsProtocol, type ScienceStructure } from './goal-execution-science-request-plan.js';
+import { SCIENCE_CODE_TOOLS_INLINE_RESULT_BYTES, scienceCodeToolsSlots, scienceCodeToolsRoles, type ScienceCodeToolsProtocol, type ScienceStructure } from './goal-execution-science-request-plan.js';
 
 export const codeToolsSha256 = (v: Uint8Array | string): string => createHash('sha256').update(v).digest('hex');
 export const CODE_TOOLS_IMAGE_ID = 'sha256:81c0aac584c3e136c75a8da272f5d08e45e1f2ae00701fbce768f490dd22164b' as const;
@@ -22,6 +22,8 @@ export const codeToolsInline = (limits: { maxToolResultBytes: number }) => limit
 export const codeToolsSlotMs = (limits: { maxToolResultBytes: number }) => codeToolsInline(limits) ? CODE_TOOLS_SLOT_MS : 25_000;
 export const codeToolsCommandSeconds = (limits: { maxToolResultBytes: number }) => codeToolsInline(limits) ? CODE_TOOLS_COMMAND_SECONDS : 20;
 export const CODE_TOOLS_CONTROL_MS = 2_000;
+export const CODE_TOOLS_B30_STORE_BYTES = 256 * 1024 ** 2;
+export const CODE_TOOLS_B100_STORE_BYTES = 2 * 1024 ** 3;
 const keys = (v: unknown, fields: string[]): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
   && Object.keys(v).length === fields.length && fields.every(k => Object.hasOwn(v, k));
 const bounded = (v: unknown, min: number, max: number): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= min && v <= max;
@@ -76,7 +78,7 @@ export function parseGoalCodeToolsHostSpec(v: unknown): GoalCodeToolsHostSpec {
     || typeof v.manifestPath !== 'string' || typeof v.candidateRoot !== 'string' || v.manifestPath === v.candidateRoot
     || v.manifestPath.startsWith(`${v.candidateRoot}/`)
     || !keys(v.retention, ['scope', 'retainDays', 'maxBytes']) || v.retention.scope !== 'run-private'
-    || !bounded(v.retention.retainDays, 1, 365) || !bounded(v.retention.maxBytes, 1, 256 * 1024 * 1024)
+    || !bounded(v.retention.retainDays, 1, 365) || !bounded(v.retention.maxBytes, 1, CODE_TOOLS_B100_STORE_BYTES)
     || !keys(v.price, ['inputNanoUsd', 'outputNanoUsd', 'goalWorkWorstMicros'])
     || !bounded(v.price.inputNanoUsd, 1, 1_000_000) || !bounded(v.price.outputNanoUsd, 1, 1_000_000)
     || !bounded(v.price.goalWorkWorstMicros, 1, 1_000_000_000)) throw new Error('GOAL_CODE_TOOLS_HOST_SPEC');
@@ -84,17 +86,17 @@ export function parseGoalCodeToolsHostSpec(v: unknown): GoalCodeToolsHostSpec {
     ...(live ? { qualification: Object.freeze({ ...(v.qualification as object) }) } : {}) }) as unknown as GoalCodeToolsHostSpec;
 }
 
-export function codeToolsPrice(protocol: ScienceCodeToolsProtocol, structure: ScienceStructure, spec: GoalCodeToolsHostSpec) {
+export function codeToolsPrice(protocol: Pick<ScienceCodeToolsProtocol, 'limits'>, structure: ScienceStructure, spec: GoalCodeToolsHostSpec) {
   const { maxContextTokens, maxOutputTokens } = protocol.limits;
   const { inputNanoUsd, outputNanoUsd, goalWorkWorstMicros } = spec.price;
   const turnWorstMicros = Math.ceil((maxContextTokens * inputNanoUsd + maxOutputTokens * outputNanoUsd) / 1000);
-  const trialWorstMicros = scienceCodeToolsRoles(structure).reduce((n, role) => n + role.maxModelTurns, 0) * turnWorstMicros;
+  const trialWorstMicros = scienceCodeToolsRoles(structure, protocol.limits).reduce((n, role) => n + role.maxModelTurns, 0) * turnWorstMicros;
   return Object.freeze({ ...spec.price, turnWorstMicros, trialWorstMicros, runWorstMicros: trialWorstMicros + goalWorkWorstMicros });
 }
 
 export function codeToolsConsentLines(plan: ScienceCodeToolsProtocol & { structure: ScienceStructure }, spec?: GoalCodeToolsHostSpec): string[] {
-  const roles = scienceCodeToolsRoles(plan.structure), l = plan.limits;
-  const lines = [`B30: 30 tool slots per trial, at most ${roles.reduce((n, r) => n + r.maxModelTurns, 0)} model turns. No slot transfer.`,
+  const l = plan.limits, slots = scienceCodeToolsSlots(l), roles = scienceCodeToolsRoles(plan.structure, l);
+  const lines = [`B${slots}: ${slots} tool slots per trial, at most ${roles.reduce((n, r) => n + r.maxModelTurns, 0)} model turns. No slot transfer.`,
     `Roles (tool slots / model turns): ${roles.map(r => `${r.role} ${r.toolSlots}/${r.maxModelTurns}`).join(', ')}.`,
     `Only sandbox_exec(command), one call per turn; each role has a separate local Docker container. No network, /src read-only, /tmp 64 MiB, 1 CPU, 512 MiB, 128 PIDs, UID 65534.`,
     `Per model turn: ${(spec ? codeToolsTurnMs(spec) : CODE_TOOLS_TURN_MS) / 1000}s; per tool slot: ${codeToolsSlotMs(l) / 1000}s plus owned cleanup (${codeToolsCommandSeconds(l)}s command). Context ≤${l.maxContextBytes} bytes / ${l.maxContextTokens} input tokens (includes framing reserve); output ≤${l.maxOutputTokens} tokens.`,

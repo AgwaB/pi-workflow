@@ -3,7 +3,7 @@ import { parseGoalCodeToolsHostSpec, type GoalCodeToolsHostSpec } from "./goal-e
 import { goalWorkspacePathCheck } from "./goal-workspace.js";
 import { isScienceCodeToolsApproval, isScienceCodeToolsProfile, isScienceCodeToolsProtocol, isScienceCodeToolsStructure,
   isScienceCodeToolsTask, isScienceShardBinding, scienceCodeToolsContextFits, scienceCodeToolsRoles,
-  type ScienceCodeToolsCompileInput } from "./goal-execution-science-request-plan.js";
+  SCIENCE_CODE_TOOLS_B100_JOB_MS, type ScienceCodeToolsCompileInput } from "./goal-execution-science-request-plan.js";
 
 /** Authored ceilings for restricted execution. Paid requests are covered by the Goal consent only within
  * this envelope; the field `paidApproval: "required"` is kept for saved-definition compatibility. */
@@ -157,11 +157,14 @@ export function parseGoalExecutionAuthority(value: unknown, allowedPaths: readon
     if (new Set(folded).size !== folded.length || folded.some(path => folded.some(other => path !== other && path.startsWith(`${other}/`))))
       throw new Error("Goal execution duplicate or colliding output paths");
   }
+  const requestPlan = hasPlan ? parseRequestPlanDeclaration(data.requestPlan, allowedPaths) : undefined;
+  const b100 = requestPlan && 'kind' in requestPlan && requestPlan.limits.toolBudget === 100;
   const limits = record(data.limits, Object.keys(LIMITS), "Goal execution limits");
   for (const [key, bounds] of Object.entries(LIMITS)) {
     const number = limits[key];
-    if (typeof number !== "number" || !Number.isSafeInteger(number) || number < bounds[0] || number > bounds[1])
-      throw new Error(`Goal execution ${key} must be an integer from ${bounds[0]} through ${bounds[1]}`);
+    const maximum = key === 'jobTimeoutMs' && b100 ? SCIENCE_CODE_TOOLS_B100_JOB_MS : bounds[1];
+    if (typeof number !== "number" || !Number.isSafeInteger(number) || number < bounds[0] || number > maximum)
+      throw new Error(`Goal execution ${key} must be an integer from ${bounds[0]} through ${maximum}`);
   }
   const result: GoalExecutionAuthority = {
     profile: GOAL_EXECUTION_PROFILE,
@@ -172,7 +175,7 @@ export function parseGoalExecutionAuthority(value: unknown, allowedPaths: readon
     offlineTestPath: data.offlineTestPath as string,
     ...(hasOutputs ? { outputPaths: Object.freeze([...(data.outputPaths as string[])]) } : {}),
     paidApproval: "required",
-    ...(hasPlan ? { requestPlan: parseRequestPlanDeclaration(data.requestPlan, allowedPaths) } : {}),
+    ...(requestPlan ? { requestPlan } : {}),
     limits: {
       jobs: limits.jobs as number,
       jobTimeoutMs: limits.jobTimeoutMs as number,
@@ -293,7 +296,7 @@ function parseCodeToolsRequestPlanDeclaration(value: object, allowedPaths: reado
     || !isScienceCodeToolsStructure(data.structure) || !isScienceCodeToolsProfile(data.profile) || !isScienceCodeToolsTask(data.task))
     throw new Error("Goal code tools request plan requires the v2 kind, task and schema pins, profile, structure, limits, rules and approval");
   const { kind, approvalId, structure, profile, task, limits, resultRule, retentionRule } = data;
-  if (scienceCodeToolsRoles(structure).some(role => !scienceCodeToolsContextFits(limits, role.toolSlots)))
+  if (scienceCodeToolsRoles(structure, limits).some(role => !scienceCodeToolsContextFits(limits, role.toolSlots)))
     throw new Error("Goal code tools request plan context allowance is too small for its role slots");
   for (const path of [task.packetPath, task.answerSchemaPath]) {
     goalWorkspacePathCheck(path);

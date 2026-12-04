@@ -630,17 +630,18 @@ test('v2 unknown settlement: null/blocked/orphan and lost wait use the shard who
   assert.equal((await store.readLedger()).settledCostMicros, worst + 123);
 });
 
-async function run07hFakeLane(t, { main, prepare, campaign, runner, scorer, config, isolated } = {}) {
+async function run07hFakeLane(t, { main, b100, prepare, campaign, runner, scorer, config, isolated } = {}) {
+  const slots = b100 ? 100 : 30, ceiling = b100 ? 150 : 80;
   const { buildPilot, consentPreview } = prepare ?? await import('../../tools/release/prepare-goal-codetools.mjs');
   const { collectPilotAnswer, scoreRaw07h } = scorer ?? await import('../../tools/release/score-code-tools-07h.mjs');
   await mkdir(localTmp, { recursive: true });
-  const ws = main ? join(isolated, 'goal-code-main-01') : await realpath(await mkdtemp(join(localTmp, 'code-pilot-run-')));
+  const ws = main ? join(isolated, b100 ? 'goal-code-main-b100-01' : 'goal-code-main-01') : await realpath(await mkdtemp(join(localTmp, 'code-pilot-run-')));
   if (!main) t.after(async () => {
     const unlock = async dir => { await chmod(dir, 0o700); for (const e of await readdir(dir, { withFileTypes: true })) if (e.isDirectory()) await unlock(join(dir, e.name)); };
     await unlock(ws); await rm(ws, { recursive: true, force: true });
   });
   const { files, cost } = buildPilot(config);
-  const cli = mode => JSON.parse(execFileSync(process.execPath, [join(isolated, 'tools/release/prepare-goal-codetools.mjs'), mode, ws], {
+  const cli = (mode, ...args) => JSON.parse(execFileSync(process.execPath, [join(isolated, 'tools/release/prepare-goal-codetools.mjs'), mode, ws, ...args], {
     env: { HOME: isolated, PATH: '/usr/bin:/bin', CODE_TOOLS_07H_ROOT, TMPDIR: process.env.TMPDIR ?? '/private/tmp' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000,
   }));
   if (main) assert.equal(cli('--create').shards, 18);
@@ -654,24 +655,40 @@ async function run07hFakeLane(t, { main, prepare, campaign, runner, scorer, conf
       const key = `${shard.model}/${shard.structure}`, reps = cells.get(key) ?? [];
       reps.push(shard.repetition); cells.set(key, reps);
       assert.equal(shard.effort, 'high');
-      assert.equal(shard.codeTools.toolSlots, 30);
+      assert.equal(shard.codeTools.toolSlots, slots);
+      assert.equal(shard.codeTools.maxModelTurns, slots + (shard.structure === 'S0' ? 1 : 3));
+      if (b100) assert.equal(shard.codeTools.jobTimeoutMs, 14_400_000);
     }
     assert.equal(cells.size, 6);
     for (const reps of cells.values()) assert.equal(new Set(reps).size, 3);
     assert.ok(new Set(reviewed.shards.slice(0, 6).map(s => s.model)).size > 1);
     const preview = await consentPreview(ws);
-    await writeFile(join(isolated, 'docs/approvals', 'code-main-07h-01.json'), preview.approval);
-    assert.equal(campaign.assertGoalCampaignCodeToolsApproval(reviewed, ws), sha(preview.approval));
+    const approvalPath = join(isolated, 'docs/approvals', `${reviewed.tableId}.json`);
+    let approval = preview.approval;
+    if (b100) {
+      await writeFile(approvalPath, approval);
+      assert.throws(() => campaign.assertGoalCampaignCodeToolsApproval(reviewed, ws), /GOAL_CODE_TOOLS_APPROVAL_REQUIRED/);
+      // Approval is installed only in a disposable checkout and only for the offline campaign admission test.
+      approval = JSON.stringify(cli('--approval-candidate', 'owner 2000-01-01 (test-only fixture; no paid dispatch)'), null, 1) + '\n';
+    }
+    await writeFile(approvalPath, approval);
+    assert.equal(campaign.assertGoalCampaignCodeToolsApproval(reviewed, ws), sha(approval));
     assert.equal(cli('--verify').approval, 'matched');
-    await campaign.createGoalCampaign(ws, reviewed, preview.terms, Date.now());
-    assert.equal((await consentPreview(ws, true)).text, preview.text);
+    const approved = await consentPreview(ws, true);
+    await campaign.createGoalCampaign(ws, reviewed, approved.terms, Date.now());
+    assert.equal(approved.text === preview.text, !b100);
     for (const text of [/Owner approval record SHA-256/, /claude-opus-5-5 \(medium\)/, /65536 UTF-8 bytes/, /20480 stdout bytes/, /4096 stderr bytes/,
-      /No campaign\/harness retry/, /Transport-internal retries are not counted/, /Costs are scenario estimates/, /Stop line \$60.00/])
+      /No campaign\/harness retry/, /Transport-internal retries are not counted/, /Costs are scenario estimates/,
+      b100 ? /Campaign watchdog: 15300000 ms/ : /Stop line \$60\.00/])
       assert.match(preview.campaignText.replace(/\n/g, ' '), text);
     assert.equal(preview.campaignText, campaign.formatGoalCampaignConsent(preview.plan, preview.terms, 110));
-    assert.throws(() => campaign.goalCampaignBinding(reviewed, { ...preview.terms, stopLineMicros: 60_000_001 }), /cannot exceed/);
-    assert.equal(cost.worst.totalUsd, 2982.2448);
-    assert.ok(cost.expected.lowUsd > 28.58 && cost.expected.totalUsd < 32.01);
+    assert.throws(() => campaign.goalCampaignBinding(reviewed, { ...preview.terms, stopLineMicros: preview.terms.stopLineMicros + 1 }), /cannot exceed/);
+    assert.equal(cost.worst.totalUsd, b100 ? 8966.4048 : 2982.2448);
+    if (b100) {
+      assert.ok(cost.expected.earlyStopAdjusted.highUsd < cost.expected.fullUse.highUsd);
+      assert.equal(cost.expected.fullUse.turns, 1836);
+      assert.ok(cost.expected.earlyStopAdjusted.turns < 1836);
+    } else assert.ok(cost.expected.lowUsd > 28.58 && cost.expected.totalUsd < 32.01);
   }
   const seen = new Set();
   for (const shard of reviewed.shards) {
@@ -683,8 +700,9 @@ async function run07hFakeLane(t, { main, prepare, campaign, runner, scorer, conf
   const sealed = raw.shards[shard.index - 1], runId = `pilot-run-${shard.index}`;
   const pinnedSource = p => ({ path: p.path, bytes: readFileSync(join(ws, p.path)), sha256: p.sha256 });
   const plan = compileScienceCodeToolsShardPlanV2(raw.table, shard.index, [pinnedSource(sealed.packet), pinnedSource(sealed.answerSchema)],
-    { requestLimit: 80, requestsUsed: 0, generationsUsed: 0, generationLimit: 3, goalHeadroomRequests: 16, plannedGenerations: 1 });
+    { requestLimit: ceiling, requestsUsed: 0, generationsUsed: 0, generationLimit: 3, goalHeadroomRequests: 16, plannedGenerations: 1 });
   assert.equal(plan.planSha256, shard.planSha256);
+  if (b100) assert.deepEqual(plan.frames.map(f => f.toolSlots), shard.structure === 'S0' ? [100] : [34, 33, 33]);
   assert.equal(Buffer.byteLength(plan.frames[0].prompt.text), plan.frames[0].prompt.bytes);
   const writes = definition.goal.authority.allowedPaths, reads = definition.goal.authority.referencePaths ?? [], inputs = [...writes, ...reads];
   assert.deepEqual(writes.map(p => p.split('/')[0]), ['work', 'work', 'work', '07h', '07h', '07h']);
@@ -695,30 +713,30 @@ async function run07hFakeLane(t, { main, prepare, campaign, runner, scorer, conf
     files: inputs.map(path => ({ path, bytes: readFileSync(join(ws, path)), mode: 0o644 })), assertSourceCurrent: () => {}, maxBytes: 8 * 1024 * 1024,
     requestPlan: plan, codeToolsHost: { definitionHash: goalHash(definition), imageId: CODE_TOOLS_IMAGE_ID, spec: decl.host } });
   const runDir = join(ws, '.pi', 'workflows', runId); await mkdir(runDir, { recursive: true, mode: 0o700 }); await chmod(runDir, 0o700);
-  const rootBudget = createGoalRequestBudget(80); for (let i = 0; i < 4; i++) rootBudget.reservePaidLaneFrame();
-  // NUL exercises the worst JSON escape expansion without sacrificing a byte of either displayed stream.
-  const out = '\0'.repeat(20 * 1024), err = 'e'.repeat(4 * 1024);
-  const docker = fakeDocker({ stdout: out + 'O', stderr: err + 'E' }), final = 'Not JSON at all';
+  const rootBudget = createGoalRequestBudget(ceiling); for (let i = 0; i < 4; i++) rootBudget.reservePaidLaneFrame();
+  // NUL exercises wire escaping. The B100 fixture stays within the decoded input cap across 100 commands.
+  const out = '\0'.repeat((b100 ? 3 : 20) * 1024), err = 'e'.repeat(4 * 1024);
+  const docker = fakeDocker({ stdout: out + (b100 ? '' : 'O'), stderr: err + 'E' }), final = 'Not JSON at all';
   const { lane, calls } = fakeLane((turn, context) => {
     const prompt = context.messages[0].content, role = /^PWF-ACTOR: ([a-z-]+)/.exec(prompt)?.[1], frame = plan.frames.find(f => f.role === role);
     assert.ok(frame);
-    assert.match(prompt, /at most 30 commands in total/);
+    assert.ok(prompt.includes(`at most ${slots} commands in total`));
     for (const from of frame.handoffsFrom) assert.ok(prompt.includes(`Answer from ${from}:\nanswer for ${from}`));
     const results = context.messages.filter(m => m.role === 'toolResult');
-    if (results.length) assert.equal(results.at(-1).content[0].text, `exit; exit code: 0\n--- stdout ---\n${out}\n[truncated at 20480 bytes; read in smaller ranges]\n--- stderr ---\n${err}\n[truncated at 4096 bytes; read in smaller ranges]`);
-    if (context.tools) return assistant('toolUse', [tool(`toolu_${turn}`, turn === 0 ? 'a'.repeat(65_536) : 'printf test')]);
+    if (results.length) assert.equal(results.at(-1).content[0].text, `exit; exit code: 0\n--- stdout ---\n${out}${b100 ? '' : '\n[truncated at 20480 bytes; read in smaller ranges]'}\n--- stderr ---\n${err}\n[truncated at 4096 bytes; read in smaller ranges]`);
+    if (context.tools) return assistant('toolUse', [tool(`toolu_${turn}`, turn === 0 && !b100 ? 'a'.repeat(65_536) : 'printf test')]);
     assert.equal(results.length, frame.toolSlots);
     assert.match(context.messages.at(-1).content, /Command budget exhausted/);
     return assistant('stop', [{ type: 'text', text: role === plan.finalRole ? final : `answer for ${role}` }]);
   }, { model: shard.model, driftBody: body => { body.max_tokens = 64000; } });
   const summary = await (runner?.runWorkflowGoalCodeToolsLive ?? runWorkflowGoalCodeToolsLive)({ plan, spec: decl.host, capture, definition: definition.goal.authority.execution,
     definitionHash: goalHash(definition), approvedInputs: shard.codeTools.inputs, operationId: 'paid-op', runId, generation: 0, custodyRoot: join(runDir, 'goal-code-tools-paid-op'),
-    rootBudget, viewedUsed: 4, deadline: performance.now() + 120_000, signal: new AbortController().signal, mayStart() {}, lane,
+    rootBudget, viewedUsed: 4, deadline: performance.now() + (b100 ? 240_000 : 120_000), signal: new AbortController().signal, mayStart() {}, lane,
     docker: { dockerPath: '/fake/docker', endpoint: `unix://${ws}/docker.sock`, spawn: docker.spawn } });
-  assert.deepEqual([summary.status, summary.requests, summary.toolSlots], ['known', shard.codeTools.maxModelTurns, 30], JSON.stringify(summary));
+  assert.deepEqual([summary.status, summary.requests, summary.toolSlots], ['known', shard.codeTools.maxModelTurns, slots], JSON.stringify(summary));
   assert.equal(calls.length, shard.codeTools.maxModelTurns);
   assert.equal(docker.containers.size, 0);
-  assert.equal(docker.calls.filter(c => c[0] === 'exec' && c.includes('90')).length, 30);
+  assert.equal(docker.calls.filter(c => c[0] === 'exec' && c.includes('90')).length, slots);
   const collected = await collectPilotAnswer(ws, runId);
   assert.deepEqual([collected.status, collected.text, collected.index], ['collected', final, shard.index]);
   if (!main) {
@@ -732,7 +750,7 @@ async function run07hFakeLane(t, { main, prepare, campaign, runner, scorer, conf
 test('all four smoke structures: B30 streams, handoffs, runner custody and scoring bridge (offline)', { skip: !existsSync(REF) },
   t => run07hFakeLane(t));
 
-test('main: 18 seeded shards, admission, shared consent and six fake-lane evidence/bridge collections', { skip: !existsSync(REF) }, async t => {
+async function isolatedMainFakeLane(t, b100 = false) {
   const isolated = await realpath(await mkdtemp(join(localTmp, 'code-main-test-only-')));
   t.after(async () => {
     const unlock = async dir => { await chmod(dir, 0o700); for (const e of await readdir(dir, { withFileTypes: true })) if (e.isDirectory()) await unlock(join(dir, e.name)); };
@@ -741,8 +759,9 @@ test('main: 18 seeded shards, admission, shared consent and six fake-lane eviden
   });
   const root = fileURLToPath(new URL('../../', import.meta.url));
   await cp(join(root, '.tmp/unit'), join(isolated, '.tmp/unit'), { recursive: true });
-  await mkdir(join(isolated, 'tools/release'), { recursive: true });
-  for (const name of ['prepare-goal-codetools.mjs', 'code-main-07h-cost.mjs', 'score-code-tools-07h.mjs', 'code-tools-07h-fixtures.mjs'])
+  await mkdir(join(isolated, 'tools/release/fixtures'), { recursive: true });
+  for (const name of ['prepare-goal-codetools.mjs', 'code-main-07h-cost.mjs', 'code-main-07h-b100-cost.mjs', 'fixtures/code-main-07h-b30-usage.json',
+    'score-code-tools-07h.mjs', 'code-tools-07h-fixtures.mjs'])
     await cp(join(root, 'tools/release', name), join(isolated, 'tools/release', name));
   await mkdir(join(isolated, 'docs/approvals'), { recursive: true });
   await mkdir(join(isolated, 'docs/qualification'));
@@ -764,8 +783,13 @@ test('main: 18 seeded shards, admission, shared consent and six fake-lane eviden
   const runner = Object.assign({}, await load('.tmp/unit/goal-execution-code-tools-live.js'), await load('.tmp/unit/goal-execution-capture.js'),
     await load('.tmp/unit/goal-workflow-schema.js'));
   const scorer = await load('tools/release/score-code-tools-07h.mjs');
-  await run07hFakeLane(t, { main: true, prepare, campaign, runner, scorer, config: prepare.MAIN_CONFIG, isolated });
-});
+  await run07hFakeLane(t, { main: true, b100, prepare, campaign, runner, scorer, config: b100 ? prepare.B100_CONFIG : prepare.MAIN_CONFIG, isolated });
+}
+
+test('main: 18 seeded shards, admission, shared consent and six fake-lane evidence/bridge collections', { skip: !existsSync(REF) },
+  t => isolatedMainFakeLane(t));
+test('B100 main: pending gate, 18 seeded shards and six full-budget fake-lane evidence/bridge collections',
+  { skip: !existsSync(join(CODE_TOOLS_07H_ROOT, 'runtime/inputs/packet-B100.json')) }, t => isolatedMainFakeLane(t, true));
 
 test('campaign paid cost of a v2 run: lane usage is priced; a zero-request stop is a known zero; UNKNOWN stays unknown', async t => {
   const { goalCampaignRunPaidCost, goalCampaignConsentedRunWorstMicros } = await import('../../.tmp/unit/goal-campaign.js');

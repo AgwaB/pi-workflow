@@ -2650,9 +2650,9 @@ export function createGoalRequestBudget(limit: number | undefined) {
       paidLaneFrames++;
       return Object.freeze({ limit, used: records.size + paidLaneFrames });
     },
-    /** Offline fixture only. Counts against the same Root as stock and extension requests. */
+    /** Code-tools adapter only. The verified evidence scope binds each role's sealed per-trial allocation. */
     reserveOfflineCodeToolsFrame(id: string): number {
-      if (!/^goal-code-[a-f0-9]{64}-f[0-3]-t(?:[0-9]|[12][0-9]|30)$/.test(id) || offlineCodeTools.has(id))
+      if (!/^goal-code-[a-f0-9]{64}-f[0-3]-t(?:[0-9]|[1-9][0-9]|100)$/.test(id) || offlineCodeTools.has(id))
         throw new Error("Goal offline turn identity invalid or already reserved");
       if (hold?.active || settledGeneration !== queueGeneration || poisoned || offlineInFlight()
         || limit === undefined || records.size + paidLaneFrames >= limit) throw new Error("Goal offline reservation not current");

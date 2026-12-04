@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CODE_TOOLS_SIGN_IN } from '../../.tmp/unit/goal-code-tools-qualification-pins.js';
 import { readGoalCampaignPlan } from '../../.tmp/unit/goal-campaign.js';
-import { MAIN_CONFIG, readQualification } from './prepare-goal-codetools.mjs';
+import { B100_CONFIG, MAIN_CONFIG, readQualification } from './prepare-goal-codetools.mjs';
 import { computeGoalProviderExtensionPin } from '../../.tmp/unit/goal-provider-extension.js';
 import { INITIAL_SDK_CONFIG_PATH, INITIAL_SDK_NODE, INITIAL_SDK_PACKAGE, initialSdkLaneConfigured } from '../../.tmp/unit/goal-initial-sdk-source.js';
 import { observeGoalWorkspaceOrigin, observeGoalWorkspaceReferences } from '../../.tmp/unit/goal-workspace-host.js';
@@ -18,7 +18,7 @@ const add = (ok, label, detail = '') => checks.push({ ok: !!ok, label, detail: S
 try {
   const plan = await readGoalCampaignPlan(join(workspace, 'SHARD-PLAN.json'));
   launch.models = plan.models;
-  launch.stopLine = plan.tableId === MAIN_CONFIG.tableId ? MAIN_CONFIG.stopLineUsd : 30;
+  launch.stopLine = plan.tableId === B100_CONFIG.tableId ? B100_CONFIG.stopLineUsd : plan.tableId === MAIN_CONFIG.tableId ? MAIN_CONFIG.stopLineUsd : 30;
   for (const model of plan.models) {
     const doc = readQualification(model), path = join(workspace, doc.path);
     add(realpathSync(path) === path && readFileSync(path).equals(doc.bytes),

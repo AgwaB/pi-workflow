@@ -234,7 +234,7 @@ export async function runWorkflowGoalCodeToolsLive(input: CodeToolsLiveInput): P
     contextFormatSha256: codeToolsLiveContextFormat(plan), qualificationSha256: spec.qualification!.sha256 };
   writeExclusive(join(input.custodyRoot, 'custody.json'), Buffer.from(JSON.stringify(record, null, 1) + '\n'));
   const staged = await materializeCodeToolsInput(stateRoot, manifest, plan.task.candidateManifestSha256, files);
-  const broker = await createCodeToolsDockerBroker({ ...input.docker, stateRoot, commandSeconds: codeToolsCommandSeconds(plan.limits), controlTimeoutMs: CODE_TOOLS_CONTROL_MS });
+  const broker = await createCodeToolsDockerBroker({ ...input.docker, stateRoot, toolBudget: plan.limits.toolBudget, commandSeconds: codeToolsCommandSeconds(plan.limits), controlTimeoutMs: CODE_TOOLS_CONTROL_MS });
   await live();
   if (!(await broker.supportCheckCodeTools()).ok) fail('DOCKER_SUPPORT');
   const ledger = await createOfflineCodeToolsSettlement(attemptPath, scope, input.rootBudget);
