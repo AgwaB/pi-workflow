@@ -1,6 +1,6 @@
 # 07h code-tools v2 — 구조별 1회 시험 (부모 전용)
 
-`code-smoke-07h-01`, `/Users/toby/goal-code-smoke-01`. 독립 checkout에서만 실행한다. 이 표는 Sonnet 5.5 **high**, 07h/B30, **M0 → S0 → FR → CP** 각 1회(총 4회), serial이다. 재시도·분할·UNKNOWN 후 계속 없음. 01–06 파일럿 폴더는 소비된 기록이다. 재실행하지 않는다. 본실측에는 별도 승인이 필요하다.
+`code-smoke-07h-01`, `$HOME/goal-code-smoke-01`. 독립 checkout에서만 실행한다. 이 표는 Sonnet 5.5 **high**, 07h/B30, **M0 → S0 → FR → CP** 각 1회(총 4회), serial이다. 재시도·분할·UNKNOWN 후 계속 없음. 01–06 파일럿 폴더는 소비된 기록이다. 재실행하지 않는다. 본실측에는 별도 승인이 필요하다.
 
 - 표 SHA-256 `14064278333dec65e2835ddf595dc689ed3b48e665179453b6d72386eb8f9cae`
 - shard 목록 SHA-256 `a8e9bb6ca46c6940e42af655bfe26bb32bde9cdb1350a67b49f200e83726ce0c`
@@ -9,9 +9,9 @@
 ## 사전 점검 / 실행
 
 ```sh
-cd /Users/toby/pi/piwf-a9r-codetools
+cd $HOME/pi/piwf-a9r-codetools
 npm run test:build
-bash tools/pilot/goal-pi-codetools.sh --check "$HOME/goal-code-smoke-01"
+bash tools/release/goal-pi-codetools.sh --check "$HOME/goal-code-smoke-01"
 ```
 
 `Offline check passed`가 나와야 한다. 이 검사는 표와 미리보기를 바이트 단위로 재유도하고 승인·pre-consent W/R 관측·pinned converter·로컬 Docker를 확인한다. 후보 90파일은 **R**(읽기 전용), W는 여섯 파일의 kit뿐이다. 모델 또는 자격증명 요청 없음. Docker는 네트워크를 끄고 자기 nonce 컨테이너만 지운다.
@@ -19,7 +19,7 @@ bash tools/pilot/goal-pi-codetools.sh --check "$HOME/goal-code-smoke-01"
 부모가 위 조건을 읽고 진행할 때에만:
 
 ```sh
-bash tools/pilot/goal-pi-codetools.sh "$HOME/goal-code-smoke-01"
+bash tools/release/goal-pi-codetools.sh "$HOME/goal-code-smoke-01"
 ```
 
 Pi 안에서 `/workflow goal campaign SHARD-PLAN.json --stop-line 30` → **실제 동의 화면을 읽고**, `CONSENT-PREVIEW.md`의 표·샤드·한도·바인딩과 비교한다. 일치할 때만 **Run** 선택. Goal 작업은 고정 Opus 5.5 medium이며 세션 pin/sign-in은 실화면에 표시된다. 캠페인 동안 모델을 바꾸지 않는다. 기대 비용은 파일럿 06의 Sonnet $0.70–0.93/31턴을 구조별 턴에 비례 적용하고 Goal $0.34/run을 더한 **$4.295484–$5.26**; 운영 기대 범위는 **$5–15**. 상한 시나리오 **$624.1555** (run 최대 **$162.1867**): 턴당 936,000 입력 × $4/MTok + 64,000 출력 × $10/MTok, Goal 몫은 남은 Root 슬롯 × 3 × 과거 $0.09515/요청. Goal 몫은 측정 기반 시나리오이며 청구 상한이 아니다. `$30` 역시 **다음** shard 시작만 막는다. 확장 내부 물리 재전송은 SDK 호출 계수에 포함되지 않는다.

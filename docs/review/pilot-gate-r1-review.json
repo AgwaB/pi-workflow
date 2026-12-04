@@ -3,11 +3,11 @@
   "verification": {
     "status": "읽기 전용 정적 검토",
     "evidence": [
-      "[Git ref](file:///Users/toby/pi/piwf-a9r-codetools/.git/refs/heads/master)에서 HEAD 6d1b6d4를 확인하고, 제공 diff의 관련 경로를 작업 트리 소스와 대조했다.",
-      "[파일럿 표](file:///Users/toby/goal-code-pilot-01/SHARD-PLAN.json)는 07h/S0/2회, solver 30슬롯·31턴, run당 Root 80을 선언한다. [프레임 루프](file:///Users/toby/pi/piwf-a9r-codetools/src/goal-execution-code-tools-frames.ts#L168)는 전송 전 턴·headroom·Root 예약을 검사한다. [Root 예산](file:///Users/toby/pi/piwf-a9r-codetools/src/workflow-goal-workspace-tools.ts#L2639)은 Goal 작업과 v2 예약을 함께 세며, UNKNOWN 슬롯을 환불하지 않는다.",
-      "[캠페인 결정부](file:///Users/toby/pi/piwf-a9r-codetools/src/goal-campaign.ts#L793)는 같은 캠페인에서 첫 run 정산액이 $30 이상이면 다음 run을 시작하지 않는다. $30은 진행 중 run의 결제 상한이 아니다. v2 바인딩은 캠페인 재시작 규칙·UNKNOWN 허용·분할을 거부한다. Goal 작업의 전송 전 실패 재호출은 별도 Root 슬롯을 소비하며, v2 thinking 재첨부 자체는 추가 SDK 호출이 아니다.",
-      "[채점 bridge](file:///Users/toby/pi/piwf-a9r-codetools/tools/release/score-code-tools-07h.py#L24)는 원본 코드 10개의 해시를 검사해 재사용하고, 원본 scorer가 빌드·truth·바이트코드 트리를 검증해 임시 작업 디렉터리로 복사한다. [Docker 실행부](file:///Users/toby/pi/pi-workflow-analyze/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1/runtime/scorer/sandbox/run_repro.py#L53)에서 network none, 읽기 전용 루트·마운트, UID 65534, capability 제거, 1 CPU·512 MiB·128 PID 제한을 확인했다. 지정된 파일럿 경로의 정상 채점은 원본 07h 트리에 쓰지 않는다.",
-      "[qualification](file:///Users/toby/pi/pi-workflow-analyze/.pi/agent/review-inputs/a9r-codetools-pilot-gate-20261202/QUALIFICATION-20261202.json)은 low·256토큰·3턴, signed thinking 0을 기록한다. [부모 테스트 기록](file:///Users/toby/pi/pi-workflow-analyze/.pi/agent/review-inputs/a9r-codetools-pilot-gate-20261202/parent-tests.txt)의 15/15 및 launcher 통과는 제공된 기록이며, 독립 재실행 결과가 아니다."
+      "[Git ref](file://$HOME/pi/piwf-a9r-codetools/.git/refs/heads/master)에서 HEAD 6d1b6d4를 확인하고, 제공 diff의 관련 경로를 작업 트리 소스와 대조했다.",
+      "[파일럿 표](file://$HOME/goal-code-pilot-01/SHARD-PLAN.json)는 07h/S0/2회, solver 30슬롯·31턴, run당 Root 80을 선언한다. [프레임 루프](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-code-tools-frames.ts#L168)는 전송 전 턴·headroom·Root 예약을 검사한다. [Root 예산](file://$HOME/pi/piwf-a9r-codetools/src/workflow-goal-workspace-tools.ts#L2639)은 Goal 작업과 v2 예약을 함께 세며, UNKNOWN 슬롯을 환불하지 않는다.",
+      "[캠페인 결정부](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L793)는 같은 캠페인에서 첫 run 정산액이 $30 이상이면 다음 run을 시작하지 않는다. $30은 진행 중 run의 결제 상한이 아니다. v2 바인딩은 캠페인 재시작 규칙·UNKNOWN 허용·분할을 거부한다. Goal 작업의 전송 전 실패 재호출은 별도 Root 슬롯을 소비하며, v2 thinking 재첨부 자체는 추가 SDK 호출이 아니다.",
+      "[채점 bridge](file://$HOME/pi/piwf-a9r-codetools/tools/release/score-code-tools-07h.py#L24)는 원본 코드 10개의 해시를 검사해 재사용하고, 원본 scorer가 빌드·truth·바이트코드 트리를 검증해 임시 작업 디렉터리로 복사한다. [Docker 실행부](file://$HOME/pi/pi-workflow-analyze/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1/runtime/scorer/sandbox/run_repro.py#L53)에서 network none, 읽기 전용 루트·마운트, UID 65534, capability 제거, 1 CPU·512 MiB·128 PID 제한을 확인했다. 지정된 파일럿 경로의 정상 채점은 원본 07h 트리에 쓰지 않는다.",
+      "[qualification](file://$HOME/pi/pi-workflow-analyze/.pi/agent/review-inputs/a9r-codetools-pilot-gate-20261202/QUALIFICATION-20261202.json)은 low·256토큰·3턴, signed thinking 0을 기록한다. [부모 테스트 기록](file://$HOME/pi/pi-workflow-analyze/.pi/agent/review-inputs/a9r-codetools-pilot-gate-20261202/parent-tests.txt)의 15/15 및 launcher 통과는 제공된 기록이며, 독립 재실행 결과가 아니다."
     ]
   },
   "blockers": [
@@ -28,7 +28,7 @@
         "id": "S1",
         "severity": "blocker",
         "consequence": "spend-risk",
-        "fileLine": "[goal-campaign.ts:41–45, 398–455](file:///Users/toby/pi/piwf-a9r-codetools/src/goal-campaign.ts#L41); [goal-workflow-runtime.ts:4854–4875](file:///Users/toby/pi/piwf-a9r-codetools/src/goal-workflow-runtime.ts#L4854); [goal-execution-code-tools-live.ts:87–103](file:///Users/toby/pi/piwf-a9r-codetools/src/goal-execution-code-tools-live.ts#L87)",
+        "fileLine": "[goal-campaign.ts:41–45, 398–455](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L41); [goal-workflow-runtime.ts:4854–4875](file://$HOME/pi/piwf-a9r-codetools/src/goal-workflow-runtime.ts#L4854); [goal-execution-code-tools-live.ts:87–103](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-code-tools-live.ts#L87)",
         "scenario": "같은 qualification을 넣은 다른 유효 v2 표나 단독 Goal 정의가 일반 Run 동의를 받는다. 게이트는 qualification identity를 고정하지만, effort·maxTokens는 제출된 plan과 일치하는지만 검사한다. launcher가 검증한 정확한 표·shard 목록은 런타임 입장 조건이 아니다.",
         "impact": "fixture·다른 pin·다른 solver 모델은 최종 v2 lane에서 거절되지만, 같은 pin과 모델의 다른 effort·과제·구조·반복 수 및 별도 Goal 작업 모델 조합은 이 파일럿 전용 게이트로 차단되지 않는다. 일반 Run 클릭은 이 검토에 주어진 별도 유료 승인과 같지 않다.",
         "minimalFix": "승인된 table·shard-list·정의 digest 및 Sonnet high/64000·S0·B30·2회·Root 80을 하나의 파일럿 권한으로 고정한다. Goal 작업을 시작하기 전에 해당 캠페인의 일회용 shard 권한을 요구하고, native release에서도 재검사한다."
@@ -37,7 +37,7 @@
         "id": "S2",
         "severity": "major",
         "consequence": "spend-risk",
-        "fileLine": "[extension.ts:5010–5027, 5196–5223](file:///Users/toby/pi/piwf-a9r-codetools/src/extension.ts#L5010); [goal-campaign.ts:1557–1560, 1997–2005](file:///Users/toby/pi/piwf-a9r-codetools/src/goal-campaign.ts#L1557)",
+        "fileLine": "[extension.ts:5010–5027, 5196–5223](file://$HOME/pi/piwf-a9r-codetools/src/extension.ts#L5010); [goal-campaign.ts:1557–1560, 1997–2005](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L1557)",
         "scenario": "shard confirm이 제어 플래그를 읽은 뒤, 캠페인 원장에 goalRunId가 기록되기 전에 cancel한다. cancel은 ID가 있는 running 항목만 중단하고, launch에 전달한 signal은 세션/runner 종료용이어서 이 cancel로 abort되지 않는다.",
         "impact": "UI가 취소를 알린 뒤에도 이미 승인된 launch가 진행될 수 있다. wait는 취소를 감시해 현재 run을 중단시키지 않고, 정상적으로는 run이 끝난 뒤 취소를 원장에 반영한다. 캠페인 pause가 현재 run을 끝까지 허용하는 것은 명시된 동작이며 이 결함과 별개다.",
         "minimalFix": "starting부터 캠페인 취소 신호를 launch 및 Root 전송 가드에 연결한다. run ID 인계 직후에도 durable cancel을 재확인해 이미 생성된 run을 중단하고, 이 경합을 무모델 테스트로 고정한다."
@@ -46,7 +46,7 @@
         "id": "S3",
         "severity": "major",
         "consequence": "spend-risk",
-        "fileLine": "[goal-execution-code-tools-frames.ts:148–164](file:///Users/toby/pi/piwf-a9r-codetools/src/goal-execution-code-tools-frames.ts#L148); [goal-execution-code-tools-live.ts:205–218](file:///Users/toby/pi/piwf-a9r-codetools/src/goal-execution-code-tools-live.ts#L205); [goal-execution-native-factory.ts:783–795](file:///Users/toby/pi/piwf-a9r-codetools/src/goal-execution-native-factory.ts#L783); [goal-campaign.ts:2820–2833](file:///Users/toby/pi/piwf-a9r-codetools/src/goal-campaign.ts#L2820)",
+        "fileLine": "[goal-execution-code-tools-frames.ts:148–164](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-code-tools-frames.ts#L148); [goal-execution-code-tools-live.ts:205–218](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-code-tools-live.ts#L205); [goal-execution-native-factory.ts:783–795](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-native-factory.ts#L783); [goal-campaign.ts:2820–2833](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L2820)",
         "scenario": "첫 shard의 모델 usage는 모두 정산됐지만 Docker 제거 확인만 실패한다. runner는 local-uncertain과 cleanupUnconfirmed를 남기나, factory는 status가 문자 그대로 unknown인 경우만 UNKNOWN으로 올린다.",
         "impact": "캠페인 outcome은 cleanupUnconfirmed를 중단 사유로 읽지 않는다. 첫 run이 정상 종료 또는 정산 가능한 not-achieved로 분류되고 $30 미만이면 두 번째 run의 Opus Goal 작업이 시작될 수 있다. 프로세스 내 Docker fence는 그 뒤의 Sonnet lane만 막으며 재시작 후에는 유지되지 않는다.",
         "minimalFix": "cleanupUnconfirmed를 durable 캠페인 중단 사유로 기록하고, 두 번째 shard의 claim·Goal 시작 전에 확인한다. 알려진 usage는 보존하되 정리 확인 전 추가 유료 작업은 금지한다."
@@ -55,7 +55,7 @@
         "id": "S4",
         "severity": "major",
         "consequence": "spend-risk",
-        "fileLine": "[goal-execution-extension-wire.ts:181–207](file:///Users/toby/pi/piwf-a9r-codetools/src/goal-execution-extension-wire.ts#L181); [goal-execution-code-tools-live.ts:70–82](file:///Users/toby/pi/piwf-a9r-codetools/src/goal-execution-code-tools-live.ts#L70); [QUALIFICATION-20261202.json:7–12](file:///Users/toby/pi/pi-workflow-analyze/.pi/agent/review-inputs/a9r-codetools-pilot-gate-20261202/QUALIFICATION-20261202.json#L7)",
+        "fileLine": "[goal-execution-extension-wire.ts:181–207](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-extension-wire.ts#L181); [goal-execution-code-tools-live.ts:70–82](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-code-tools-live.ts#L70); [QUALIFICATION-20261202.json:7–12](file://$HOME/pi/pi-workflow-analyze/.pi/agent/review-inputs/a9r-codetools-pilot-gate-20261202/QUALIFICATION-20261202.json#L7)",
         "scenario": "한 SDK 호출 안에서 qualification이 기록한 401 회전 또는 relay fallback이 일어난다. v2는 호출 전에 Root 슬롯 하나만 잡고, payload hook 호출 횟수는 스트림 종료 뒤 검사한다.",
         "impact": "하네스가 UNKNOWN을 다시 호출하지 않는 것과 전송 계층이 재전송하지 않는 것은 다르다. 여러 전송이 한 슬롯을 공유할 수 있고, hook이 여러 번 호출되더라도 사후 UNKNOWN은 이미 발생한 전송을 막지 못한다. 401의 중복 청구를 확인한 것은 아니며, 첫 전송의 청구 여부가 불명인 fallback에서 초과 과금을 배제할 수 없다는 판정이다.",
         "minimalFix": "모델 요청의 물리 전송마다 전송 전에 Root 슬롯을 요구하거나, 재시도·fallback을 끌 수 있고 단일 전송을 검증할 수 있는 바인딩만 허용한다. 그 전에는 물리 전송 상한이나 무재전송을 보장하지 않는다."
@@ -64,7 +64,7 @@
         "id": "S5",
         "severity": "moderate",
         "consequence": "spend-risk",
-        "fileLine": "[extension.ts:5106–5150, 5171–5178](file:///Users/toby/pi/piwf-a9r-codetools/src/extension.ts#L5106); [goal-campaign.ts:453–455, 830–845, 3151–3158](file:///Users/toby/pi/piwf-a9r-codetools/src/goal-campaign.ts#L830)",
+        "fileLine": "[extension.ts:5106–5150, 5171–5178](file://$HOME/pi/piwf-a9r-codetools/src/extension.ts#L5106); [goal-campaign.ts:453–455, 830–845, 3151–3158](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L830)",
         "scenario": "run이 blocked가 되거나 ACK·usage·관측을 잃는다. v2 plan.cost는 null이므로 blocked 분기는 null을 반환한다. 일반 UNKNOWN 산식은 v2의 봉인 worst 값을 사용하지 않고, orphan용 paidFrames도 v2의 maxModelTurns로 대체하지 않는다.",
         "impact": "같은 캠페인의 다음 shard는 UNKNOWN으로 차단되지만 정산은 항상 $98.838762가 아니다. 비용 미기록, 구형 산식 적용, 또는 다른 분기에서 Goal 실측액에 Goal 포함 worst를 다시 더하는 경우가 있다. '$98.84로 일관 정산' 주장은 성립하지 않는다.",
         "minimalFix": "v2 UNKNOWN·blocked·orphan·lost-wait를 단일 정산 함수로 보내고, 해당 shard의 봉인된 총 추정액과 확인된 총액 중 큰 값을 한 번만 기록한다. 미전송이 증명된 경우만 별도 정산한다."
@@ -73,7 +73,7 @@
         "id": "S6",
         "severity": "moderate",
         "consequence": "spend-risk",
-        "fileLine": "[goal-execution-code-tools-frames.ts:168–224](file:///Users/toby/pi/piwf-a9r-codetools/src/goal-execution-code-tools-frames.ts#L168); [goal-execution-code-tools-codec.ts:190–224](file:///Users/toby/pi/piwf-a9r-codetools/src/goal-execution-code-tools-codec.ts#L190); [goal-execution-code-tools-live.ts:49–66](file:///Users/toby/pi/piwf-a9r-codetools/src/goal-execution-code-tools-live.ts#L49)",
+        "fileLine": "[goal-execution-code-tools-frames.ts:168–224](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-code-tools-frames.ts#L168); [goal-execution-code-tools-codec.ts:190–224](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-code-tools-codec.ts#L190); [goal-execution-code-tools-live.ts:49–66](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-code-tools-live.ts#L49)",
         "scenario": "high effort의 여러 턴에서 서명된 thinking이 누적된다. 사전 512 KiB 검사는 digest placeholder가 든 증거 형식에만 적용되고, 실제 송신 문맥은 그 뒤에 확장된다.",
         "impact": "실제 입력이 표시된 바이트·토큰 예산을 넘더라도 provider가 받아들이면 이미 청구된 뒤 format-failure가 된다. provider가 먼저 거절하면 시행이 중단된다. $98.84 추정의 입력 상한을 송신 가드로 볼 수 없다.",
         "minimalFix": "확장된 최종 payload를 실제 모델의 입력 예산 및 보수적 가격 상한과 송신 전에 대조한다. 서명 블록을 잘라 보내지 말고 다음 턴을 거절한다."
@@ -82,7 +82,7 @@
         "id": "H1",
         "severity": "moderate",
         "consequence": "halt-only",
-        "fileLine": "[goal-execution-code-tools-live.ts:49–81](file:///Users/toby/pi/piwf-a9r-codetools/src/goal-execution-code-tools-live.ts#L49); [goal-code-tools-live.test.mjs:125–149, 210–250](file:///Users/toby/pi/piwf-a9r-codetools/test/unit/goal-code-tools-live.test.mjs#L125)",
+        "fileLine": "[goal-execution-code-tools-live.ts:49–81](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-code-tools-live.ts#L49); [goal-code-tools-live.test.mjs:125–149, 210–250](file://$HOME/pi/piwf-a9r-codetools/test/unit/goal-code-tools-live.test.mjs#L125)",
         "scenario": "실제 high 응답의 서명·redacted thinking을 다음 tool-result 요청에 넣거나, 31번째 턴에서 tools를 제거한다. 제공된 low qualification에는 서명 사례가 없고 live 단위 테스트는 converter/lane을 모사한다.",
         "impact": "adaptive effort payload 변환, 서명 보존 또는 tool pairing이 실제 converter와 맞지 않으면 첫 요청 또는 첫 replay에서 중단된다. 정적 검토로 실제 서명 오류가 발생한다고 단정할 수는 없다.",
         "minimalFix": "고정 converter를 무전송으로 연결해 high/64000, 서명·redacted 블록, 마지막 tools-off 및 최대 길이 이력을 검증한다."
@@ -91,7 +91,7 @@
         "id": "H2",
         "severity": "moderate",
         "consequence": "halt-only",
-        "fileLine": "[goal-execution-native-factory.ts:735–780](file:///Users/toby/pi/piwf-a9r-codetools/src/goal-execution-native-factory.ts#L735); [extension.ts:5184–5192](file:///Users/toby/pi/piwf-a9r-codetools/src/extension.ts#L5184); [goal-execution-code-tools-docker.ts:346–379](file:///Users/toby/pi/piwf-a9r-codetools/src/goal-execution-code-tools-docker.ts#L346)",
+        "fileLine": "[goal-execution-native-factory.ts:735–780](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-native-factory.ts#L735); [extension.ts:5184–5192](file://$HOME/pi/piwf-a9r-codetools/src/extension.ts#L5184); [goal-execution-code-tools-docker.ts:346–379](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-code-tools-docker.ts#L346)",
         "scenario": "31턴 중 여러 턴이 느리거나 첫 도구 호출의 Docker 준비가 지연된다. 모델 턴은 600초와 남은 driver deadline 중 작은 값, 도구 슬롯은 준비를 포함해 최대 25초다. 명령 자체는 20초이고 모델에 보이는 직렬화 결과는 6 KiB로 잘린다.",
         "impact": "31턴 모두에 600초가 보장되지 않는다. 명령이 시간 제한에 걸리면 역할 컨테이너를 닫아 남은 도구 슬롯을 쓸 수 없다. 60분은 native driver 진입 기준이며, v2의 plan.cost가 null이라 별도 캠페인 watchdog은 켜지지 않는다. driver 이전 정체에는 같은 60분 보장이 없다.",
         "minimalFix": "driver 한도와 전체 run watchdog을 분리해 명시하고 둘 다 봉인한다. 무모델 테스트에서 늦은 턴, 첫 Docker 준비 지연, timeout 뒤 tools-off 및 6 KiB 잘림을 확인한다."
@@ -100,7 +100,7 @@
         "id": "H3",
         "severity": "moderate",
         "consequence": "halt-only",
-        "fileLine": "[scoring.py:139–160](file:///Users/toby/pi/pi-workflow-analyze/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1/runtime/scoring.py#L139); [run_repro.py:43–66](file:///Users/toby/pi/pi-workflow-analyze/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1/runtime/scorer/sandbox/run_repro.py#L43); [score-code-tools-07h.mjs:73–88](file:///Users/toby/pi/piwf-a9r-codetools/tools/release/score-code-tools-07h.mjs#L73)",
+        "fileLine": "[scoring.py:139–160](file://$HOME/pi/pi-workflow-analyze/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1/runtime/scoring.py#L139); [run_repro.py:43–66](file://$HOME/pi/pi-workflow-analyze/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1/runtime/scorer/sandbox/run_repro.py#L43); [score-code-tools-07h.mjs:73–88](file://$HOME/pi/piwf-a9r-codetools/tools/release/score-code-tools-07h.mjs#L73)",
         "scenario": "채점 preflight 뒤 이미지 태그가 사라지거나 바뀐다. 또는 파일럿 출력 경로가 기존 심볼릭 링크를 통해 원본 07h 트리를 가리킨다.",
         "impact": "채점 컨테이너의 네트워크는 차단되지만 태그로 실행하고 --pull never가 없어 daemon pull 또는 다른 이미지 사용을 막지 못한다. 정상 출력은 파일럿 트리에 쓰지만 create-only만으로 상위 경로 링크를 통한 원본 쓰기를 막지는 못한다.",
         "minimalFix": "원본과 동일한 채점 규칙을 유지하되 Docker 실행 경계에서 검증한 image ID와 --pull never를 강제한다. 점수 출력 부모 경로가 링크 없는 정규 파일럿 디렉터리인지 검사하고 원본 트리 하위는 거부한다."
@@ -109,7 +109,7 @@
         "id": "D1",
         "severity": "major",
         "consequence": "display-only",
-        "fileLine": "[extension.ts:5039–5047](file:///Users/toby/pi/piwf-a9r-codetools/src/extension.ts#L5039); [goal-campaign.ts:458–473, 634–638](file:///Users/toby/pi/piwf-a9r-codetools/src/goal-campaign.ts#L458); [prepare-goal-codetools.mjs:39–46](file:///Users/toby/pi/piwf-a9r-codetools/tools/pilot/prepare-goal-codetools.mjs#L39)",
+        "fileLine": "[extension.ts:5039–5047](file://$HOME/pi/piwf-a9r-codetools/src/extension.ts#L5039); [goal-campaign.ts:458–473, 634–638](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L458); [prepare-goal-codetools.mjs:39–46](file://$HOME/pi/piwf-a9r-codetools/tools/release/prepare-goal-codetools.mjs#L39)",
         "scenario": "실제 TUI는 v2 포맷의 첫 줄과 마지막 두 줄을 잘라 일반 캠페인 제목에 붙인다. 그런데 v2 포맷에는 제거할 버튼 행이 없고, 일반 포맷의 세션 pin·sign-in 표기도 추가하지 않는다.",
         "impact": "제공 미리보기의 paid 제목·마지막 중단/바인딩 문구가 실제 화면과 다르다. 유료 Opus 5.5 medium Goal 작업, 기대치 $5.70의 근거, 한 run이 진행 중에는 $30이 지출을 끊지 않는다는 점이 충분히 드러나지 않는다. 'worst/up to'의 Goal 비용 부분은 측정 평균의 3배이지 요청별 최대 요금이 아니다.",
         "minimalFix": "실제 다이얼로그를 만드는 동일 경로에서 미리보기를 생성한다. 정확한 표·solver·Goal 작업 프로필·pin과 62 solver/160 Root 슬롯 총합을 표시하고, $5.70·$197.68은 시나리오 추정, $30은 다음 run 시작 기준임을 분리해 명시한다."

@@ -17,7 +17,8 @@ import { collectGoalCodeToolsAnswer } from '../../.tmp/unit/goal-code-tools-scor
 import { readGoalCampaignCodeToolsScoringPlan } from '../../.tmp/unit/goal-campaign.js';
 import { compileScienceCodeToolsShardPlanV2 } from '../../.tmp/unit/goal-execution-science-shard-table.js';
 
-const RUNTIME = '/Users/toby/pi/pi-workflow-analyze/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1/runtime';
+import { CODE_TOOLS_07H_ROOT } from './code-tools-07h-fixtures.mjs';
+const RUNTIME = join(CODE_TOOLS_07H_ROOT, 'runtime');
 const PYTHON = '/opt/homebrew/bin/python3';
 const bridge = fileURLToPath(new URL('./score-code-tools-07h.py', import.meta.url));
 const scratchRoot = fileURLToPath(new URL('../../.tmp/', import.meta.url));

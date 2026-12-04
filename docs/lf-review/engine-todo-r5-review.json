@@ -3,10 +3,10 @@
   "verification": {
     "status": "독립 읽기 전용 정적 검토. 명령, 빌드, 테스트, 장애 주입, 네트워크 호출을 실행하지 않았다.",
     "evidence": [
-      "[HEAD](file:///Users/toby/pi/piwf-a9r-parallel/.git/HEAD)와 [master ref](file:///Users/toby/pi/piwf-a9r-parallel/.git/refs/heads/master)에서 f4a2209를 확인했다. 제공 diff와 r3·r4 판정을 엔진, 명령·도구 등록부, 캠페인 러너, 저장소 및 회귀 테스트 소스와 대조했다.",
+      "[HEAD](file://$HOME/pi/piwf-a9r-parallel/.git/HEAD)와 [master ref](file://$HOME/pi/piwf-a9r-parallel/.git/refs/heads/master)에서 f4a2209를 확인했다. 제공 diff와 r3·r4 판정을 엔진, 명령·도구 등록부, 캠페인 러너, 저장소 및 회귀 테스트 소스와 대조했다.",
       "정상 기록에서는 같은 정의와 요청을 사용해도 Goal ID가 다른 독립 실행을 shard로 분류하지 않는다. 구 완료 기록은 journal의 정확한 Goal ID로 식별한다. ID 게시 전 구 기록은 실제 런처가 저장한 명령의 SHA-256과 해당 attempt의 동의·claim으로 식별한다. 완료 기록 판독에 새 동의 필드가 필수로 추가되지 않았다.",
-      "[회귀 테스트 소스](file:///Users/toby/pi/piwf-a9r-parallel/test/unit/goal-iu-campaign-runtime.test.mjs#L314)는 취소 후 일반 경로 거절, 구·신규 ID 식별, 독립 Goal 허용, 첫 스케줄 예외 후 같은 ID의 watcher 인계를 다룬다. 인계 테스트는 실제 캠페인 CLI의 관측 콜백 대신 테스트 포트를 사용하며 모델 호출 전에 멈춘다.",
-      "[부모 검증 기록](file:///Users/toby/pi/pi-workflow-analyze/.pi/agent/review-inputs/a9r-engine-todo-r5-20261202/parent-tests.txt)은 f4a2209 격리 빌드 exit 0, 관련 523건 중 516 통과·0 실패·7 스킵, 완료 실측의 봉인 캡처 판독 OK를 보고한다. 최종 전체 단위 테스트 결과는 패킷에 없다."
+      "[회귀 테스트 소스](file://$HOME/pi/piwf-a9r-parallel/test/unit/goal-iu-campaign-runtime.test.mjs#L314)는 취소 후 일반 경로 거절, 구·신규 ID 식별, 독립 Goal 허용, 첫 스케줄 예외 후 같은 ID의 watcher 인계를 다룬다. 인계 테스트는 실제 캠페인 CLI의 관측 콜백 대신 테스트 포트를 사용하며 모델 호출 전에 멈춘다.",
+      "[부모 검증 기록](file://$HOME/pi/pi-workflow-analyze/.pi/agent/review-inputs/a9r-engine-todo-r5-20261202/parent-tests.txt)은 f4a2209 격리 빌드 exit 0, 관련 523건 중 516 통과·0 실패·7 스킵, 완료 실측의 봉인 캡처 판독 OK를 보고한다. 최종 전체 단위 테스트 결과는 패킷에 없다."
     ]
   },
   "blockers": [
@@ -87,7 +87,7 @@
         "id": "R5-01",
         "severity": "major",
         "consequence": "spend-risk",
-        "fileLine": "[src/extension.ts:5152–5157](file:///Users/toby/pi/piwf-a9r-parallel/src/extension.ts#L5152), [5280–5295](file:///Users/toby/pi/piwf-a9r-parallel/src/extension.ts#L5280); [src/goal-campaign.ts:2232–2254](file:///Users/toby/pi/piwf-a9r-parallel/src/goal-campaign.ts#L2232), [2356–2365](file:///Users/toby/pi/piwf-a9r-parallel/src/goal-campaign.ts#L2356)",
+        "fileLine": "[src/extension.ts:5152–5157](file://$HOME/pi/piwf-a9r-parallel/src/extension.ts#L5152), [5280–5295](file://$HOME/pi/piwf-a9r-parallel/src/extension.ts#L5280); [src/goal-campaign.ts:2232–2254](file://$HOME/pi/piwf-a9r-parallel/src/goal-campaign.ts#L2232), [2356–2365](file://$HOME/pi/piwf-a9r-parallel/src/goal-campaign.ts#L2356)",
         "scenario": "정상 직렬 캠페인에서 shard의 refreshRun은 running을 반환한다. r5는 이어서 boundedOutcomeOf로 Goal을 다시 읽는데, 이 읽기가 한 번 실패하면 직전 refreshRun에만 적용되는 재시도 처리를 건너뛴다. waitRun은 예외를 null로 바꾸고 shard를 UNKNOWN으로 정산한다. 원래 Goal watcher에는 stop을 요청하지 않는다.",
         "impact": "캠페인 러너가 종료된 뒤에도 같은 ID의 watcher가 기존 승인 범위 안에서 새 유료 요청을 보낼 수 있다. 이후 캠페인 cancel은 원장에서 running인 ID만 중단하므로, I/O가 이미 정상화됐어도 해당 Goal을 놓친다. 별도의 Goal stop은 가능하며, 요청 상한이 늘어나는 문제는 아니다.",
         "minimalFix": "활성 대기는 이미 읽은 레코드로 생존 여부를 판단하고, 추가 판독까지 동일한 제한 재시도에 포함하라. 읽기에 계속 실패하면 활성 ID를 취소 대상으로 유지하거나, 해당 ID의 stop을 내구적으로 요청한 뒤 정산하라.",
@@ -97,7 +97,7 @@
         "id": "R5-02",
         "severity": "minor",
         "consequence": "halt-only",
-        "fileLine": "[src/goal-campaign.ts:1033–1081](file:///Users/toby/pi/piwf-a9r-parallel/src/goal-campaign.ts#L1033); [src/goal-campaign-prestart.ts:19–30](file:///Users/toby/pi/piwf-a9r-parallel/src/goal-campaign-prestart.ts#L19)",
+        "fileLine": "[src/goal-campaign.ts:1033–1081](file://$HOME/pi/piwf-a9r-parallel/src/goal-campaign.ts#L1033); [src/goal-campaign-prestart.ts:19–30](file://$HOME/pi/piwf-a9r-parallel/src/goal-campaign-prestart.ts#L19)",
         "scenario": "캠페인과 무관한 일반 root Goal을 재개한다. 같은 프로젝트의 오래된 다른 캠페인에 형식에 맞는 파일명을 가진 손상된 run-consent JSON이 하나 있으면, veto가 그 파일까지 파싱하다가 대상과 무관하게 예외를 던진다. 손상된 journal도 원본 계보가 없는 독립 root에 프로젝트 단위로 veto를 적용한다.",
         "impact": "정상 캠페인 기록이 공존하는 것만으로는 오탐이 없지만, 무관한 캠페인 기록 한 건의 손상으로 이전에 가능하던 독립 Goal의 제자리 재개까지 막힌다. 과금 우회는 아니다.",
         "minimalFix": "정확한 ID의 소속 증거와 대상에 연결될 가능성이 있는 구 기록을 우선 판독하라. 신뢰할 수 있는 실행 출처로 독립 Goal임을 확인한 대상에는 무관한 기록의 오류를 전파하지 않되, 실제 소속이 모호하면 계속 거절하라.",
@@ -107,7 +107,7 @@
         "id": "R5-03",
         "severity": "minor",
         "consequence": "halt-only",
-        "fileLine": "[src/extension.ts:5211–5234](file:///Users/toby/pi/piwf-a9r-parallel/src/extension.ts#L5211); [src/goal-campaign.ts:434–438](file:///Users/toby/pi/piwf-a9r-parallel/src/goal-campaign.ts#L434)",
+        "fileLine": "[src/extension.ts:5211–5234](file://$HOME/pi/piwf-a9r-parallel/src/extension.ts#L5211); [src/goal-campaign.ts:434–438](file://$HOME/pi/piwf-a9r-parallel/src/goal-campaign.ts#L434)",
         "scenario": "지원되는 비용 추정치 없는 플랜에서 건강한 shard가 1시간을 넘겨 실행된다. r4에서는 이 경우 시간 제한이 없었지만, r5는 살아 있는 watcher를 관측해도 1시간 기본값으로 취소하고 UNKNOWN 처리한다.",
         "impact": "기존에 허용된 장시간 플랜이 장애 없이도 중단될 수 있다. 확인된 고아를 정리하는 것과는 다른 동작이다.",
         "minimalFix": "추정치가 없는 플랜의 기존 동작을 보존하라. 기본 시간 제한을 제품 정책으로 넣을 경우 새 동의에 명시하고 해당 동의에 값을 묶어라.",

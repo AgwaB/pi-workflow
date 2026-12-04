@@ -33,7 +33,8 @@ import { assertCodeToolsCampaignAuthority, codeToolsApprovalRecord } from '../..
 const sha = b => createHash('sha256').update(b).digest('hex');
 const source = (path, text) => ({ path, bytes: Buffer.from(text), sha256: sha(text) });
 const QDOC = fileURLToPath(new URL('../../docs/qualification/QUALIFICATION-20261202.json', import.meta.url));
-const REF = '/Users/toby/pi/pi-workflow-analyze/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1/runtime/inputs/packet-B30.json';
+import { CODE_TOOLS_07H_ROOT } from '../../tools/release/code-tools-07h-fixtures.mjs';
+const REF = join(CODE_TOOLS_07H_ROOT, 'runtime/inputs/packet-B30.json');
 const profile = { id: 'sonnet55-high', provider: 'anthropic', model: 'claude-sonnet-5-5', effort: 'high' };
 const limits = { maxContextBytes: 131_072, maxContextTokens: 131_072, maxInitialContextBytes: 8192, maxHandoffBytesPerEdge: 512,
   maxAssistantToolBytes: 2048, maxToolResultBytes: 1024, framingReserveBytes: 2048, maxOutputTokens: 4096, maxRoleOutputBytes: 4096 };
@@ -312,7 +313,7 @@ test('S1: live refuses changed captured native plan or oracle before custody, Do
 });
 
 async function campaignFixture(t) {
-  const { buildPilot } = await import('../../tools/pilot/prepare-goal-codetools.mjs');
+  const { buildPilot } = await import('../../tools/release/prepare-goal-codetools.mjs');
   await mkdir(localTmp, { recursive: true });
   const root = await realpath(await mkdtemp(join(localTmp, 'code-pilot-')));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -549,7 +550,7 @@ test('v2 unknown settlement: null/blocked/orphan and lost wait use the shard who
 });
 
 async function run07hFakeLane(t, { main, prepare, campaign, runner, scorer, config, isolated } = {}) {
-  const { buildPilot, consentPreview } = prepare ?? await import('../../tools/pilot/prepare-goal-codetools.mjs');
+  const { buildPilot, consentPreview } = prepare ?? await import('../../tools/release/prepare-goal-codetools.mjs');
   const { collectPilotAnswer, scoreRaw07h } = scorer ?? await import('../../tools/release/score-code-tools-07h.mjs');
   await mkdir(localTmp, { recursive: true });
   const ws = main ? join(isolated, 'goal-code-main-01') : await realpath(await mkdtemp(join(localTmp, 'code-pilot-run-')));
@@ -558,8 +559,8 @@ async function run07hFakeLane(t, { main, prepare, campaign, runner, scorer, conf
     await unlock(ws); await rm(ws, { recursive: true, force: true });
   });
   const { files, cost } = buildPilot(config);
-  const cli = mode => JSON.parse(execFileSync(process.execPath, [join(isolated, 'tools/pilot/prepare-goal-codetools.mjs'), mode, ws], {
-    env: { HOME: isolated, PATH: '/usr/bin:/bin', TMPDIR: process.env.TMPDIR ?? '/private/tmp' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000,
+  const cli = mode => JSON.parse(execFileSync(process.execPath, [join(isolated, 'tools/release/prepare-goal-codetools.mjs'), mode, ws], {
+    env: { HOME: isolated, PATH: '/usr/bin:/bin', CODE_TOOLS_07H_ROOT, TMPDIR: process.env.TMPDIR ?? '/private/tmp' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000,
   }));
   if (main) assert.equal(cli('--create').shards, 18);
   else for (const [rel, bytes] of files) { await mkdir(dirname(join(ws, rel)), { recursive: true }); await writeFile(join(ws, rel), bytes, { mode: 0o644 }); }
@@ -658,9 +659,10 @@ test('main: 18 seeded shards, admission, shared consent and six fake-lane eviden
     await rm(isolated, { recursive: true, force: true });
   });
   const root = fileURLToPath(new URL('../../', import.meta.url));
-  for (const rel of ['.tmp/unit', 'tools/pilot']) await cp(join(root, rel), join(isolated, rel), { recursive: true });
+  await cp(join(root, '.tmp/unit'), join(isolated, '.tmp/unit'), { recursive: true });
   await mkdir(join(isolated, 'tools/release'), { recursive: true });
-  await cp(join(root, 'tools/release/score-code-tools-07h.mjs'), join(isolated, 'tools/release/score-code-tools-07h.mjs'));
+  for (const name of ['prepare-goal-codetools.mjs', 'code-main-07h-cost.mjs', 'score-code-tools-07h.mjs', 'code-tools-07h-fixtures.mjs'])
+    await cp(join(root, 'tools/release', name), join(isolated, 'tools/release', name));
   await mkdir(join(isolated, 'docs/approvals'), { recursive: true });
   await mkdir(join(isolated, 'docs/qualification'));
   await cp(QDOC, join(isolated, 'docs/qualification/QUALIFICATION-20261202.json'));
@@ -677,7 +679,7 @@ test('main: 18 seeded shards, admission, shared consent and six fake-lane eviden
   // Replace only a disposable test checkout's built allowlist, never the production pins or live sign-in.
   await writeFile(join(isolated, '.tmp/unit/goal-code-tools-qualification-pins.js'), `export const CODE_TOOLS_ANTHROPIC_MODELS = ${JSON.stringify(original.CODE_TOOLS_ANTHROPIC_MODELS)};\nexport const CODE_TOOLS_SIGN_IN = ${JSON.stringify(original.CODE_TOOLS_SIGN_IN)};\nexport const CODE_TOOLS_QUALIFICATION_PINS = ${JSON.stringify(pins)};\nexport const isCodeToolsAnthropicModel = m => CODE_TOOLS_ANTHROPIC_MODELS.includes(m);\n`);
   const load = p => import(pathToFileURL(join(isolated, p)).href);
-  const prepare = await load('tools/pilot/prepare-goal-codetools.mjs'), campaign = await load('.tmp/unit/goal-campaign.js');
+  const prepare = await load('tools/release/prepare-goal-codetools.mjs'), campaign = await load('.tmp/unit/goal-campaign.js');
   const runner = Object.assign({}, await load('.tmp/unit/goal-execution-code-tools-live.js'), await load('.tmp/unit/goal-execution-capture.js'),
     await load('.tmp/unit/goal-workflow-schema.js'));
   const scorer = await load('tools/release/score-code-tools-07h.mjs');

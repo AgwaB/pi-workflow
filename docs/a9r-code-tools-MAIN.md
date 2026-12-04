@@ -7,7 +7,7 @@
 지금은 두 문서가 없어 표 생성과 `--check`가 거절된다. Sonnet은 기존 `docs/qualification/QUALIFICATION-20261202.json` (`7f7fefc4f189…`) 그대로다. 아래는 **부모가** 승인과 로컬 pin을 확인하고 실행한다. 3 SDK stream calls / 무해한 고정 명령 두 개 / low / 최대 출력 256인 같은 probe다. 각 모델의 qualify는 유료이며 자동 재시도하지 않는다. `--model …`만 쓰면 무전송 dry-run이다.
 
 ```sh
-cd /Users/toby/pi/piwf-a9r-codetools
+cd $HOME/pi/piwf-a9r-codetools
 npm run test:build
 node tools/release/qualify-code-tools-binding.mjs --model claude-opus-5-5 --paid-confirm --date 20261203
 node tools/release/qualify-code-tools-binding.mjs --model claude-haiku-5-5 --paid-confirm --date 20261203
@@ -18,7 +18,7 @@ node tools/release/qualify-code-tools-binding.mjs --model claude-haiku-5-5 --pai
 ## 2. 표 생성(no model) 및 정확한 승인 기록 설치
 
 ```sh
-node tools/pilot/prepare-goal-codetools.mjs --create "$HOME/goal-code-main-01"
+node tools/release/prepare-goal-codetools.mjs --create "$HOME/goal-code-main-01"
 ```
 
 존재하지 않는 고정 workspace에만 생성된다. `SHARD-PLAN.json`, `COST-ESTIMATE.json`, `PRICES.json`, `CONSENT-PREVIEW.md`와 `OWNER-APPROVAL-CANDIDATE.json`을 검토한다. 기존 `docs/approvals/code-main-07h-01.json`은 owner 결정의 **실행 불가** pending 기록이다. qualification digest가 묶인 실제 표를 대조한 뒤, 부모가 정확한 승인 바이트를 설치하고 커밋한다:
@@ -37,9 +37,9 @@ git commit -m 'Seal the owner-approved 07h main table'
 ## 3. `--check` 후 Pi 실행, 실화면 대조, Run
 
 ```sh
-bash tools/pilot/goal-pi-codetools.sh --check "$HOME/goal-code-main-01"
+bash tools/release/goal-pi-codetools.sh --check "$HOME/goal-code-main-01"
 # 'Offline check passed' 이후 부모만:
-bash tools/pilot/goal-pi-codetools.sh "$HOME/goal-code-main-01"
+bash tools/release/goal-pi-codetools.sh "$HOME/goal-code-main-01"
 ```
 
 `--check`는 실제 qualification 사본/로컬 pin, 승인 바이트, 18개 W/R 관측과 세 모델의 converter·로컬 Docker 리허설을 확인한다(네트워크·모델 없음). Pi에서 `/workflow goal campaign SHARD-PLAN.json --stop-line 60`을 입력한다. `CONSENT-PREVIEW.md`와 같은 본문에서 표·shard 목록·승인 SHA, 모델/effort, pin/sign-in, 비용 시나리오·한도, 중지선이 맞을 때만 **Run**을 선택한다. 미리보기의 session pin/launch facts는 자리표시다. 실행 중 `/model`을 바꾸지 않는다. 캠페인/하네스 재시도 없음과 전송 내부 재시도 미계수는 별개다. 개별 최대 출력·명령과 누적 thinking이 한 context에 모두 들어간다는 보장은 없다.

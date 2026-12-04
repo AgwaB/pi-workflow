@@ -3,9 +3,9 @@
   "verification": {
     "status": "독립 읽기 전용 정적 검토. 명령, 빌드, 테스트, 장애 주입, 네트워크 호출을 실행하지 않았다.",
     "evidence": [
-      "[HEAD](file:///Users/toby/pi/piwf-a9r-parallel/.git/HEAD)와 [브랜치 ref](file:///Users/toby/pi/piwf-a9r-parallel/.git/refs/heads/master)에서 1a9b23a를 확인하고, 제공 diff를 현재의 관측·정산·취소·재개 코드와 대조했다.",
-      "[취소 회귀 테스트](file:///Users/toby/pi/piwf-a9r-parallel/test/unit/goal-jb-campaign-host-wait.test.mjs#L208)는 읽기 장애를 해제한 뒤 같은 ID에 stop-intent가 기록되는지를 검사한다. [고아 테스트](file:///Users/toby/pi/piwf-a9r-parallel/test/unit/goal-jb-campaign-host-wait.test.mjs#L234)는 Date.now만 한 시간 전진시켜 실제 시계 조건의 heartbeat 오인을 가린다.",
-      "[부모 테스트 기록](file:///Users/toby/pi/pi-workflow-analyze/.pi/agent/review-inputs/a9r-engine-todo-r6-20261203/parent-tests.txt)은 빌드 성공, 관련 527건 중 520 통과·0 실패·7 스킵을 보고한다. 독립 실행 결과가 아니다."
+      "[HEAD](file://$HOME/pi/piwf-a9r-parallel/.git/HEAD)와 [브랜치 ref](file://$HOME/pi/piwf-a9r-parallel/.git/refs/heads/master)에서 1a9b23a를 확인하고, 제공 diff를 현재의 관측·정산·취소·재개 코드와 대조했다.",
+      "[취소 회귀 테스트](file://$HOME/pi/piwf-a9r-parallel/test/unit/goal-jb-campaign-host-wait.test.mjs#L208)는 읽기 장애를 해제한 뒤 같은 ID에 stop-intent가 기록되는지를 검사한다. [고아 테스트](file://$HOME/pi/piwf-a9r-parallel/test/unit/goal-jb-campaign-host-wait.test.mjs#L234)는 Date.now만 한 시간 전진시켜 실제 시계 조건의 heartbeat 오인을 가린다.",
+      "[부모 테스트 기록](file://$HOME/pi/pi-workflow-analyze/.pi/agent/review-inputs/a9r-engine-todo-r6-20261203/parent-tests.txt)은 빌드 성공, 관련 527건 중 520 통과·0 실패·7 스킵을 보고한다. 독립 실행 결과가 아니다."
     ]
   },
   "blockers": [],
@@ -36,7 +36,7 @@
         "id": "R6-01",
         "severity": "minor",
         "consequence": "halt-only",
-        "fileLine": "[src/extension.ts:5215–5235](file:///Users/toby/pi/piwf-a9r-parallel/src/extension.ts#L5215), [5287–5307](file:///Users/toby/pi/piwf-a9r-parallel/src/extension.ts#L5287); [src/engine-wait.ts:20–32](file:///Users/toby/pi/piwf-a9r-parallel/src/engine-wait.ts#L20); [src/store.ts:1639–1666](file:///Users/toby/pi/piwf-a9r-parallel/src/store.ts#L1639), [4161–4195](file:///Users/toby/pi/piwf-a9r-parallel/src/store.ts#L4161)",
+        "fileLine": "[src/extension.ts:5215–5235](file://$HOME/pi/piwf-a9r-parallel/src/extension.ts#L5215), [5287–5307](file://$HOME/pi/piwf-a9r-parallel/src/extension.ts#L5287); [src/engine-wait.ts:20–32](file://$HOME/pi/piwf-a9r-parallel/src/engine-wait.ts#L20); [src/store.ts:1639–1666](file://$HOME/pi/piwf-a9r-parallel/src/store.ts#L1639), [4161–4195](file://$HOME/pi/piwf-a9r-parallel/src/store.ts#L4161)",
         "scenario": "비용 추정이 없는 캠페인에서 watcher와 실제 supervisor 및 작업 프로세스가 사라져도, 대기 중인 태스크 때문에 레코드는 `running`일 수 있다. 매번 `refreshRun`이 임시 lease를 잡아 `supervisor.json`을 갱신하고, lease를 놓은 뒤 고아 판정이 그 신선한 heartbeat를 생존 증거로 읽는다. 추가 테스트는 Date.now만 전진시키지만 heartbeat 시각은 `new Date()`로 기록해, 방금 쓴 heartbeat도 오래된 것으로 보이게 한다.",
         "impact": "읽기는 성공하므로 30회 실패 보류가 발동하지 않고, r6에는 기본 마감도 없어 같은 shard가 자동 정산되지 않을 수 있다. 다음 shard도 시작되지 않는다. ID는 남으므로 사용자 취소 경로가 사라지는 것은 아니다.",
         "minimalFix": "캠페인 고아 판정에서 관측용 refresh가 남긴 heartbeat를 실제 감독 증거에서 제외하라. 현재 watcher, 살아 있는 실행 lease, 작업 프로세스는 계속 인정하되, 시계 오프셋 없이 watcher와 실행 lease를 제거한 뒤 자동 UNKNOWN 정산되는지 검사하라."
@@ -45,7 +45,7 @@
         "id": "R6-02",
         "severity": "minor",
         "consequence": "halt-only",
-        "fileLine": "[src/goal-campaign.ts:1064–1096](file:///Users/toby/pi/piwf-a9r-parallel/src/goal-campaign.ts#L1064); [src/extension.ts:4696–4703](file:///Users/toby/pi/piwf-a9r-parallel/src/extension.ts#L4696), [5840–5850](file:///Users/toby/pi/piwf-a9r-parallel/src/extension.ts#L5840)",
+        "fileLine": "[src/goal-campaign.ts:1064–1096](file://$HOME/pi/piwf-a9r-parallel/src/goal-campaign.ts#L1064); [src/extension.ts:4696–4703](file://$HOME/pi/piwf-a9r-parallel/src/extension.ts#L4696), [5840–5850](file://$HOME/pi/piwf-a9r-parallel/src/extension.ts#L5840)",
         "scenario": "저장된 정의를 `/workflow goal run`으로 실행한 독립 Goal을 같은 세션에서 재개한다. 다른 캠페인의 `1.consent.json` 하나가 파싱 가능한 `{}`이고 저널은 정상이다. r5는 스키마가 다른 레코드를 건너뛰었지만, r6는 이를 인벤토리 손상으로 표시한다. 정상적으로 캡처된 `/workflow run …` 명령 해시는 고정 `/workflow goal` 해시가 아니므로 재개가 거절된다.",
         "impact": "대상과 무관한 단일 손상으로 이전에 가능했던 독립 Goal 제자리 재개가 막힌다. 과금 우회는 아니다.",
         "minimalFix": "저장된 정의를 실행한 독립 Goal의 출처도 확인하라. 기존 기록은 검증된 launch 명령의 종류만 내부에서 구분하고, 명령 원문은 노출하지 않는다. 정확한 shard ID와 구 소속 증거의 거절 우선순위는 유지한다."

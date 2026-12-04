@@ -18,9 +18,9 @@
 ## (i) 사전 점검 — 무모델·무네트워크
 
 ```sh
-cd /Users/toby/pi/piwf-a9r-codetools
+cd $HOME/pi/piwf-a9r-codetools
 npm run test:build
-bash tools/pilot/goal-pi-codetools.sh --check
+bash tools/release/goal-pi-codetools.sh --check
 ```
 
 세 단계가 모두 `[v]`이고 마지막 줄이 `Offline check passed (...goal-code-pilot-01)`여야 한다.
@@ -31,7 +31,7 @@ bash tools/pilot/goal-pi-codetools.sh --check
 ## (ii) 파일럿 Pi 실행 → 캠페인 명령 → 동의 확인 → Run
 
 ```sh
-bash tools/pilot/goal-pi-codetools.sh
+bash tools/release/goal-pi-codetools.sh
 ```
 
 같은 점검을 다시 통과하면 `~/goal-code-pilot-01`에서 CT Pi host를 exclusive launch로 띄운다(`--no-extensions -e <pinned sign-in entry> -e <checkout>/src/extension.ts`, 자식 pi는 CT bundle, `PI_CODING_AGENT_DIR=~/.pi/agent`). Pi 안에서:
@@ -52,7 +52,7 @@ Pi 세션의 현재 모델이 캠페인 `pin`(launch facts)으로 봉인되므�
 ## (iii) 끝난 뒤 채점 — 무모델, 로컬 고정 Docker
 
 ```sh
-cd /Users/toby/pi/piwf-a9r-codetools
+cd $HOME/pi/piwf-a9r-codetools
 node tools/release/score-code-tools-07h.mjs --campaign ~/goal-code-pilot-01 <campaign-id>
 # 또는 한 run만: node tools/release/score-code-tools-07h.mjs --run ~/goal-code-pilot-01 <goal-run-id>
 ```

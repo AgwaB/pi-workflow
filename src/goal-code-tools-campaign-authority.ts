@@ -7,9 +7,11 @@ import { fileURLToPath } from 'node:url';
 
 type ApprovalData = { tableId: string; tableSha256: string; shardListSha256: string; structures: readonly string[];
   models: readonly string[]; efforts: readonly string[]; repetitions: number; runs: number; perRunCeiling: number };
-export function codeToolsApprovalRecord(plan: ApprovalData, workspace: string, approvedBy: string) {
+export function codeToolsApprovalRecord(plan: ApprovalData, workspace: string, approvedBy: string, legacyAbsolutePath = false) {
   const { tableId, tableSha256, shardListSha256, structures, models, efforts, repetitions, runs, perRunCeiling } = plan;
-  return { schema: 'code-tools-campaign-approval-v1', tableId, workspace, tableSha256, shardListSha256,
+  // Bind exactly the same absolute physical path without publishing its home-directory spelling.
+  const location = legacyAbsolutePath ? { workspace } : { workspaceSha256: createHash('sha256').update(workspace, 'utf8').digest('hex') };
+  return { schema: 'code-tools-campaign-approval-v1', tableId, ...location, tableSha256, shardListSha256,
     structures: [...structures], models: [...models], efforts: [...efforts], repetitions, runs, perRunCeiling, approvedBy };
 }
 function approvalDir() {
@@ -31,8 +33,8 @@ export function assertCodeToolsOwnerApproval(plan: ApprovalData, workspace: stri
     if (!file.isFile() || file.nlink !== 1 || file.size > 16_384 || (file.mode & 0o022)) throw new Error();
     const bytes = readFileSync(path);
     const raw = JSON.parse(bytes.toString('utf8'));
-    if (!/^owner \d{4}-\d{2}-\d{2} \(.+\)$/u.test(raw.approvedBy) || typeof raw.approvedBy !== 'string'
-      || canonical(raw) !== canonical(codeToolsApprovalRecord(plan, workspace, raw.approvedBy))) throw new Error();
+    if (typeof raw.approvedBy !== 'string' || !/^owner \d{4}-\d{2}-\d{2} \(.+\)$/u.test(raw.approvedBy)
+      || canonical(raw) !== canonical(codeToolsApprovalRecord(plan, workspace, raw.approvedBy, Object.hasOwn(raw, 'workspace')))) throw new Error();
     return createHash('sha256').update(bytes).digest('hex');
   } catch { throw new Error('GOAL_CODE_TOOLS_APPROVAL_REQUIRED'); }
 }

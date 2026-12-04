@@ -8,7 +8,8 @@ import { CODE_TOOLS_IMAGE_ID, codeToolsInputManifestSha256, createCodeToolsDocke
   materializeCodeToolsInput, runSealedCodeTool } from '../../.tmp/unit/goal-execution-code-tools-docker.js';
 import { codeToolsSha256 } from '../../.tmp/unit/goal-execution-code-tools-contract.js';
 
-const source = '/Users/toby/pi/pi-workflow-analyze/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1/runtime/inputs/candidate';
+import { CODE_TOOLS_07H_ROOT } from './code-tools-07h-fixtures.mjs';
+const source = join(CODE_TOOLS_07H_ROOT, 'runtime/inputs/candidate');
 const [dockerPath, endpoint] = process.argv.slice(2);
 assert.ok(dockerPath && endpoint && process.argv.length === 4, 'usage: node tools/release/check-code-tools-docker-local.mjs /absolute/docker unix:///local/socket');
 const tmp = fileURLToPath(new URL('../../.tmp/', import.meta.url));

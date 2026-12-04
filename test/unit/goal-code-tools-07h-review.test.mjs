@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { CODE_TOOLS_07H_ROOT } from '../../tools/release/code-tools-07h-fixtures.mjs';
 import { inspectCodeTools07hFormat, reviewCodeTools07hEvidence, ANSWER_SCHEMA_07H_SHA256 } from '../../tools/release/review-code-tools-07h.mjs';
 
 const available = process.platform === 'darwin' && existsSync('/opt/homebrew/bin/python3') &&
-  existsSync('/Users/toby/pi/pi-workflow-analyze/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1/run.py');
+  existsSync(join(CODE_TOOLS_07H_ROOT, 'run.py'));
 
 test('07h data-only bridge uses the pinned formatter and strict legacy schema; no reproduction is executed', { skip: !available }, () => {
   const raw = { findings: [{ file: 'tornado/demo.py', line_start: 1, line_end: 1, function: 'demo', claim: 'Synthetic test record',

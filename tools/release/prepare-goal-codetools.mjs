@@ -25,7 +25,7 @@ export const SMOKE_CONFIG = Object.freeze({ workspace: join(homedir(), 'goal-cod
 export const MAIN_CONFIG = Object.freeze({ workspace: join(homedir(), 'goal-code-main-01'), tableId: 'code-main-07h-01',
   structures: Object.freeze(['S0', 'M0']), repetitions: 3, stopLineUsd: 60 });
 export const MAIN_APPROVED_BY = 'owner 2026-12-03 (A안 18회, 예상 $30~50, 중지선 $60)';
-const R = '/Users/toby/pi/pi-workflow-analyze/reports/analysis/hard-tasks-20261111/code-python-07h-claude-v1';
+import { CODE_TOOLS_07H_ROOT as R } from './code-tools-07h-fixtures.mjs';
 const PINNED = Object.freeze({
   [`${R}/runtime/inputs/packet-B30.json`]: '6f3d2e535032962d98c7e8f2ba640b4150ceffb697d78e462105a339c8133b2d',
   [`${R}/runtime/inputs/task/ANSWER-SCHEMA.json`]: '92222f8e270e2866cb829179cf773a4d2bcc2e898885327de945ed70ccd7b180',
@@ -198,6 +198,7 @@ export function buildPilot({ tableId = SMOKE_CONFIG.tableId, structures = SMOKE_
   const cost = main ? mainCostEstimate(table, LIMITS, ORCHESTRATION, s =>
     codeToolsPrice({ limits: LIMITS }, s.structure, hostFor(s.maxModelTurns, profiles.find(p => p.id === s.profileId).model))) : costEstimate(table);
   add('COST-ESTIMATE.json', json(cost));
+  // Historical generator identity is retained for byte-exact verification of existing plans.
   const shardPlan = { schema: 'science-shard-plan-v2', generatedBy: 'tools/pilot/prepare-goal-codetools.mjs (no model calls)', modelCalls: 0,
     ...(main ? { qualifications } : { qualification: qualifications[PROFILE.model] }),
     costEstimate: { path: 'COST-ESTIMATE.json', sha256: codeToolsSha256(files.get('COST-ESTIMATE.json')) },

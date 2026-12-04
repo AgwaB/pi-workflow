@@ -6,7 +6,7 @@
 # Paid model turns start only after the campaign consent screen (Run) inside Pi.
 set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
-NODE=/Users/toby/.nvm/versions/node/v24.22.2/bin/node
+NODE="$HOME/.nvm/versions/node/v24.22.2/bin/node"
 DOCKER=/opt/homebrew/bin/docker
 CHECK=0
 if [[ "${1:-}" == --check ]]; then CHECK=1; shift; fi
@@ -22,11 +22,11 @@ WS="$1"; shift
 [[ -f "$ROOT/.tmp/unit/goal-execution-code-tools-live.js" ]] || { printf '%s\n' 'Run `npm run test:build` in the checkout first.' >&2; exit 1; }
 clean=(/usr/bin/env -i "HOME=$HOME" PATH=/usr/bin:/bin TMPDIR=/private/tmp LANG=C)
 echo "== 1/3 code-tools table: byte-exact re-derivation, admission, owner approval, consent preview =="
-"${clean[@]}" "$NODE" "$ROOT/tools/pilot/prepare-goal-codetools.mjs" --verify "$WS"
+"${clean[@]}" "$NODE" "$ROOT/tools/release/prepare-goal-codetools.mjs" --verify "$WS"
 [[ -x "$DOCKER" && -S "$HOME/.docker/run/docker.sock" ]] || { echo 'Missing local Docker CLI/socket.' >&2; exit 1; }
 echo "== 2/3 qualification, pinned sign-in identity, CT Pi host, Docker presence =="
 FACT_POLICY='(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal "/dev/null"))(deny file-read-data (regex #"/(auth[.]json|anthropic-auth-[^/]*[.]json|[.]env[^/]*|[Mm][Cc][Pp][^/]*[.]json|[^/]+[.](pem|key|p12))$"))'
-FACTS=$("${clean[@]}" /usr/bin/sandbox-exec -p "$FACT_POLICY" "$NODE" "$ROOT/tools/pilot/check-goal-codetools.mjs" "$WS") || { printf '%s\n' "$FACTS" >&2; echo 'Check failed: do not start.' >&2; exit 1; }
+FACTS=$("${clean[@]}" /usr/bin/sandbox-exec -p "$FACT_POLICY" "$NODE" "$ROOT/tools/release/check-goal-codetools.mjs" "$WS") || { printf '%s\n' "$FACTS" >&2; echo 'Check failed: do not start.' >&2; exit 1; }
 "${clean[@]}" "$NODE" -e 'for (const c of JSON.parse(process.argv[1]).checks) console.log(`  [${c.ok ? "v" : "x"}] ${c.label}${c.detail ? ` (${c.detail})` : ""}`)' "$FACTS"
 echo "== 3/3 pinned converter tool surface + fixed Docker rehearsal (no provider request) =="
 MODELS=$("${clean[@]}" "$NODE" -e 'console.log(JSON.parse(process.argv[1]).launch.models.join(" "))' "$FACTS")

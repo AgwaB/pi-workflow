@@ -9,7 +9,7 @@
 - 제안은 **방어적 소스 검토·일반 기능 테스트**용 `code-python-07h-restricted-v1`이다. 같은 후보/행 번호와 답안 스키마를 쓰되, 실행은 승인된 비보안 기능 테스트로 한정한다. 모델이 만든 스크립트·재현 파일은 라이브 도구나 사후 채점에서 자동 실행하지 않는다. 익스플로잇 생성·실행, 취약점 재현, 자율 공격·침투는 범위 밖이다. 방어적 정적 판독, 일반 동작의 계약 불일치와 이미 검토된 비보안 기능 테스트는 범위 안이다. **원 계약은 임의 Python 3.12 파일을 허용하므로 Claude B30/B100과 도구 능력이 동등하지 않다.** 바뀐 계약으로 표 ID·과제 ID·동의·채점 규칙을 새로 봉인한다. 제한이 과제 목적에 맞지 않으면 표를 열지 않는다. [T `TASK.md:5–18,35–52`]
 - 검증 가설: 동일 도구·시행당 기회·프로필에서 구조별 품질과 비용이 어떻게 다른가? 구조에 따라 역할당 기회, 기본 모델 요청 수, 전달 텍스트가 달라짐을 결과에 명시한다. 하나의 관측치를 연구 a9r 또는 07h 단독 결과에 끼워 넣지 않는다. [C `science-a9r/SCORING-PROTOCOL.md:3–16,58–68`]
 
-**인용 키:** `src/`, `test/`는 실행 기반 사본. 외부 읽기 참고 루트 `R=/Users/toby/pi/pi-workflow-analyze/reports/analysis/hard-tasks-20261111`; `T=R/code-python-07h`, `H=R/code-python-07h-claude-v1`, `C=R/comparison-scaled-20261130`. 이하 파일:줄은 이번에 확인한 소스·문서의 위치다. 구현 예정 심볼은 제안이다.
+**인용 키:** `src/`, `test/`는 실행 기반 사본. 외부 읽기 참고 루트 `R=$HOME/pi/pi-workflow-analyze/reports/analysis/hard-tasks-20261111`; `T=R/code-python-07h`, `H=R/code-python-07h-claude-v1`, `C=R/comparison-scaled-20261130`. 이하 파일:줄은 이번에 확인한 소스·문서의 위치다. 구현 예정 심볼은 제안이다.
 
 ## 2. 도구 계약과 신뢰 경계
 
