@@ -60,7 +60,7 @@
         "id": "A9R-01",
         "severity": "major",
         "consequence": "spend-risk",
-        "fileLine": "[src/goal-campaign.ts:2652–2675](file:///Users/toby/pi/piwf-goal-integration-20261204/src/goal-campaign.ts#L2652), [src/goal-campaign.ts:1198–1216](file:///Users/toby/pi/piwf-goal-integration-20261204/src/goal-campaign.ts#L1198)",
+        "fileLine": "[src/goal-campaign.ts:2652–2675](file://$HOME/pi/piwf-goal-integration-20261204/src/goal-campaign.ts#L2652), [src/goal-campaign.ts:1198–1216](file://$HOME/pi/piwf-goal-integration-20261204/src/goal-campaign.ts#L1198)",
         "scenario": "실행 중인 v2 캠페인에 cancel을 보낼 때, 목록에 잡힌 저널 파일 하나의 읽기가 실패합니다. 통합된 requestControl은 표식을 쓰기 전에 goalCampaignSuccessor와 readJournal을 호출합니다. 예외가 나면 표식 기록과 starting 신호 중단 모두 실행되지 않습니다.",
         "impact": "계획·원장과 독립적으로 먼저 기록되던 v2 취소가 저널 가용성에 의존합니다. 취소 오류가 표시되더라도 실행 중인 원래 호스트에는 취소가 전달되지 않아 기존 승인 한도 안에서 유료 요청이 더 나갈 수 있습니다.",
         "minimalFix": "정확한 캠페인 신원을 확인한 뒤, control lease 안에서 v2 취소 표식을 먼저 내구적으로 기록하고 starting 신호를 중단하세요. 승계·저널·원장 판독은 그 뒤에 수행하고, 확인된 후속자가 있으면 별도 취소 대상으로 안내하세요."
@@ -69,7 +69,7 @@
         "id": "A9R-02",
         "severity": "major",
         "consequence": "spend-risk",
-        "fileLine": "[src/extension.ts:5287–5308](file:///Users/toby/pi/piwf-goal-integration-20261204/src/extension.ts#L5287), [src/goal-campaign.ts:2336–2359](file:///Users/toby/pi/piwf-goal-integration-20261204/src/goal-campaign.ts#L2336), [src/engine.ts:2441–2458](file:///Users/toby/pi/piwf-goal-integration-20261204/src/engine.ts#L2441)",
+        "fileLine": "[src/extension.ts:5287–5308](file://$HOME/pi/piwf-goal-integration-20261204/src/extension.ts#L5287), [src/goal-campaign.ts:2336–2359](file://$HOME/pi/piwf-goal-integration-20261204/src/goal-campaign.ts#L2336), [src/engine.ts:2441–2458](file://$HOME/pi/piwf-goal-integration-20261204/src/engine.ts#L2441)",
         "scenario": "통합으로 v2 재연결 관측에도 watchdog이 적용됩니다. 다른 Pi가 기존 호스트에서 살아 있는 Goal을 관찰하다 deadline을 넘기면, 원본 호스트 검사가 stop-intent 기록 전에 실패할 수 있습니다. watchdog은 예외를 버리고 강제 UNKNOWN을 반환하며, 관측 분기는 해당 행을 최종 정산합니다.",
         "impact": "캠페인은 정지한 것으로 표시되지만, 해당 Goal에 내구적 stop-intent가 없고 원래 호스트는 기존 승인 범위 안에서 계속 요청을 보낼 수 있습니다. 이후 캠페인 cancel의 활성 목록에서도 최종 UNKNOWN 행의 ID가 빠집니다.",
         "minimalFix": "watchdog도 명시적 캠페인 cancel처럼 호스트 확인 전에 정확한 ID의 stop-intent를 기록하세요. 기록 실패 또는 실행 생존 상태에서는 ID를 열린 취소 대상으로 유지하고, 중단 확인 후 한 번만 최종 정산하세요."
@@ -78,7 +78,7 @@
         "id": "A9R-03",
         "severity": "minor",
         "consequence": "integrity",
-        "fileLine": "[docs/review/main-r4-review.json:6–9](file:///Users/toby/pi/piwf-goal-integration-20261204/docs/review/main-r4-review.json#L6), [docs/review/mainprep-r3-review.json:83–87](file:///Users/toby/pi/piwf-goal-integration-20261204/docs/review/mainprep-r3-review.json#L83)",
+        "fileLine": "[docs/review/main-r4-review.json:6–9](file://$HOME/pi/piwf-goal-integration-20261204/docs/review/main-r4-review.json#L6), [docs/review/mainprep-r3-review.json:83–87](file://$HOME/pi/piwf-goal-integration-20261204/docs/review/mainprep-r3-review.json#L83)",
         "scenario": "d6444c7가 과거 검토 링크의 홈 경로만 마스킹한 것이 아니라, 과거 checkout과 줄 번호를 유지한 채 tools/pilot을 통합 후의 tools/release로 바꿨습니다.",
         "impact": "판정 텍스트와 실행 승인 게이트는 그대로지만, 과거 검토가 실제로 읽은 리비전의 증거 위치를 링크로 추적하기 어려워졌습니다.",
         "minimalFix": "과거 검토에는 당시 커밋과 당시 저장소 내 경로·줄 번호를 유지하고 로컬 루트만 마스킹하세요. 현재 도구 위치가 필요하면 별도 링크로 표시하세요."
