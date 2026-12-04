@@ -3,6 +3,16 @@ import { test } from "node:test";
 import { summarizeOrdinaryWorkflowGoal } from "../../.tmp/unit/goal-workflow-commands.js";
 
 const criterion = id => ({ id, verifier: { kind: "deterministic" } });
+/** Runs check with PI_WORKFLOW_GOAL_APPROVAL set to value (undefined: unset, the optional default). */
+function withApproval(value, check) {
+  const prior = process.env.PI_WORKFLOW_GOAL_APPROVAL;
+  if (value === undefined) delete process.env.PI_WORKFLOW_GOAL_APPROVAL;
+  else process.env.PI_WORKFLOW_GOAL_APPROVAL = value;
+  try { check(); } finally {
+    if (prior === undefined) delete process.env.PI_WORKFLOW_GOAL_APPROVAL;
+    else process.env.PI_WORKFLOW_GOAL_APPROVAL = prior;
+  }
+}
 function status({ runStatus = "completed", state = "engine:achieved", taskStatus = "completed", statusDetail = "goal_achieved",
   message = null, verdicts = ["met"], originApply = null, recoveredBy = null, currentWork = [], generation = 1,
   liveInSession = false, resumeBlocker = null } = {}) {
@@ -66,12 +76,19 @@ test("a stopped Goal continues with resume in its own session and with recover a
     verdicts: ["unknown"], liveInSession: live }));
   // Both say "continue"; only one that cannot pick up in place says it starts again and asks again.
   assert.match(stopped(true), /^Next: to continue, ask Pi to continue it$/m);
-  assert.match(stopped(false), /^Next: to continue, ask Pi to continue it \(it starts again from where it stopped, after you confirm\)$/m);
-  const exhausted = summarizeOrdinaryWorkflowGoal(status({ runStatus: "failed", state: "engine:not-achieved", taskStatus: "failed",
+  const exhausted = () => summarizeOrdinaryWorkflowGoal(status({ runStatus: "failed", state: "engine:not-achieved", taskStatus: "failed",
     statusDetail: "launch_failed", message: "Root replan exhausted: unchanged failed candidate", verdicts: ["not-met"],
     liveInSession: true }));
-  assert.match(exhausted, /^Next: to continue, ask Pi to continue it \(it starts again from where it stopped, after you confirm\)$/m,
-    "a finished run cannot resume even in its own session");
+  withApproval("required", () => {
+    assert.match(stopped(false), /^Next: to continue, ask Pi to continue it \(it starts again from where it stopped, after you confirm\)$/m);
+    assert.match(exhausted(), /^Next: to continue, ask Pi to continue it \(it starts again from where it stopped, after you confirm\)$/m,
+      "a finished run cannot resume even in its own session");
+  });
+  // Approval is optional by default: nothing asks again, so the next step does not promise a confirmation.
+  withApproval(undefined, () => {
+    assert.match(stopped(false), /^Next: to continue, ask Pi to continue it \(it starts again from where it stopped\)$/m);
+    assert.match(exhausted(), /^Next: to continue, ask Pi to continue it \(it starts again from where it stopped\)$/m);
+  });
 });
 
 test("list shows one readable line per Goal run", async () => {
@@ -93,13 +110,19 @@ test("list shows one readable line per Goal run", async () => {
 test("a stopped run that cannot resume points to recover, with the reason", async () => {
   const { goalControlMessage } = await import("../../.tmp/unit/goal-workflow-commands.js");
   const blocker = "a model request was cut off when the Goal stopped, so its usage is unknown";
-  const text = summarizeOrdinaryWorkflowGoal(status({ runStatus: "interrupted", state: "engine:unknown",
+  const summary = () => summarizeOrdinaryWorkflowGoal(status({ runStatus: "interrupted", state: "engine:unknown",
     taskStatus: "interrupted", statusDetail: "workflow_stopped", message: "Workflow stopped by user request",
     verdicts: ["unknown"], liveInSession: true, resumeBlocker: blocker }));
-  assert.match(text, new RegExp(`^Next: to continue, ask Pi to continue it \\(it starts again from where it stopped, after you confirm; it cannot pick up in place: ${blocker}\\)$`, "m"));
-  const reply = goalControlMessage("pause", { runId: "workflow_s", name: "csv-parser", status: "interrupted" }, blocker);
-  assert.match(reply, /It cannot pick up in place because a model request was cut off/);
-  assert.match(reply, /ask Pi to continue it: it starts again from where it stopped, after you confirm\.$/);
+  const reply = () => goalControlMessage("pause", { runId: "workflow_s", name: "csv-parser", status: "interrupted" }, blocker);
+  withApproval("required", () => {
+    assert.match(summary(), new RegExp(`^Next: to continue, ask Pi to continue it \\(it starts again from where it stopped, after you confirm; it cannot pick up in place: ${blocker}\\)$`, "m"));
+    assert.match(reply(), /It cannot pick up in place because a model request was cut off/);
+    assert.match(reply(), /ask Pi to continue it: it starts again from where it stopped, after you confirm\.$/);
+  });
+  withApproval(undefined, () => {
+    assert.match(summary(), new RegExp(`^Next: to continue, ask Pi to continue it \\(it starts again from where it stopped; it cannot pick up in place: ${blocker}\\)$`, "m"));
+    assert.match(reply(), /ask Pi to continue it: it starts again from where it stopped\.$/);
+  });
 });
 
 test("the resume blocker is read from the stopped run's records", async () => {

@@ -394,6 +394,38 @@ test('campaign admission: owner approval, exact shard list and qualified binding
   void readFile;
 });
 
+test('v2 campaign Run and resume ignore optional ordinary approval; dismissal starts nothing', { skip: !existsSync(REF) }, async t => {
+  const { workflowGoalCampaignCommand, goalCampaignRunnerForTests } = await import('../../.tmp/unit/extension.js');
+  const prior = process.env.PI_WORKFLOW_GOAL_APPROVAL;
+  process.env.PI_WORKFLOW_GOAL_APPROVAL = 'optional';
+  t.after(() => { if (prior === undefined) delete process.env.PI_WORKFLOW_GOAL_APPROVAL; else process.env.PI_WORKFLOW_GOAL_APPROVAL = prior; });
+  const { root, plan, terms, approve } = await campaignFixture(t);
+  await approve();
+  const asked = [], notices = [];
+  const api = { getThinkingLevel: () => 'high' };
+  const ctx = { cwd: root, hasUI: true, mode: 'tui', model: { provider: profile.provider, id: profile.model },
+    modelRegistry: { getAvailable: () => [] }, ui: { notify: message => notices.push(message),
+      select: async (title, actions) => { asked.push({ title, actions }); return undefined; } } };
+  const run = args => workflowGoalCampaignCommand(args, ctx, api, { runtime: {} });
+  await run('SHARD-PLAN.json --stop-line 30');
+  assert.match(asked[0]?.title ?? notices.join('\n'), /^Run this code-tools campaign \(paid, qualified binding\)/);
+  assert.deepEqual(asked[0].actions, ['Run', 'Change', 'Cancel']);
+  assert.equal(existsSync(join(root, '.pi', 'workflow-campaigns')), false);
+  assert.equal(goalCampaignRunnerForTests(root), undefined);
+
+  const store = await createGoalCampaign(root, plan, terms, Date.now()); // synthetic prior Run; no launch
+  const before = await store.readLedger();
+  await run(`resume ${store.campaignId}`);
+  assert.equal(asked.length, 2);
+  assert.match(asked[1].title, /^Resume this campaign\?/);
+  assert.deepEqual(asked[1].actions, ['Run', 'Cancel']);
+  assert.equal(goalCampaignRunnerForTests(root), undefined);
+  assert.deepEqual(await store.readLedger(), before);
+  const reopened = await openGoalCampaign(root, store.campaignId);
+  await assert.rejects(stepGoalCampaign(reopened, { currentBindingSha256: () => goalCampaignBindingNow(plan.planPath, terms),
+    start: () => assert.fail('no port start from a reopened v2 campaign without Run'), observe: () => null }), /needs Run consent/);
+});
+
 test('S1: matching bytes at a different native/oracle path and verifier argv drift are refused', { skip: !existsSync(REF) }, async t => {
   const { root, plan, approve } = await campaignFixture(t);
   await approve();

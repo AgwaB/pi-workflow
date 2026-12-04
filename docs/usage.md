@@ -297,8 +297,12 @@ consent or launch providers. Existing files are not silently overwritten.
 Typing `/workflow goal ` suggests its subcommands, and `/workflow goal run `
 suggests saved workflow names.
 
-**Consent screen.** Running a Goal shows one plain-language summary titled *Run
-this Goal?* above the choices *Run*, *Change* and *Cancel*. *Change* never starts
+**Consent screen.** An ordinary Goal shows its summary and starts without a click by
+default. Set `PI_WORKFLOW_GOAL_APPROVAL=required` to ask first. Paid execution
+(`paidApproval: "required"`) and campaigns always require the person to choose
+*Run*, including on resume. A code-tools campaign's owner approval record does
+not replace that choice. When approval is required, the Goal shows the summary
+titled *Run this Goal?* above *Run*, *Change* and *Cancel*. *Change* never starts
 anything: for a draft prepared by Pi it hands your change back to Pi; elsewhere it
 leaves your change in the editor to send. The summary reads top to bottom: the name
 and request, when it is finished (each check as a sentence: the command and its
@@ -309,8 +313,8 @@ requests in total, tries, and one estimated cost line — an upper-bound estimat
 list price, not a spending cap; unknown prices refuse paid requests), *Safety* (where
 it runs and what happens to your files), other workflows it may run, for a recovery
 what it continues from, and one closing sentence. Technical detail (container image,
-byte sizes, counting level) is listed last under *Details*. Nothing is sent
-to a model before you confirm. The consent stays bound to the exact definition,
+byte sizes, counting level) is listed last under *Details*. When *Run* is required,
+no Goal requests are sent before you choose it. The consent stays bound to the exact definition,
 which remains in the saved file and the run record. While a
 Goal runs, the *Active workflows* line below the editor shows its attempt, phase and
 elapsed time, for example `● Goal csv-parser · attempt 2 · verifying · 2m` (outside
@@ -1891,7 +1895,7 @@ Scope order is agent frontmatter fallback < `defaults.tools` < stage `tools`: th
 
 - `/workflow` is an orchestrator, not an OS sandbox.
 - Workers run through `@agwab/pi-subagent`; sandbox/worktree behavior follows that package.
-- The bundled engine is pinned by the lockfile to `@agwab/pi-subagent` 0.7.2. Its `metadata.outputPartial: true` marks unverified recovery text from a failed/cancelled attempt. Workflow retains that text for diagnosis but never promotes it to successful output or artifact-graph salvage, even if it contains valid-looking output sections. This is distinct from explicitly declared streaming `<partial-control>` publications. Engine tool `answerPreview` is not a workflow result: workflow consumes the artifact-backed code API.
+- The bundled engine is pinned by the lockfile to `@agwab/pi-subagent` 0.8.4. Its `metadata.outputPartial: true` marks unverified recovery text from a failed/cancelled attempt. Workflow retains that text for diagnosis but never promotes it to successful output or artifact-graph salvage, even if it contains valid-looking output sections. This is distinct from explicitly declared streaming `<partial-control>` publications. Engine tool `answerPreview` is not a workflow result: workflow consumes the artifact-backed code API.
 - Workflow tool lists can only narrow agent-declared tool authority, even when object-form provider metadata is used.
 - `readOnly: true` is a safety declaration used for capability/worktree classification; it does not isolate the filesystem or make mutation-capable tools safe.
 - Write-capable workflows should use managed worktrees in git repositories.

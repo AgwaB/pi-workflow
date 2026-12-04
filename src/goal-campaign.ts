@@ -2531,7 +2531,7 @@ async function settleOwnedRun(store: GoalCampaignStore, ledger: GoalCampaignLedg
 }
 
 async function observeCodeToolsUnknown(port: Pick<GoalCampaignRunPort, 'observe'>, id: string): Promise<GoalCampaignRunOutcome | null> {
-	try { const observed = await port.observe(id); return observed && { ...observed, status: 'unknown' }; }
+	try { const observed = await port.observe(id); return observed && observed.status !== "running" ? { ...observed, status: "unknown" } : null; }
 	catch { return null; }
 }
 
@@ -2702,6 +2702,10 @@ export async function createGoalCampaign(cwd: string, plan: GoalCampaignPlan, te
 
 async function createLocked(...args: Parameters<typeof publishCampaign>): Promise<GoalCampaignStore> {
 	const [cwd, plan, terms] = args;
+	if ((plan.codeTools || plan.shards.some(s => s.codeTools)) && !goalCampaignCodeToolsQualified(plan.shards))
+		return refuse("code-tools paid campaigns are disabled");
+	// Authenticate the caller's DTO before using it to compute or reserve a campaign ID.
+	if (plan.codeTools) assertGoalCampaignCodeToolsApproval(plan, await realpath(cwd));
 	const dir = journalDir(join(resolve(cwd), ".pi"), plan.tableSha256);
 	return await withTableCreationLease(cwd, dir, async () => {
 		const intent = await readTableForkIntent(dir);
@@ -2721,10 +2725,7 @@ async function publishCampaign(cwd: string, plan: GoalCampaignPlan, terms: GoalC
 	/** LD: unknown-trial cells re-bounded under the corrected bound rule (journaled rules-amendment): carried at the new cost. */
 	rebounds?: readonly GoalCampaignRebound[],
 	publication?: { readonly kind: ContinuationKind; readonly cause: GoalCampaignJournalEntry }): Promise<GoalCampaignStore> {
-	if ((plan.codeTools || plan.shards.some(s => s.codeTools)) && !goalCampaignCodeToolsQualified(plan.shards))
-		return refuse("code-tools paid campaigns are disabled");
 	if (plan.codeTools) {
-		assertGoalCampaignCodeToolsApproval(plan, await realpath(cwd));
 		// Re-derive from pinned files at the effect boundary, not just from the caller's in-memory DTO.
 		const current = await readGoalCampaignPlan(plan.planPath);
 		if (assertGoalCampaignCodeToolsApproval(current, await realpath(cwd)) !== terms.approvalSha256)
@@ -3389,6 +3390,7 @@ export function formatGoalCampaignResume(store: GoalCampaignStore, ledger: GoalC
 	const next = own.find((run) => run.status === "paused") ?? own.find((run) => run.status === "pending");
 	const lines = [
 		`  Campaign ${store.campaignId} (consent ${store.consent.bindingSha256.slice(0, 12)}, given ${new Date(store.consent.consentedAt).toISOString()}).`,
+		...(b.codeTools ? [`    • Paid code-tools campaign. Run resumes under owner approval ${b.approvalSha256} and the existing request ceilings.`] : []),
 		`    • ${done}/${own.length} runs done${b.partition ? ` (worker ${b.partition.worker}/${b.partition.workers})` : ""}. ` +
 			`Settled cost ${formatCostCap(ledger.settledCostMicros)}${b.partition && store.consent.continues ? " in this ledger (includes inherited cost)" : ""} of ${b.partition ? "shared " : ""}stop line ${formatCostCap(b.stopLineMicros)} ` +
 			"(re-checked against the runs' own records and the campaign journal).",
@@ -3562,7 +3564,8 @@ function previewMatchesEnvelope(store: GoalCampaignStore, shard: GoalCampaignSha
  * a person consented to this campaign in this process (create, or Run on the resume dialog) and the ledger is the one this
  * module wrote; the COMPLETE preview matches the sealed shard envelope (request, definition bytes and fingerprint, request
  * limit within the consented ceiling, profile roles = the sealed default execution profile, first profile capture based on
- * the consented session model, no child workflows / reference manifest / recovery / unknown fields, the consented sign-in
+ * the consented session model, no child workflows / recovery / unknown fields, only the exact pinned code-tools reference
+ * manifest when applicable, the consented sign-in
  * identity); the live binding (plan, pin, sign-in, launch facts) equals the consented one; the ledger has exactly this shard
  * `starting` in a running campaign with no pause/cancel; and the run-consent record was newly created. Anything else is no.
  * The export is inert without the module-private consent state (IX-L5).

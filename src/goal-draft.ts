@@ -1,12 +1,13 @@
 /**
  * Goal drafting by the session model. The model reads the conversation and the
  * project, then hands a small draft to `workflow_goal_draft`; this module turns
- * it into a Goal definition. The draft has no authority: a Goal still starts
- * only when the person picks "Run this Goal" in the consent dialog.
+ * it into a Goal definition. The draft has no authority: paid execution still
+ * needs the person to pick Run, regardless of the ordinary approval setting.
  */
 import type { GoalWorkflowEffect, GoalWorkflowSpec } from "./types.js";
 import { parseGoalWorkflowSpec } from "./goal-workflow-schema.js";
 import { GOAL_EXECUTION_TOOL_PARAMETERS, parseGoalExecutionAuthority, type GoalExecutionAuthority } from "./goal-execution-policy.js";
+import { goalApprovalRequired } from "./goal-approval.js";
 
 export const GOAL_DRAFT_TOOL = "workflow_goal_draft" as const;
 export const GOAL_CONTROL_TOOL = "workflow_goal_control" as const;
@@ -306,7 +307,7 @@ export function goalDefinitionFromDraft(value: unknown, pathKind: (path: string)
 }
 
 /** The instruction `/workflow goal <request>` gives the session model (`create` is an alias). */
-export function goalDraftInstruction(objective: string): string {
+export function goalDraftInstruction(objective: string, approvalRequired = goalApprovalRequired()): string {
 	return [
 		objective
 			? `The user wants to work toward this as a Goal: ${objective}`
@@ -317,21 +318,24 @@ export function goalDraftInstruction(objective: string): string {
 		"2. Find the exact files the work needs to change or create (not directories), as few as you can. Explicitly list required existing read-only model inputs in references, not changes or protect; never infer read permission from protection.",
 		"If the user names a sealed science shard plan (a SHARD-PLAN .json file), do not draft a Goal: tell them to run /workflow goal campaign <plan> --stop-line <usd>, which asks once for the whole campaign.",
 		"3. Ask the user one short question only if something essential is missing, such as no way to check the result, or an unclear scope. Otherwise do not ask.",
-		`4. Call ${GOAL_DRAFT_TOOL}. It shows the user one confirmation dialog; you cannot answer it.`,
+		approvalRequired
+			? `4. Call ${GOAL_DRAFT_TOOL}. It shows the user one confirmation dialog; you cannot answer it.`
+			: `4. Call ${GOAL_DRAFT_TOOL}. It shows the user the summary and starts the Goal; approval is optional, so do not ask the user to run or approve it. Paid execution and campaigns are exceptions: the person must choose Run in Pi.`,
 		"Then tell the user in their language, in plain words, what you chose and what happened. Do not show JSON or internal field names.",
 	].join("\n");
 }
 
 /** Plain-language tool result texts, written for the model to relay. */
 export const goalDraftReplies = {
-	started: (name: string, runId: string, automatic: string[]) => [
-		`The user confirmed and the Goal "${name}" started (run ${runId}).`,
+	started: (name: string, runId: string, automatic: string[], approvalRequired = goalApprovalRequired()) => [
+		approvalRequired ? `The user confirmed and the Goal "${name}" started (run ${runId}).`
+			: `The Goal "${name}" started (run ${runId}). Approval is optional: its summary was shown to the user and no click was needed.`,
 		...automatic,
 		"Its progress shows below the editor and the result appears in the conversation when it ends.",
 		"To pause, stop or continue it later, the user can simply ask.",
 	].join("\n"),
-	notStarted: (name: string, status: string, message: string) =>
-		`The user confirmed but the Goal "${name}" did not start (${status}): ${message}`,
+	notStarted: (name: string, status: string, message: string, approvalRequired = goalApprovalRequired()) =>
+		`${approvalRequired ? "The user confirmed but the" : "The"} Goal "${name}" did not start (${status}): ${message}`,
 	cancelled: (path: string) =>
 		`The user cancelled. Nothing was started. The draft stays saved in ${path}.`,
 	change: (request: string) =>
@@ -346,11 +350,28 @@ export const goalDraftReplies = {
 		`The Goal could not be prepared: ${reason} Fix the draft if you can and call ${GOAL_DRAFT_TOOL} again; otherwise tell the user why in plain words. Never weaken a spending or scope constraint to make it run.`,
 };
 
+export function goalDraftGuidelines(approvalRequired = goalApprovalRequired()): string[] {
+	return approvalRequired ? [...GOAL_DRAFT_GUIDELINES] : GOAL_DRAFT_GUIDELINES.map(line => line === GOAL_DRAFT_CONFIRM_GUIDELINE
+		? "Approval is optional: the tool shows the user the summary and starts the Goal without waiting. Do not ask the user to press Run or to approve it. If they ask for changes, revise and call it again with the same name."
+		: line);
+}
+
+export function goalControlGuidelines(approvalRequired = goalApprovalRequired()): string[] {
+	return approvalRequired ? [...GOAL_CONTROL_GUIDELINES] : [
+		`Use ${GOAL_CONTROL_TOOL} to pause, stop or continue a Goal when the user asks, or when it is needed to finish work the user already asked for, and to open the review of a check that waits for the user. Approval is optional: pause, stop and continue act at once without a dialog.`,
+		"pause finishes the model request in progress and then stops; stop (cancel) stops at once; continue resumes a paused Goal in this session, or starts it again from where it stopped when it cannot resume; judge opens the review of a check that waits for the user (only the user can judge it).",
+		...GOAL_CONTROL_GUIDELINES.slice(2),
+	];
+}
+
+const GOAL_DRAFT_CONFIRM_GUIDELINE =
+	"The tool asks the user to confirm in a dialog; you cannot confirm for them. If they ask for changes, revise and call it again with the same name.";
+
 export const GOAL_DRAFT_GUIDELINES = [
 	`Use ${GOAL_DRAFT_TOOL} when the user wants Pi to keep working until something is verifiably done (for example "make these tests pass", "as a Goal"), or when /workflow goal create asks you to.`,
 	"Before calling it, look at the project: find a real check (prefer a command running the relevant tests) and the exact files to change or create (not directories). Ask the user only if something essential is missing.",
 	"Files a command check names are protected automatically; list other files the work must not touch in protect. Protection grants no model reads. Explicitly list required existing read-only inputs in references; references may be used without changes.",
-	"The tool asks the user to confirm in a dialog; you cannot confirm for them. If they ask for changes, revise and call it again with the same name.",
+	GOAL_DRAFT_CONFIRM_GUIDELINE,
 	"Explain your choices and the outcome to the user in their language, in plain words, without JSON or internal field names.",
 ];
 

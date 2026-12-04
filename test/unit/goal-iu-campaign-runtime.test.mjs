@@ -233,7 +233,10 @@ test('IU-RT: conversation-first entry finds a named shard plan (inside the proje
   assert.equal(await goalCampaignPlanReference(join(made.dir, 'shards'), `../${rel}`), null); // outside the project
 });
 
-test('IU-RT: /workflow goal campaign and a conversation request naming the plan show ONE campaign consent; Cancel starts nothing', async () => {
+test('IU-RT: even with optional Goal approval, slash and conversational campaigns show ONE consent; Cancel starts nothing', async t => {
+  const previous = process.env.PI_WORKFLOW_GOAL_APPROVAL;
+  process.env.PI_WORKFLOW_GOAL_APPROVAL = 'optional';
+  t.after(() => { if (previous === undefined) delete process.env.PI_WORKFLOW_GOAL_APPROVAL; else process.env.PI_WORKFLOW_GOAL_APPROVAL = previous; });
   const { default: workflowExtension } = await import('../../.tmp/unit/extension.js');
   const made = makePlan();
   for (const args of ['goal campaign SHARD-PLAN.json --stop-line 1000', 'goal 과학 표 SHARD-PLAN.json 을 stop line $1,000 으로 돌려줘']) {

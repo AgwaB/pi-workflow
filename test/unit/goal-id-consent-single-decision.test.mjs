@@ -37,7 +37,7 @@ test("ID: paid effect is covered by this consent, no separate approval is promis
   assert.doesNotMatch(summary, /separate exact|paid-trial approval|stops for your/);
 });
 
-test("ID: paid consent shows the cost upper bound from list prices, or says paid requests will be refused", async () => {
+test("ID: paid consent shows cost and requires explicit Run even with optional ordinary approval", async t => {
   const { goalDefinitionFromDraft } = await import("../../.tmp/unit/goal-draft.js");
   const { recordGoalHostProviderRegistry } = await import("../../.tmp/unit/goal-provider-extension.js");
   const paths = ["work/PLAN.json", "work/runner.py", "work/test_campaign.py", "inputs/packet.json"];
@@ -52,6 +52,25 @@ test("ID: paid consent shows the cost upper bound from list prices, or says paid
     checks: [{ kind: "rubric", statement: "ok" }], maxTries: 10, maxRequests: 15, execution }, () => "missing").definition;
   const render = () => flat(formatGoalExecutionConsent({ definition, generationLimit: 10, exclusions: ["deployment", "credentials"],
     profile: { roles: [{ role: "planning", model: "anthropic/claude-haiku-5-5", thinking: "low" }] } }, 200));
+  const { confirmGoalPreview } = await import("../../.tmp/unit/extension.js");
+  const prior = process.env.PI_WORKFLOW_GOAL_APPROVAL;
+  process.env.PI_WORKFLOW_GOAL_APPROVAL = "optional";
+  t.after(() => { if (prior === undefined) delete process.env.PI_WORKFLOW_GOAL_APPROVAL; else process.env.PI_WORKFLOW_GOAL_APPROVAL = prior; });
+  const shown = { ...preview({ requests: 15 }), definition, workflows: [] };
+  const context = choice => ({ cwd: process.cwd(), hasUI: true, mode: "tui", ui: {
+    notify: () => assert.fail("paid execution cannot use the optional-start notification"),
+    confirm: () => assert.fail("generic Yes cannot authorize paid execution"),
+    select: async (title, actions) => {
+      assert.match(title, /^Run this Goal\?/);
+      assert.deepEqual(actions, ["Run", "Change", "Cancel"]);
+      return choice;
+    },
+  } });
+  for (const choice of [undefined, "Cancel", "yes"]) assert.equal(await confirmGoalPreview(context(choice), shown), false);
+  assert.equal(await confirmGoalPreview(context("Run"), shown), true);
+  const noRunAction = context("Run");
+  delete noRunAction.ui.select;
+  assert.equal(await confirmGoalPreview(noRunAction, shown), false);
   try {
     // IH true bound: 2 x ((1000 prompt bytes + 8192 framing) x max(2 x top-tier input $2) + 256 x top-tier output $10)
     // = 2 x (9192 x 4 + 2560 = 39328 micros) = 78656 micros, rounded up to $0.08

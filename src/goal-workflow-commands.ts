@@ -15,6 +15,7 @@ import { assertRecordedLaunchBootstrapProvenance } from "./launch-bootstrap-prov
 import { hashDynamicRequest, parseDynamicEventsText } from "./dynamic-events.js";
 import { goalCommandVerdict, isGoalCommandVerification } from "./goal-command-verifier.js";
 import { readWorkflowGoalRecoveredBy } from "./goal-workflow-recovery.js";
+import { GOAL_APPROVAL_ENV, goalApprovalRequired } from "./goal-approval.js";
 import { goalHash, goalWorkflowJson } from "./goal-json.js";
 import { goalReadablePaths } from "./goal-workspace.js";
 import { parseGoalProfileCaptureRevisionHistory, parseGoalProfileScope } from "./goal-profile.js";
@@ -30,32 +31,43 @@ import type { WorkflowRunRecord, WorkflowTaskRunRecord, CompiledWorkflow } from 
 import type { GoalProfileCaptureRevision, GoalProfileScope } from "./goal-types.js";
 
 /** `/workflow goal help`: what to ask Pi first; commands for people who prefer typing. Within ~100 columns. */
-export const WORKFLOW_GOAL_HELP = [
+export function workflowGoalHelp(approvalRequired = goalApprovalRequired()): string {
+  return [
   "Goal: Pi keeps working on something until checks show it is done, or a limit is reached.",
   "",
   "Start",
   "  /workflow goal fix the CSV parser until its tests pass",
   "  Ask Pi in plain words, for example: \"fix the CSV parser as a Goal until its tests pass\".",
-  "  Pi looks at the project, prepares the Goal and asks you to confirm it once. Nothing runs before that.",
+  approvalRequired
+    ? "  Pi looks at the project, prepares the Goal and asks you to confirm it once. Nothing runs before that."
+    : "  Pi looks at the project, prepares the Goal, shows its summary and starts it. No approval is needed.",
   "",
   "While it runs, or after it stops",
   "  Ask Pi in plain words: \"how is the Goal going?\", \"pause it\", \"stop it\", \"continue it\",",
-  "  or \"review the check that waits for me\". Pi asks you to confirm before it changes anything.",
+  approvalRequired
+    ? "  or \"review the check that waits for me\". Pi asks you to confirm before it changes anything."
+    : "  or \"review the check that waits for me\". Pause, stop and continue happen without asking.",
   "",
   "Good to know",
   "  • If you allow it, a Goal that succeeds copies its checked changes into your files, only for the",
   "    files it may change. Conflicting edits stop copying; files already copied stay changed.",
   "  • Preparing a Goal uses ordinary model requests in this conversation; the Goal's own limits",
-  "    count only the work after you confirm.",
+  "    count only the work after it starts.",
+  approvalRequired
+    ? `  • Approval is required (${GOAL_APPROVAL_ENV}=required); without it, Goals start without a click.`
+    : `  • Approval is optional. To be asked before a Goal runs, start Pi with ${GOAL_APPROVAL_ENV}=required.`,
   "",
   "Commands, if you prefer typing",
-  "  /workflow goal <what you want>               Prepare the Goal, then confirm",
+  approvalRequired
+    ? "  /workflow goal <what you want>               Prepare the Goal, then confirm"
+    : "  /workflow goal <what you want>               Prepare the Goal and start it",
   "  /workflow goal create --manual [objective]    Answer each question yourself",
   "  /workflow goal run <definition> \"<request>\"   Run a saved definition",
   "  /workflow goal status [runId] · list          Results, tries, changed files",
   "  /workflow goal pause | cancel | resume | recover | judge <runId>",
   "  /workflow goal criteria | evidence <runId>    Details for troubleshooting (JSON)",
-].join("\n");
+  ].join("\n");
+}
 
 export function parseOrdinaryWorkflowGoalTool(input: unknown): { action: "list" | "status" | "criteria" | "evidence"; goalId?: string } {
   // Check proxies before any reflective operation: even getPrototypeOf can run a trap.
@@ -1016,7 +1028,7 @@ export function summarizeOrdinaryWorkflowGoal(data: Awaited<ReturnType<typeof re
     else if (!achieved && /generation limit \(\d+\) reached/.test(problem ?? ""))
       next.push("all tries are used: ask Pi to run it again with more tries");
     else if (!achieved && !waiting && ["failed", "interrupted", "completed"].includes(data.runStatus) && !data.recoveredBy)
-      next.push(`to continue, ask Pi to continue it (it starts again from where it stopped, after you confirm${
+      next.push(`to continue, ask Pi to continue it (it starts again from where it stopped${goalApprovalRequired() ? ", after you confirm" : ""}${
         data.runStatus === "interrupted" && data.liveInSession && data.resumeBlocker ? `; it cannot pick up in place: ${data.resumeBlocker}` : ""})`);
   }
   if (data.recovery) lines.push(`Continues ${data.recovery.fromRunId}: its ${data.recovery.priorRequests} request(s) count against the cap; ${data.recovery.seededPaths.length ? `started from its last candidate (${data.recovery.seededPaths.join(", ")})` : "started from the working tree"}.`);
@@ -1071,7 +1083,7 @@ export function goalControlMessage(action: "pause" | "cancel" | "resume",
   const done = action === "pause" ? "paused" : "stopped";
   if (run.status === "interrupted" && resumeBlocker)
     return `Goal ${label} ${done}. Nothing more is applied to your files. It cannot pick up in place because ${resumeBlocker}; ` +
-      "to continue, ask Pi to continue it: it starts again from where it stopped, after you confirm.";
+      `to continue, ask Pi to continue it: it starts again from where it stopped${goalApprovalRequired() ? ", after you confirm" : ""}.`;
   if (run.status === "interrupted")
     return `Goal ${label} ${done}. Nothing more is applied to your files. To continue, ask Pi to continue it.`;
   if (run.status === "running") return `Goal ${label} is stopping. Ask Pi how it is going.`;

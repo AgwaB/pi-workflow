@@ -12,6 +12,17 @@ import {
 } from "../../.tmp/unit/goal-draft.js";
 import workflowExtension from "../../.tmp/unit/extension.js";
 import { saveGoalDraftFile, setGoalDraftSaveHookForTests } from "../../.tmp/unit/goal-draft-store.js";
+import { GOAL_APPROVAL_OPTIONAL_NOTE, goalApprovalRequired } from "../../.tmp/unit/goal-approval.js";
+
+// Most tests below cover the Run / Change / Cancel dialog, so they keep approval required.
+// The optional-approval tests (the default) unset it for their own duration.
+process.env.PI_WORKFLOW_GOAL_APPROVAL = "required";
+function withOptionalApproval(t, value) {
+  const prior = process.env.PI_WORKFLOW_GOAL_APPROVAL;
+  if (value === undefined) delete process.env.PI_WORKFLOW_GOAL_APPROVAL;
+  else process.env.PI_WORKFLOW_GOAL_APPROVAL = value;
+  t.after(() => { process.env.PI_WORKFLOW_GOAL_APPROVAL = prior; });
+}
 
 const files = new Set(["test/csv.test.mjs", "src/csv.mjs", "README.md"]);
 const isFile = path => files.has(path) ? "file" : path === "src" || path === "test" ? "directory" : "missing";
@@ -526,4 +537,96 @@ test("a requested dollar cap is refused before saving or asking the person to ru
   assert.match(text(result), /Dollar-capped Goals cannot run yet/);
   assert.match(text(result), /Do not remove the cap/);
   await assert.rejects(readFile(join(cwd, ".pi", "workflows", "fix-csv.json")), { code: "ENOENT" });
+});
+
+test("Goal approval is optional unless PI_WORKFLOW_GOAL_APPROVAL asks for it; unknown values keep asking", () => {
+  for (const value of [undefined, "", " ", "optional", "OPTIONAL "])
+    assert.equal(goalApprovalRequired(value === undefined ? {} : { PI_WORKFLOW_GOAL_APPROVAL: value }), false, String(value));
+  for (const value of ["required", " Required", "yes", "requird"])
+    assert.equal(goalApprovalRequired({ PI_WORKFLOW_GOAL_APPROVAL: value }), true, value);
+});
+
+test("with optional approval the drafting instruction, help and notices say no approval is needed", async t => {
+  withOptionalApproval(t, undefined);
+  assert.match(goalDraftInstruction("x"), /starts the Goal; approval is optional, so do not ask the user to run or approve it\./);
+  assert.doesNotMatch(goalDraftInstruction("x"), /you cannot answer it/);
+  const cwd = await project(t);
+  const { commands, sent } = surface();
+  const notices = [];
+  const ctx = tuiContext(cwd, {
+    input: async () => { throw new Error("no fixed question"); },
+    select: async () => { throw new Error("no dialog"); },
+    notify(message) { notices.push(message); },
+  });
+  await commands.get("workflow").handler("goal fix the csv tests", ctx);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].message.content, /approval is optional/);
+  assert.equal(notices.at(-1), "Pi is preparing the Goal from your request. It shows the summary and starts it; no approval is needed.");
+  await commands.get("workflow").handler("goal help", ctx);
+  assert.match(notices.at(-1), /^  \/workflow goal <what you want> +Prepare the Goal and start it$/m);
+  assert.match(notices.at(-1), /PI_WORKFLOW_GOAL_APPROVAL=required/);
+  assert.doesNotMatch(notices.at(-1), /asks you to confirm/);
+  assert.deepEqual(await readdir(cwd), ["src", "test"], "the command itself still neither saves nor starts anything");
+});
+
+test("with optional approval the draft tool shows the full summary and goes ahead without any dialog", async t => {
+  withOptionalApproval(t, undefined);
+  const cwd = await project(t);
+  const { tools, handlers } = surface();
+  for (const fn of handlers.get("session_start") ?? []) await fn({}, tuiContext(cwd, {}));
+  t.after(async () => { for (const fn of handlers.get("session_shutdown") ?? []) await fn({}, tuiContext(cwd, {})); });
+  const tool = tools.get("workflow_goal_draft");
+  assert.match(tool.description, /approval is optional/);
+  assert.ok(tool.promptGuidelines.some(line => /Do not ask the user to press Run or to approve it/.test(line)));
+  assert.equal(tool.promptGuidelines.some(line => /you cannot confirm for them/.test(line)), false);
+  const notices = [], dialogs = [];
+  const controller = new AbortController();
+  // Stop right after the summary is shown: past that point the call proceeds exactly as after a Run click,
+  // and a unit test must not launch Goal workers.
+  await assert.rejects(tool.execute("call", draft, controller.signal, undefined, tuiContext(cwd, {
+    async select(title, options) {
+      dialogs.push(title);
+      if (title.startsWith("Run this Goal?")) throw new Error("the Run dialog must not open");
+      return options[0];
+    },
+    input: async () => { throw new Error("no question"); },
+    notify(message, level) {
+      notices.push({ message, level });
+      if (message.startsWith("Starting this Goal\n")) controller.abort();
+    },
+  })), /abort/i);
+  assert.equal(dialogs.some(title => title.startsWith("Run this Goal?")), false);
+  const shown = notices.find(n => n.message.startsWith("Starting this Goal\n"));
+  assert.ok(shown, JSON.stringify(notices.map(n => n.message.slice(0, 60))));
+  assert.equal(shown.level, "info");
+  assert.match(shown.message, /^  fix-csv; Make the CSV tests pass\.\n  This time: 고쳐줘$/m);
+  assert.match(shown.message, /^    • You accept that: The parser output looks right$/m);
+  assert.match(shown.message, /^  May change\n    • src\/csv\.mjs$/m);
+  assert.ok(shown.message.endsWith(`\n\n${GOAL_APPROVAL_OPTIONAL_NOTE}`));
+  assert.deepEqual((await readdir(join(cwd, ".pi", "workflows"))).filter(name => name.startsWith("workflow_")), [],
+    "the cancelled call started nothing after the summary");
+});
+
+test("with optional approval the control tool pauses and stops without a dialog", async t => {
+  withOptionalApproval(t, "optional");
+  const cwd = await project(t);
+  const runId = "workflow_dd4_live";
+  await mkdir(join(cwd, ".pi", "workflows", runId), { recursive: true });
+  await writeFile(join(cwd, ".pi", "workflows", runId, "run.json"), JSON.stringify({ schemaVersion: 1, runId, name: "csv-parser",
+    status: "running", cwd, updatedAt: "2026-11-11T01:00:00.000Z",
+    goalParticipation: { schemaVersion: 1, resumeRequired: false, goalPaths: ["goal"] },
+    tasks: [{ taskId: "task-1", specId: "goal.main", kind: "goal", status: "running" }] }));
+  const { tools } = surface();
+  const tool = tools.get("workflow_goal_control");
+  assert.match(tool.description, /Approval is optional/);
+  assert.equal(tool.promptGuidelines.some(line => /you cannot confirm for them/.test(line)), false);
+  for (const action of ["pause", "stop"]) {
+    const dialogs = [];
+    const result = await tool.execute("call", { action, goal: "csv-parser" }, new AbortController().signal, undefined, tuiContext(cwd, {
+      async select(title, options) { dialogs.push(title); return options.at(-1); } }));
+    assert.deepEqual(dialogs, [], action);
+    // The fixture run is not live in this session, so reaching the live-host refusal shows the call went
+    // straight to the action instead of asking (a dialog answer here would have kept it running).
+    assert.match(text(result), /^That did not work: .*same-live-session host/, action);
+  }
 });
