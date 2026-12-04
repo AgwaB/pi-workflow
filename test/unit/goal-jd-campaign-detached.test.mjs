@@ -72,7 +72,14 @@ async function session(t, made) {
   const ledger = () => { const [id] = readdirSync(root).filter(n => n.startsWith('campaign-')); return { id, ...JSON.parse(readFileSync(join(root, id, 'ledger.json'), 'utf8')) }; };
   const command = (text) => commands.get('workflow').handler(text, ctx);
   // Fails (times out) when the campaign command keeps the input queue until all runs end.
-  const within = (promise, ms, what) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`${what} still pending after ${ms} ms`)), ms))]);
+  const within = async (promise, ms, what) => {
+    let timer;
+    try {
+      return await Promise.race([promise, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${what} still pending after ${ms} ms`)), ms);
+      })]);
+    } finally { clearTimeout(timer); }
+  };
   const untilRunning = async () => { for (let i = 0; i < 400; i++) { const l = ledger(); if (l.runs[0].status === 'running' && l.runs[0].goalRunId) return l; await new Promise(r => setTimeout(r, 10)); } throw new Error('run 1 never running'); };
   return { asked, notices, sent, ledger, command, within, untilRunning, shutdown, runner: () => goalCampaignRunnerForTests?.(made.dir) };
 }
