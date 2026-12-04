@@ -1,11 +1,12 @@
 /**
  * Goal drafting by the session model. The model reads the conversation and the
  * project, then hands a small draft to `workflow_goal_draft`; this module turns
- * it into a Goal definition. The draft has no authority: a Goal still starts
- * only when the person picks "Run this Goal" in the consent dialog.
+ * it into a Goal definition. The draft has no authority: paid execution still
+ * needs the person to pick Run, regardless of the ordinary approval setting.
  */
-import type { GoalWorkflowSpec } from "./types.js";
+import type { GoalWorkflowEffect, GoalWorkflowSpec } from "./types.js";
 import { parseGoalWorkflowSpec } from "./goal-workflow-schema.js";
+import { GOAL_EXECUTION_TOOL_PARAMETERS, parseGoalExecutionAuthority, type GoalExecutionAuthority } from "./goal-execution-policy.js";
 import { goalApprovalRequired } from "./goal-approval.js";
 
 export const GOAL_DRAFT_TOOL = "workflow_goal_draft" as const;
@@ -74,6 +75,7 @@ export const GOAL_DRAFT_TOOL_PARAMETERS = {
 			items: { type: "string" },
 			description: "Exact files the Goal must never change (for example the tests a check runs). Files a command check names are protected automatically.",
 		},
+		execution: GOAL_EXECUTION_TOOL_PARAMETERS,
 		applyToFiles: {
 			type: "boolean",
 			description: "Copy the checked changes into the user's files when the Goal succeeds. Default: true when changes are allowed.",
@@ -103,6 +105,7 @@ export interface GoalDraft {
 	changes?: string[];
 	references?: string[];
 	protect?: string[];
+	execution?: GoalExecutionAuthority;
 	applyToFiles?: boolean;
 	maxTries?: number;
 	maxRequests?: number;
@@ -261,11 +264,19 @@ export function goalDefinitionFromDraft(value: unknown, pathKind: (path: string)
 	if (draft.applyToFiles !== undefined && typeof draft.applyToFiles !== "boolean")
 		throw new GoalDraftError("applyToFiles must be true or false.");
 	const apply = changes.length > 0 && draft.applyToFiles !== false;
-	const effects = !changes.length
-		? ["read", "verify", "workflow-create"] as const
+	const effects: GoalWorkflowEffect[] = !changes.length
+		? ["read", "verify", "workflow-create"]
 		: apply
-			? ["read", "candidate-write", "verify", "origin-apply", "workflow-create"] as const
-			: ["read", "candidate-write", "verify", "workflow-create"] as const;
+			? ["read", "candidate-write", "verify", "origin-apply", "workflow-create"]
+			: ["read", "candidate-write", "verify", "workflow-create"];
+	let execution: GoalExecutionAuthority | undefined;
+	if (draft.execution !== undefined) {
+		try { execution = parseGoalExecutionAuthority(draft.execution, changes); }
+		catch (error) { throw new GoalDraftError(error instanceof Error ? error.message : "Invalid execution authority."); }
+		if (!changes.length) throw new GoalDraftError("Execution requires exact admitted plan, runner and test candidate files.");
+		effects.push("execute-offline");
+		if (execution.mode !== "offline-only") effects.push("request-benchmark");
+	}
 	const generations = positiveInteger(draft.maxTries, "maxTries", 100) ?? GOAL_DRAFT_DEFAULTS.generations;
 	const requests = positiveInteger(draft.maxRequests, "maxRequests") ?? GOAL_DRAFT_DEFAULTS.requests;
 	if (draft.maxCostUsd !== undefined) {
@@ -282,7 +293,8 @@ export function goalDefinitionFromDraft(value: unknown, pathKind: (path: string)
 			objective: draft.objective.trim(),
 			criteria: checks.map((verifier, index) => ({ id: index === 0 ? "done" : `done-${index + 1}`, verifier })),
 			authority: { allowedPaths: changes, ...(draft.references !== undefined ? { referencePaths: references } : {}),
-				protectedPaths: protect, allowedEffects: [...effects] },
+				protectedPaths: protect, allowedEffects: [...effects],
+				...(execution ? { execution } : {}) },
 			nesting: { maxDepth: 3 },
 			limits: { requests, generations },
 		},
@@ -304,10 +316,11 @@ export function goalDraftInstruction(objective: string, approvalRequired = goalA
 		`Prepare it and call ${GOAL_DRAFT_TOOL}:`,
 		"1. Look at the project to find how success can be checked. Prefer a command that runs the relevant tests (for example node --test test/x.test.mjs or npm test). Use a rubric or the user's own judgment only when no command can check it.",
 		"2. Find the exact files the work needs to change or create (not directories), as few as you can. Explicitly list required existing read-only model inputs in references, not changes or protect; never infer read permission from protection.",
+		"If the user names a sealed science shard plan (a SHARD-PLAN .json file), do not draft a Goal: tell them to run /workflow goal campaign <plan> --stop-line <usd>, which asks once for the whole campaign.",
 		"3. Ask the user one short question only if something essential is missing, such as no way to check the result, or an unclear scope. Otherwise do not ask.",
 		approvalRequired
 			? `4. Call ${GOAL_DRAFT_TOOL}. It shows the user one confirmation dialog; you cannot answer it.`
-			: `4. Call ${GOAL_DRAFT_TOOL}. It shows the user the summary and starts the Goal; approval is optional, so do not ask the user to run or approve it.`,
+			: `4. Call ${GOAL_DRAFT_TOOL}. It shows the user the summary and starts the Goal; approval is optional, so do not ask the user to run or approve it. Paid execution and campaigns are exceptions: the person must choose Run in Pi.`,
 		"Then tell the user in their language, in plain words, what you chose and what happened. Do not show JSON or internal field names.",
 	].join("\n");
 }

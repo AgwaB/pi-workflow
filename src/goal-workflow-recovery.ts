@@ -1,4 +1,4 @@
-import { lstat, readdir, readFile } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { goalHash } from "./goal-json.js";
 import { workflowDefinitionFingerprint } from "./execution-profile.js";
@@ -18,9 +18,10 @@ import {
 	type GoalWorkspaceCandidate,
 	type GoalWorkspacePath,
 } from "./goal-workspace.js";
-import { acquireRunFileLease, isWorkflowRunLeaseLive, listRunRecords, readCompiledWorkflow, readRunRecord, workflowRunDir,
-	writeJsonAtomicDurable } from "./store.js";
+import { acquireRunFileLease, assertWorkflowRunNotVoided, isWorkflowRunLeaseLive, listRunRecords, readCompiledWorkflow,
+	readRunRecord, workflowRunDir, workflowRunPath, writeJsonAtomicDurable } from "./store.js";
 import type { CompiledTask, GoalWorkflowSpec, WorkflowRunRecord } from "./types.js";
+import { commitGoalRecoveryWinner, readGoalRecoveryWinner } from "./goal-recovery-winner.js";
 
 /**
  * Cold recovery of an ordinary Goal run whose Pi session ended. A recovery is
@@ -120,10 +121,91 @@ export async function readWorkflowGoalRecoveredBy(cwd: string, runId: string,
  * a second recovery (in this or another session) is refused while consent is
  * pending. The store lease reclaims the lease of a dead owner.
  */
-export async function claimWorkflowGoalRecovery(cwd: string, runId: string): Promise<() => Promise<void>> {
+export interface WorkflowGoalRecoveryClaim {
+	readonly signal: AbortSignal;
+	readonly reservedRunId?: string;
+	assertCanPublish(successorRunId?: string): Promise<void>;
+	release(): Promise<void>;
+}
+
+export async function claimWorkflowGoalRecovery(cwd: string, runId: string): Promise<WorkflowGoalRecoveryClaim> {
 	const lease = await acquireRunFileLease(cwd, runId, "goal-recovery", 0);
 	if (!lease) throw new Error(`Goal run ${runId} is being recovered by another command; try again after it finishes`);
-	return () => lease.release();
+	try {
+		const campaign = await import("./goal-campaign.js");
+		const assertSourceAllowed = async () => {
+			await lease.assertOwner();
+			await assertWorkflowRunNotVoided(cwd, runId);
+			// Preserve the more specific diagnostics for already-published KI releases.
+			await campaign.assertGoalCampaignInterruptionNotReleased(cwd, runId);
+			await campaign.assertNotGoalCampaignShard(cwd, runId);
+		};
+		await assertSourceAllowed();
+		const sourceIdentity = async () => {
+			const source = await readRunRecord(cwd, runId);
+			if (source.runId !== runId) throw new Error(`Goal recovery source ${runId} is unavailable`);
+			return workflowDefinitionFingerprint([source, await readCompiledWorkflow(cwd, runId) ?? null]);
+		};
+		const original = await sourceIdentity();
+		const first = await readGoalRecoveryWinner(cwd, runId);
+		const reservedRunId = first?.kind === "ordinary" ? first.successorRunId : undefined;
+		if (first?.kind === "ordinary" && first.sourceSha256 && first.sourceSha256 !== original)
+			throw new Error(`Goal recovery source ${runId} differs from its reservation ${reservedRunId}`);
+		const assertCanPublish = async (successorRunId?: string) => {
+			await assertSourceAllowed();
+			if (await sourceIdentity() !== original) throw new Error(`Goal recovery source ${runId} changed; review recovery again`);
+			const winner = await readGoalRecoveryWinner(cwd, runId);
+			if (winner?.kind === "ordinary" && winner.successorRunId !== reservedRunId)
+				throw new Error(`Goal run ${runId} already reserved ordinary recovery as ${winner.successorRunId}; retry recovery`);
+			if (reservedRunId && (winner?.kind !== "ordinary" || (successorRunId && successorRunId !== reservedRunId)))
+				throw new Error(`Goal recovery must complete reservation ${reservedRunId}`);
+			const target = reservedRunId ?? successorRunId;
+			if (target === runId) throw new Error("Goal recovery cannot replace its own source");
+			// Even invalid/unreadable run.json at the reserved path means it is not ours to rebuild.
+			const recoveredBy = await readWorkflowGoalRecoveredBy(cwd, runId, await listRunRecords(cwd));
+			if (recoveredBy) throw new Error(`Goal run ${runId} was already recovered as ${recoveredBy}; recover that run instead`);
+			if (target && await lstat(workflowRunPath(cwd, target)).then(() => true, error => {
+				if (error.code === "ENOENT") return false;
+				throw error;
+			})) throw new Error(`Goal recovery target ${target} is already published or occupied`);
+			if (successorRunId !== undefined)
+				await commitGoalRecoveryWinner(cwd, runId, { kind: "ordinary", successorRunId, sourceSha256: original }, lease.assertOwner);
+			else await lease.assertOwner();
+		};
+		await assertCanPublish();
+		return { signal: lease.signal, reservedRunId, assertCanPublish, release: lease.release };
+	} catch (error) { await lease.release(); throw error; }
+}
+
+/** A reservation can only reuse unpublished initialization artifacts, never execution state.
+ * Check before acquiring the successor supervisor (which writes metadata) and again under it. */
+export async function assertGoalRecoveryStaging(cwd: string, runId: string, plan: WorkflowGoalRecoveryPlan): Promise<void> {
+	const dir = workflowRunDir(cwd, runId);
+	const unsafe = () => new Error(`Goal recovery staging for ${runId} is occupied, damaged, or contains execution evidence`);
+	const expectedDir = workflowRunDir(await realpath(cwd), runId);
+	for (const path of [dirname(dirname(expectedDir)), dirname(expectedDir), expectedDir]) {
+		const info = await lstat(path).catch(error => { if (error.code === "ENOENT") return null; throw error; });
+		if (!info) return;
+		if (!info.isDirectory()) throw unsafe();
+	}
+	const regularTree = async (path: string): Promise<void> => {
+		for (const entry of await readdir(path, { withFileTypes: true })) {
+			if (entry.isDirectory()) await regularTree(join(path, entry.name));
+			else if (!entry.isFile()) throw unsafe();
+		}
+	};
+	for (const entry of await readdir(dir, { withFileTypes: true })) {
+		const path = join(dir, entry.name);
+		if (entry.name === "tasks" && entry.isDirectory() && (await readdir(path)).length === 0) continue;
+		if (entry.name === "bundle" && entry.isDirectory()) { await regularTree(path); continue; }
+		if (!entry.isFile() || !(/^(?:spec\.json|compiled\.json|launch-command\.txt|supervisor\.(?:json|lock)|\.[a-z0-9]+-[a-f0-9]+\.tmp|launch-command\.txt\.[a-f0-9]+\.tmp)$/u.test(entry.name)))
+			throw unsafe();
+	}
+	const staged = await readCompiledWorkflow(cwd, runId);
+	if (staged) {
+		const policies = staged.tasks.filter(task => task.kind === "goal");
+		if (policies.length !== 1 || policies[0]?.goal?.definitionFingerprint !== plan.definitionFingerprint) throw unsafe();
+	}
 }
 
 export async function completeWorkflowGoalRecovery(cwd: string, runId: string, recoveredRunId: string): Promise<void> {
@@ -353,6 +435,10 @@ async function recoverySeed(cwd: string, definition: GoalWorkflowSpec, generatio
 export async function planWorkflowGoalRecovery(cwd: string, runIdOrPrefix: string,
 	isLive: (runId: string) => boolean): Promise<WorkflowGoalRecoveryLaunch> {
 	const run = await readRunRecord(cwd, runIdOrPrefix);
+	await assertWorkflowRunNotVoided(cwd, run.runId);
+	const campaign = await import("./goal-campaign.js");
+	await campaign.assertGoalCampaignInterruptionNotReleased(cwd, run.runId);
+	await campaign.assertNotGoalCampaignShard(cwd, run.runId);
 	if (run.parentRunId || run.goalChild)
 		throw new Error("Goal recovery applies to a root Goal run; recover its root run instead");
 	if (!run.goalParticipation) throw new Error(`Run ${run.runId} is not an ordinary Goal run`);

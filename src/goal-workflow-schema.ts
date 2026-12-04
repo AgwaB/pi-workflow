@@ -1,6 +1,7 @@
 import { validateDynamicWorkflows, validateGoalWorkflowMetadata } from "./artifact-graph-schema.js";
 import { cloneGoalWorkflowData } from "./goal-json.js";
 import { assertGoalWorkspacePathSets } from "./goal-workspace.js";
+import { parseGoalExecutionAuthority } from "./goal-execution-policy.js";
 import { GOAL_COMMAND_VERIFIER_PRODUCER, goalCommandVerifierConfigIssues } from "./goal-command-verifier.js";
 import { isSimpleJsonPath } from "./workflow-runtime.js";
 import {
@@ -43,6 +44,7 @@ const AUTHORITY_KEYS = new Set([
 	"referencePaths",
 	"protectedPaths",
 	"allowedEffects",
+	"execution",
 ]);
 const NESTING_KEYS = new Set(["maxDepth"]);
 const LIMITS_KEYS = new Set(["requests", "costMicros", "generations"]);
@@ -82,6 +84,8 @@ const EFFECTS = new Set([
 	"verify",
 	"origin-apply",
 	"workflow-create",
+	"execute-offline",
+	"request-benchmark",
 ]);
 const ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
 
@@ -443,6 +447,25 @@ function validateAuthority(value: unknown, path: string, issues: ValidationIssue
 	if (
 		!Array.isArray(authority.allowedEffects) || authority.allowedEffects.some((effect) => !EFFECTS.has(String(effect)))) {
 		issues.push({ path: `${path}.allowedEffects`, message: "must contain only declared Goal effects" });
+	}
+	const executionEffects = ["execute-offline", "request-benchmark"];
+	const effects = Array.isArray(authority.allowedEffects) ? authority.allowedEffects : [];
+	if (Object.hasOwn(authority, "execution")) {
+		let offlineOnly = false;
+		try {
+			offlineOnly = parseGoalExecutionAuthority(authority.execution,
+				Array.isArray(authority.allowedPaths) ? authority.allowedPaths as string[] : []).mode === "offline-only";
+		} catch (error) {
+			issues.push({ path: `${path}.execution`, message: error instanceof Error ? error.message : "invalid execution authority" });
+		}
+		if (offlineOnly) {
+			if (!["read", "candidate-write", "verify", "execute-offline"].every(effect => effects.includes(effect)) ||
+				effects.includes("request-benchmark"))
+				issues.push({ path: `${path}.execution`, message: "offline-only requires read, candidate-write, verify and execute-offline; request-benchmark is forbidden" });
+		} else if (!["read", "candidate-write", "verify", ...executionEffects].every(effect => effects.includes(effect)))
+			issues.push({ path: `${path}.execution`, message: "requires explicit scoped read, candidate-write, verify, execute-offline and request-benchmark effects" });
+	} else if (executionEffects.some(effect => effects.includes(effect))) {
+		issues.push({ path: `${path}.execution`, message: "execution effects require an exact opt-in execution declaration" });
 	}
 }
 

@@ -46,6 +46,7 @@ import {
   registerGoalRequestBudget,
 } from "../../.tmp/unit/workflow-goal-workspace-tools.js";
 import { openGoalAuthenticatedLocalSession } from "../../.tmp/unit/goal-authenticated-local-channel.js";
+import { setRunLeaseTestHooksForTests } from "../../.tmp/unit/store.js";
 
 const exec = promisify(execFile);
 const decode = (value) =>
@@ -3201,10 +3202,13 @@ test("source request authentic ACK completes witness publication before a lost f
     assert.equal(released.phase, "released");
     const prefix = released.id.slice(0, released.id.indexOf(":"));
 
+    const hold = fixture.budget.beginHold();
     const settlement = await raw.begin({ id, commitment, action: "settle", known: true });
+    assert.equal(hold.inFlight(), 1, "native settlement still needs its authentic ACK");
     holdAcknowledgement = true;
     raw.sendAcknowledgement(settlement);
     await entered;
+    assert.equal(hold.inFlight(), 1, "native ACK currentness remains in flight");
     assert.throws(() => fixture.budget.lastSettledNativeReadWitness(prefix), /settled original request custody/,
       "reentrant observation cannot expose a witness while post-publication ACK currentness is held");
     assert.equal((await readOnlyRequestReceipt(fixture.evidenceRoot)).phase, "settled",
@@ -3212,6 +3216,8 @@ test("source request authentic ACK completes witness publication before a lost f
     releaseResolve();
     assert.equal(await fixture.budget.settledRequestCount(), 1,
       "the original authenticated ACK completes publication before transport loss");
+    assert.equal(hold.inFlight(), 0);
+    hold.release();
     assert.equal((await readOnlyRequestReceipt(fixture.evidenceRoot)).phase, "settled");
 
     await raw.close();
@@ -3327,6 +3333,62 @@ test("a graceful pause holds a new candidate operation; a stop ends it as a deni
   for (const name of evidence.filter(entry => entry.endsWith(".json"))) {
     const record = JSON.parse(await readFile(join(root, "evidence", name), "utf8"));
     assert.notEqual(record.phase, "unknown", `no UNKNOWN candidate outcome: ${name}`);
+  }
+});
+
+test("F4: plain settlement stays in flight through durable publication and final currentness", async t => {
+  const root = await realpath(await mkdtemp(join("/tmp", "gplain-")));
+  const evidenceRoot = join(root, "e"), budget = createGoalRequestBudget(1);
+  let enterPublication, publish, enterCurrentness, finishCurrentness;
+  const publication = new Promise(resolve => { enterPublication = resolve; });
+  const publishing = new Promise(resolve => { publish = resolve; });
+  const currentness = new Promise(resolve => { enterCurrentness = resolve; });
+  const finishing = new Promise(resolve => { finishCurrentness = resolve; });
+  let settling = false, checks = 0;
+  const request = await openGoalRequestBudgetChannel({
+    directory: join(root, "r"), evidenceRoot, identity: { test: "plain-in-flight" },
+    attemptKey: "plain-in-flight", model: "fixture/model", budget,
+    async current() {
+      if (settling && ++checks === 2) { enterCurrentness(); await finishing; }
+      return "original-authority";
+    },
+    live() {}, stopped: new AbortController().signal,
+  });
+  const extension = await readFile(request.extensionPath, "utf8"), marker = "registerGoalRequestBudget(pi, ";
+  const binding = JSON.parse(extension.slice(extension.indexOf(marker) + marker.length, extension.lastIndexOf(', "fixture/model");')));
+  const session = await openGoalAuthenticatedLocalSession(binding);
+  t.after(async () => {
+    publish(); finishCurrentness(); setRunLeaseTestHooksForTests();
+    await session.close(); await request.drain();
+    await assert.rejects(fsPromises.lstat(binding.socketPath), error => error.code === "ENOENT");
+    await rm(root, { recursive: true, force: true });
+  });
+  const id = "plain", commitment = goalHash({ id });
+  const exchange = action => session.exchange({ id, commitment, action,
+    ...(action === "settle" ? { known: true } : {}) }, { operationId: id, fingerprint: commitment });
+  await exchange("reserve"); await exchange("release");
+  const receiptPath = join(evidenceRoot, (await fsPromises.readdir(evidenceRoot))[0]);
+  const receipt = async () => JSON.parse(await readFile(receiptPath, "utf8"));
+  const hold = budget.beginHold();
+  let paused = false;
+  setRunLeaseTestHooksForTests({ async onBeforeAtomicRename({ file }) {
+    if (paused || !file.startsWith(`${evidenceRoot}/`)) return;
+    paused = true; enterPublication(); await publishing;
+  } });
+  settling = true;
+  const pending = exchange("settle"), observed = [];
+  try {
+    await publication; observed.push(hold.inFlight());
+    assert.equal((await receipt()).phase, "released");
+    publish(); await currentness; observed.push(hold.inFlight());
+    assert.equal((await receipt()).phase, "settled");
+    finishCurrentness(); await pending;
+    assert.deepEqual(observed, [1, 1]);
+    assert.equal(hold.inFlight(), 0);
+    assert.equal(await budget.settledRequestCount(), 1);
+  } finally {
+    publish(); finishCurrentness(); hold.release();
+    await pending.catch(() => undefined); setRunLeaseTestHooksForTests();
   }
 });
 

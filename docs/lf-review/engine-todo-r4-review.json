@@ -1,0 +1,129 @@
+{
+  "summary": "BLOCKED. R3-01~04의 원래 재현 경로는 교정됐다. 캠페인 러너의 신규 시작·재시작·제자리 재개·승계 후 첫 승인은 취소와 같은 lease에서 순서가 결정된다. 그러나 일반 Goal 명령은 같은 shard를 그 경계 밖에서 재개할 수 있다. 또 재개 reset이 성공한 직후 첫 스케줄링이 한 번 실패하면, 직렬 캠페인은 실제 실행 주체가 없는 Goal을 계속 기다릴 수 있다. 정상 완료 기록을 새 lease 때문에 거부하는 변경은 찾지 못했다.",
+  "verification": {
+    "status": "독립 읽기 전용 정적 검토. 명령·빌드·테스트·장애 주입은 실행하지 않았다.",
+    "evidence": [
+      ".git/HEAD와 master ref에서 2fdcd05를 확인했다. 고정 diff와 r1~r3 판정, 구현자 보고를 HEAD의 CLI·캠페인 러너·Goal 엔진·저장소·회귀 테스트 소스와 대조했다.",
+      "두 러너의 신규 실행은 동일한 per-run confirm에 도달한다. 제자리 재개는 mutation lease와 Goal supervisor lease 아래에서 publication lease를 잡고, 최종 control 판독과 동일 Goal ID 게시 및 reset을 마친 뒤 lease 밖에서 스케줄링한다. 취소 CLI는 publication lease를 놓은 뒤 Goal stop을 요청하므로, 검토한 정상 호출 경로에는 두 lease의 역순 대기가 없다.",
+      "R3-01 회귀 소스는 실제 취소 CLI와 가짜 reset·dispatch로 양쪽 순서를 확인한다. 재개 우선 케이스는 가짜 dispatch를 stop-intent 기록 뒤까지 보류하므로, 실제 스케줄러의 첫 dispatch까지 차단한다는 증거는 아니다. R3-02 회귀는 별도 프로세스의 승자 게시 직후 중단과 동일 ID 재게시를 다루며, 실제 provider 호출 전에 멈춘다.",
+      "완료 기록의 판독 경로에 publication lease나 복구 승자 파일이 새 필수 조건으로 추가되지 않았다. 부모 검증 기록은 2fdcd05 격리 빌드 exit 0, 관련 518건 중 511 통과·0 실패·7 스킵, 완료 실측의 봉인 캡처 판독 OK·recoveryPending 0·정산 일치를 보고한다. 구현자 전체 테스트의 4748 통과·2 실패 및 실패 원인은 독립 확인하지 않았다."
+    ]
+  },
+  "blockers": [
+    "R4-01 (major, spend-risk): 재개 자격이 남은 캠페인 shard는 캠페인 취소가 먼저 기록된 뒤에도 원래 Pi의 일반 Goal 재개 명령으로 유료 작업을 다시 진행할 수 있다.",
+    "R4-02 (major, halt-only): 제자리 재개의 reset 이후 첫 스케줄링이 한 번 실패하면, 같은 세션의 직렬 캠페인 재시도가 관측만 반복하고 실행을 복구하지 못할 수 있다."
+  ],
+  "limitations": [
+    "SHA256SUMS는 읽었으나 해시는 재계산하지 않았다. 지정된 실측 작업 폴더에 접근하지 않았고 봉인 캡처나 provider 청구도 독립 판독하지 않았다.",
+    "재개 우선이면 캠페인 취소 기록과 개별 Goal stop-intent 기록 사이에 간격이 있다. 현 구현은 같은 ID로 중단을 요청하지만, 그 전에 이미 승인된 첫 요청이 나가지 않는다고 보장하지 않는다.",
+    "동일 프로세스 동시성 2 이상은 현재 실사용 계획 로더에서 비활성이다. 해당 러너도 소스로 검토했으나 실제 다중 Pi 경쟁이나 혼합 버전 쓰기는 검증하지 않았다."
+  ],
+  "details": {
+    "verdict": "BLOCKED",
+    "resolved": [
+      {
+        "id": "R3-01",
+        "resolved": true,
+        "note": "원 지적인 캠페인 러너의 제자리 재개 경쟁은 닫혔다. 취소 우선이면 권한 게시와 task reset이 실행되지 않고, 재개 우선이면 취소 스냅샷에 동일 Goal ID가 잡힌다. 일반 Goal 진입점에는 이 보장이 없다(R4-01)."
+      },
+      {
+        "id": "R3-02",
+        "resolved": true,
+        "note": "일반 복구 승자만 남고 첫 run.json이 없는 원래 중단점에서, 원본 계보·staging·기존 게시 여부를 다시 확인하고 새 동의를 받아 같은 예약 ID로 재시도한다. 최초 게시는 배타적 링크라 기존 run.json을 덮어쓰지 않으며 KI는 같은 승자 CAS에서 차단된다."
+      },
+      {
+        "id": "R3-03",
+        "resolved": true,
+        "note": "직렬·병렬 동의 화면과 재개 화면이 같은 문구를 사용한다. 이미 승인됐지만 ID가 없는 실행은 기존 상한 안에서 시작하거나 요청을 보낼 수 있고, ID가 알려지면 중단을 요청한다고 설명한다. 일반 Goal 우회까지 막는다는 뜻으로 읽혀서는 안 된다."
+      },
+      {
+        "id": "R3-04",
+        "resolved": true,
+        "note": "기존 기본 ID의 승자 파일 경로는 유지하고, 점을 포함한 안전한 ID는 별도 경로에 인코딩한다. 점이 있는 ID를 고유 접두사로 찾는 복구 및 중복 게시 거절 테스트 소스가 있다."
+      }
+    ],
+    "entryPointAudit": [
+      {
+        "path": "신규 shard: stepLocked / startConcurrent → port.start → goalCampaignRunConfirm",
+        "ordered": true,
+        "note": "claim이나 starting 원장만으로는 실행할 수 없다. 최종 confirm이 publication lease 안에서 control을 재판독하고 per-run 동의를 게시한다."
+      },
+      {
+        "path": "자동 재시작 및 KI·KB·KF 후속 attempt → port.start → goalCampaignRunConfirm",
+        "ordered": true,
+        "note": "실패 정산·release·backoff 종료는 새 실행 권한이 아니다. 실제 후속 attempt의 시작은 신규 shard와 같은 confirm에 도달한다."
+      },
+      {
+        "path": "캠페인 내 제자리 재개: stepLocked / resumeConcurrent → resumeCampaignRun → resumeRun",
+        "ordered": true,
+        "note": "최종 control 판독부터 동일 Goal ID의 running 게시와 reset까지 lease 안에서 한다. 이 경로의 남은 문제는 취소 순서가 아니라 reset 이후의 스케줄링 실패 처리다."
+      },
+      {
+        "path": "승계·분할 후 첫 실행",
+        "ordered": true,
+        "note": "승계 게시는 그 자체로 Goal을 실행하지 않는다. 후속 캠페인의 첫 신규 실행은 자기 publication lease의 confirm을 거치고, 이월한 paused Goal의 재개는 자기 resumeCampaignRun을 거친다."
+      },
+      {
+        "path": "캠페인 밖 같은 ID 재개: /workflow goal resume, workflow_goal_control continue, /workflow resume",
+        "ordered": false,
+        "note": "세 경로 모두 원래 라이브 admission을 사용할 수 있지만 캠페인 소속이나 취소를 검사하지 않는다. 새 Pi에서 같은 ID를 되살릴 수 있다는 뜻은 아니다(R4-01)."
+      },
+      {
+        "path": "캠페인 밖 새 ID 복구: /workflow goal recover 및 workflow_goal_control continue의 복구 분기",
+        "ordered": false,
+        "note": "별도 Goal 동의와 복구 CAS를 사용한다. KI release·승자는 차단하지만 캠페인 소속 자체나 취소를 일반적으로 차단하지 않는다(R4-03)."
+      },
+      {
+        "path": "사람 판정 대기 중인 shard: /workflow goal judge → submitWorkflowGoalHumanReview → 거절 후 재계획",
+        "ordered": false,
+        "note": "해당 기준을 가진 shard에서 가능한 별도 재개 지점이다. Goal stop-intent는 검사하지만 캠페인 control과 같은 순서로 판정 게시·재계획을 승인하지 않는다(R4-04)."
+      }
+    ],
+    "findings": [
+      {
+        "id": "R4-01",
+        "severity": "major",
+        "consequence": "spend-risk",
+        "fileLine": "[src/extension.ts:5022–5041](file://$HOME/pi/piwf-a9r-parallel/src/extension.ts#L5022), [5488–5495](file://$HOME/pi/piwf-a9r-parallel/src/extension.ts#L5488), [6057–6063](file://$HOME/pi/piwf-a9r-parallel/src/extension.ts#L6057); [src/goal-campaign.ts:2253–2264](file://$HOME/pi/piwf-a9r-parallel/src/goal-campaign.ts#L2253); [src/engine.ts:4034–4095](file://$HOME/pi/piwf-a9r-parallel/src/engine.ts#L4034), [4144–4157](file://$HOME/pi/piwf-a9r-parallel/src/engine.ts#L4144)",
+        "scenario": "원래 Pi에서 제자리 재개 검사를 통과할 수 있는 중단된 shard가 캠페인 원장에 paused로 남아 있다. 캠페인 cancel이 먼저 완료돼도 paused shard는 중단 대상 목록에 들어가지 않는다. 이후 원래 Pi에서 일반 Goal resume을 호출하면, 일반 명령은 캠페인 gate 없이 reset하고 스케줄한다.",
+        "impact": "경합이나 장애 없이도, 취소된 캠페인의 같은 Goal ID가 새 유료 요청을 보낼 수 있다. 기존 요청 상한은 남지만 캠페인 취소와 캠페인 러너의 관측·정산을 우회한다. 이미 host work가 시작되어 원래 권한이 폐기된 Goal에는 기존 제자리 재개 거절이 적용된다.",
+        "minimalFix": "엔진의 공통 재개 경계에서 정확한 Goal ID의 캠페인 소속을 확인하라. 캠페인 shard면 일반 재개를 거절하고 캠페인 명령을 안내하거나, 현재 소유 캠페인의 publication gate를 반드시 거치게 하라. 기존 기록도 claim·journal·승계 계보로 식별하라.",
+        "regressionTest": "실제 엔진에서 재개 가능한 캠페인 shard를 멈춘 뒤 캠페인 취소를 완료한다. 원래 Pi에서 두 slash resume 명령과 continue 도구를 호출해 reset·dispatch가 모두 0인지, 캠페인에 속하지 않은 Goal은 계속 재개되는지 확인한다."
+      },
+      {
+        "id": "R4-02",
+        "severity": "major",
+        "consequence": "halt-only",
+        "fileLine": "[src/goal-campaign.ts:1936–1949](file://$HOME/pi/piwf-a9r-parallel/src/goal-campaign.ts#L1936), [1991–1994](file://$HOME/pi/piwf-a9r-parallel/src/goal-campaign.ts#L1991), [3853–3856](file://$HOME/pi/piwf-a9r-parallel/src/goal-campaign.ts#L3853); [src/engine.ts:2788–2789](file://$HOME/pi/piwf-a9r-parallel/src/engine.ts#L2788), [4235–4247](file://$HOME/pi/piwf-a9r-parallel/src/engine.ts#L4235); [src/extension.ts:5151–5155](file://$HOME/pi/piwf-a9r-parallel/src/extension.ts#L5151), [5242](file://$HOME/pi/piwf-a9r-parallel/src/extension.ts#L5242)",
+        "scenario": "원래 중단에서 Goal watcher가 제거됐다. 캠페인 재개가 원장을 running으로 게시하고 Goal task를 pending으로 reset한 뒤, 첫 scheduleRun이 watcher 설치 전에 한 번 예외를 던진다. 러너는 오류로 종료된다. 같은 Pi에서 캠페인 resume을 다시 호출하면 직렬 러너는 관측만 한다. 이전에 시작한 ID가 goalCampaignRunIds에 남아 있어 watcher나 실제 작업이 없어도 고아로 판정하지 않는다.",
+        "impact": "오류가 해소돼도 정상적인 캠페인 resume 재시도는 250ms 관측을 반복할 수 있다. 다음 shard와 정산은 진행하지 않고, 이 관측 분기에는 port.wait의 deadline도 없다. 명시적으로 해당 Goal을 다시 중단하는 별도 조작이 필요할 수 있다. lease 교착이나 중복 과금은 아니다.",
+        "minimalFix": "reset이 커밋된 뒤에는 원래 admission을 가진 watcher가 첫 스케줄링 실패도 이어받게 하거나, 원래 세션에서 같은 ID의 스케줄러 인계를 멱등 재개할 상태를 기록하라. 과거에 시작한 ID라는 사실만으로 현재 실행 주체가 있다고 판단하지 말라.",
+        "regressionTest": "실제 resumeRun에서 reset 저장 직후 첫 scheduleRun에만 예외를 주입한다. 같은 세션의 재시도에서 새 ID·새 동의 없이 기존 ID가 진행 또는 명시적으로 정리되고, 관측이 무한 반복하지 않으며 첫 dispatch는 최대 한 번인지 확인한다."
+      },
+      {
+        "id": "R4-03",
+        "severity": "minor",
+        "consequence": "spend-risk",
+        "fileLine": "[src/extension.ts:5623–5643](file://$HOME/pi/piwf-a9r-parallel/src/extension.ts#L5623); [src/goal-workflow-recovery.ts:146–169](file://$HOME/pi/piwf-a9r-parallel/src/goal-workflow-recovery.ts#L146), [429–465](file://$HOME/pi/piwf-a9r-parallel/src/goal-workflow-recovery.ts#L429); [src/goal-campaign.ts:1180–1212](file://$HOME/pi/piwf-a9r-parallel/src/goal-campaign.ts#L1180)",
+        "scenario": "취소된 캠페인의 shard가 일반 cold recovery 요건을 충족하며, KI release·승자가 없고 남은 요청 한도가 있다. 사용자가 그 Goal에 일반 recover를 호출하고 새 Goal 동의를 선택하면, 원본의 캠페인 취소를 확인하지 않고 새 ID로 시작할 수 있다.",
+        "impact": "자동 재시작은 아니고 새 동의가 필요하므로 minor다. 그러나 같은 trial의 후속 작업이 캠페인 claim·공유 비용 집계 밖에서 실행될 수 있다.",
+        "minimalFix": "캠페인 shard의 일반 복구를 거절하고 캠페인 경로를 안내하라. 독립 실행을 제품 정책으로 허용하려면 일반 recover와 구분하고, 동의에서 캠페인 밖 실행과 별도 비용을 명시하라.",
+        "regressionTest": "KI release 없이 취소된 캠페인 shard와 별도의 일반 Goal을 마련한다. shard의 일반 복구는 새 run.json·dispatch 없이 거절되고, 독립 Goal의 일반 복구는 유지되는지 확인한다."
+      },
+      {
+        "id": "R4-04",
+        "severity": "minor",
+        "consequence": "spend-risk",
+        "fileLine": "[src/goal-campaign.ts:3067–3079](file://$HOME/pi/piwf-a9r-parallel/src/goal-campaign.ts#L3067); [src/extension.ts:5024–5035](file://$HOME/pi/piwf-a9r-parallel/src/extension.ts#L5024); [src/engine.ts:1376–1441](file://$HOME/pi/piwf-a9r-parallel/src/engine.ts#L1376), [7902–7959](file://$HOME/pi/piwf-a9r-parallel/src/engine.ts#L7902)",
+        "scenario": "사람의 판정을 기다리는 기준이 있고 재계획 여유가 있는 shard에서 원래 Pi가 거절 판정을 확정한다. 다른 Pi의 캠페인 cancel이 control을 먼저 기록했지만 Goal stop-intent는 아직 쓰지 않았다. 판정 경로는 Goal stop-intent만 확인하고 오라클 결정을 게시한 뒤 다음 planner를 스케줄할 수 있다.",
+        "impact": "캠페인 취소가 먼저여도 판정 대기 상태에서 새 모델 작업이 시작될 수 있다. 해당 기준과 명시적 판정 및 짧은 경합이 필요하고 기존 상한을 유지하므로 minor다. 완료 실측에 이 기준이 있었다는 판정은 아니다.",
+        "minimalFix": "캠페인에서 사람 판정이 지원 범위 밖이면 shard 동의 때 거절하라. 지원한다면 새 작업을 여는 판정의 최종 게시를 캠페인 publication lease와 순서화하라.",
+        "regressionTest": "사람 판정 기준을 가진 허용 shard를 준비하고, 캠페인 cancel 기록 후 Goal stop-intent 전에서 멈춘다. 거절 판정을 제출해 새 planner의 dispatch가 0인지 확인한다."
+      }
+    ],
+    "notReviewed": [
+      "실측 원본의 개별 시행·답변·provider 청구 및 외부 채점기 산식",
+      "실제 다중 Pi 경합, 파일시스템 장애 주입, 혼합 버전 배포·롤백 및 전체 테스트 실패의 기준선 재현"
+    ]
+  }
+}

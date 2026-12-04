@@ -1,0 +1,122 @@
+{
+  "summary": "BLOCKED. R4-01~04의 원래 재현 경로는 교정됐다. 일반 Goal 명령·도구에서 캠페인 shard를 진행시키는 우회는 추가로 찾지 못했으며, 캠페인 러너의 정상 제자리 재개도 새 게이트를 통과한다. 다만 r5에서 추가된 관측 읽기가 한 번 실패하면, 캠페인은 살아 있는 shard를 UNKNOWN으로 정산하고 중단 대상에서 빼 버린다. 이후 캠페인 취소를 해도 해당 Goal은 기존 상한 안에서 새 유료 요청을 보낼 수 있다.",
+  "verification": {
+    "status": "독립 읽기 전용 정적 검토. 명령, 빌드, 테스트, 장애 주입, 네트워크 호출을 실행하지 않았다.",
+    "evidence": [
+      "[HEAD](file://$HOME/pi/piwf-a9r-parallel/.git/HEAD)와 [master ref](file://$HOME/pi/piwf-a9r-parallel/.git/refs/heads/master)에서 f4a2209를 확인했다. 제공 diff와 r3·r4 판정을 엔진, 명령·도구 등록부, 캠페인 러너, 저장소 및 회귀 테스트 소스와 대조했다.",
+      "정상 기록에서는 같은 정의와 요청을 사용해도 Goal ID가 다른 독립 실행을 shard로 분류하지 않는다. 구 완료 기록은 journal의 정확한 Goal ID로 식별한다. ID 게시 전 구 기록은 실제 런처가 저장한 명령의 SHA-256과 해당 attempt의 동의·claim으로 식별한다. 완료 기록 판독에 새 동의 필드가 필수로 추가되지 않았다.",
+      "[회귀 테스트 소스](file://$HOME/pi/piwf-a9r-parallel/test/unit/goal-iu-campaign-runtime.test.mjs#L314)는 취소 후 일반 경로 거절, 구·신규 ID 식별, 독립 Goal 허용, 첫 스케줄 예외 후 같은 ID의 watcher 인계를 다룬다. 인계 테스트는 실제 캠페인 CLI의 관측 콜백 대신 테스트 포트를 사용하며 모델 호출 전에 멈춘다.",
+      "[부모 검증 기록](file://$HOME/pi/pi-workflow-analyze/.pi/agent/review-inputs/a9r-engine-todo-r5-20261202/parent-tests.txt)은 f4a2209 격리 빌드 exit 0, 관련 523건 중 516 통과·0 실패·7 스킵, 완료 실측의 봉인 캡처 판독 OK를 보고한다. 최종 전체 단위 테스트 결과는 패킷에 없다."
+    ]
+  },
+  "blockers": [
+    "R5-01 (major, spend-risk): 활성 shard의 추가 관측 읽기가 한 번 실패하면 캠페인이 해당 Goal을 중단하지 않은 채 UNKNOWN으로 정산한다. 이후 캠페인 cancel에서 그 ID가 빠져 새 유료 요청을 막지 못할 수 있다."
+  ],
+  "limitations": [
+    "SHA256SUMS는 읽었으나 재계산하지 않았다. 지정된 실측 작업 폴더와 봉인 캡처 원본은 열지 않았다. 실측 개별 ID의 shard 식별은 구 기록 형식의 정적 검토와 부모의 캡처 판독 보고에 한정된다.",
+    "제공된 테스트 수치는 독립 실행 결과가 아니다. 실제 다중 Pi 경쟁이나 provider 청구는 검증하지 않았다."
+  ],
+  "details": {
+    "verdict": "BLOCKED",
+    "resolved": [
+      {
+        "id": "R4-01",
+        "resolved": true,
+        "note": "두 slash resume은 정확한 ID를 해석한 뒤 reset 전에 거절한다. continue 도구는 제자리 재개와 새 ID 복구를 고르기 전에 거절한다. 캠페인 러너는 프로젝트·Goal ID에 묶인 동일 콜백을 엔진에 전달하므로 정상 재개는 통과한다. 최종 reset은 여전히 취소와 같은 publication lease에서 순서가 결정된다."
+      },
+      {
+        "id": "R4-02",
+        "resolved": true,
+        "note": "원래의 단발 첫 스케줄 예외는 reset 직후 미리 설치한 원래 admission의 watcher가 이어받는다. 과거 실행 ID가 아닌 현재 watcher·lease·작업을 관측한다. 새로 생긴 관측 실패 경로는 R5-01이다."
+      },
+      {
+        "id": "R4-03",
+        "resolved": true,
+        "note": "일반 cold recovery는 claim·계획·최종 게시 검사와 엔진 실행 경계에서 원본 shard를 거절한다. 정상 독립 Goal에서 새 동의를 받는 기존 경로는 유지된다."
+      },
+      {
+        "id": "R4-04",
+        "resolved": true,
+        "note": "구 shard는 사람 판정 캡처와 제출을 모두 거절한다. 신규 shard는 캠페인 판정 명령이 없는 상태에서 사람 기준을 포함하면 per-shard 승인 전에 거절한다."
+      }
+    ],
+    "entryPointAudit": [
+      {
+        "path": "/workflow goal resume <id>",
+        "refused": true,
+        "note": "Goal ID 또는 접두사를 실제 run ID로 해석한 뒤 resumeRun에서 정리·권한 게시·reset 전에 거절하고 캠페인 명령을 안내한다."
+      },
+      {
+        "path": "/workflow resume <id>",
+        "refused": true,
+        "note": "같은 resumeRun 경계다. 일반 reset 콜백은 캠페인 권한으로 인정되지 않는다."
+      },
+      {
+        "path": "workflow_goal_control continue",
+        "refused": true,
+        "note": "대상 선택 뒤 확인 대화상자와 재개·복구 분기 전에 거절한다. 두 분기에도 각각 엔진 가드가 있다."
+      },
+      {
+        "path": "/workflow goal recover <id>",
+        "refused": true,
+        "note": "새 동의와 후속 run.json 게시 전에 막힌다. 기존 KI 예약은 더 구체적인 캠페인 복구 안내를 유지한다."
+      },
+      {
+        "path": "/workflow goal judge <id> 및 workflow_goal_control judge",
+        "refused": true,
+        "note": "두 경로 모두 사람 판정 캡처와 게시 단계에서 거절한다. 접두사로는 원래 live admission의 정확한 ID 검사도 통과할 수 없다."
+      },
+      {
+        "path": "/workflow goal profile <run-id>",
+        "refused": true,
+        "note": "실행 중 모델 설정 예외는 캡처와 제출 양쪽에서 거절한다. 캠페인 승인 자체가 자식 워크플로가 있는 preview를 받지 않는다."
+      },
+      {
+        "path": "/workflow wait <run-id> 및 workflow_wait",
+        "refused": true,
+        "note": "구현자 목록에서 빠진 workflow_wait도 같은 waitForRun을 호출한다. 두 경로 모두 활성 shard는 첫 scheduleRun 전에 거절하고, 이미 종료된 shard는 조회할 수 있다."
+      },
+      {
+        "path": "Pi 시작 시 resumeSupervisors 및 독립 CLI pi-workflow supervise",
+        "refused": true,
+        "note": "Pi 시작 스캔과 독립 CLI의 단일·전체 대상 경로 모두 Goal을 스케줄 대상에서 제외한다."
+      }
+    ],
+    "findings": [
+      {
+        "id": "R5-01",
+        "severity": "major",
+        "consequence": "spend-risk",
+        "fileLine": "[src/extension.ts:5152–5157](file://$HOME/pi/piwf-a9r-parallel/src/extension.ts#L5152), [5280–5295](file://$HOME/pi/piwf-a9r-parallel/src/extension.ts#L5280); [src/goal-campaign.ts:2232–2254](file://$HOME/pi/piwf-a9r-parallel/src/goal-campaign.ts#L2232), [2356–2365](file://$HOME/pi/piwf-a9r-parallel/src/goal-campaign.ts#L2356)",
+        "scenario": "정상 직렬 캠페인에서 shard의 refreshRun은 running을 반환한다. r5는 이어서 boundedOutcomeOf로 Goal을 다시 읽는데, 이 읽기가 한 번 실패하면 직전 refreshRun에만 적용되는 재시도 처리를 건너뛴다. waitRun은 예외를 null로 바꾸고 shard를 UNKNOWN으로 정산한다. 원래 Goal watcher에는 stop을 요청하지 않는다.",
+        "impact": "캠페인 러너가 종료된 뒤에도 같은 ID의 watcher가 기존 승인 범위 안에서 새 유료 요청을 보낼 수 있다. 이후 캠페인 cancel은 원장에서 running인 ID만 중단하므로, I/O가 이미 정상화됐어도 해당 Goal을 놓친다. 별도의 Goal stop은 가능하며, 요청 상한이 늘어나는 문제는 아니다.",
+        "minimalFix": "활성 대기는 이미 읽은 레코드로 생존 여부를 판단하고, 추가 판독까지 동일한 제한 재시도에 포함하라. 읽기에 계속 실패하면 활성 ID를 취소 대상으로 유지하거나, 해당 ID의 stop을 내구적으로 요청한 뒤 정산하라.",
+        "regressionTest": "실제 직렬 캠페인 포트에서 refreshRun이 running을 반환한 직후 추가 관측 읽기만 한 번 실패시킨다. UNKNOWN 정산 없이 같은 ID를 다시 관측하고, 이어서 캠페인 cancel을 적용하면 그 ID의 stop-intent가 기록되고 이후 가짜 dispatch가 0인지 확인한다."
+      },
+      {
+        "id": "R5-02",
+        "severity": "minor",
+        "consequence": "halt-only",
+        "fileLine": "[src/goal-campaign.ts:1033–1081](file://$HOME/pi/piwf-a9r-parallel/src/goal-campaign.ts#L1033); [src/goal-campaign-prestart.ts:19–30](file://$HOME/pi/piwf-a9r-parallel/src/goal-campaign-prestart.ts#L19)",
+        "scenario": "캠페인과 무관한 일반 root Goal을 재개한다. 같은 프로젝트의 오래된 다른 캠페인에 형식에 맞는 파일명을 가진 손상된 run-consent JSON이 하나 있으면, veto가 그 파일까지 파싱하다가 대상과 무관하게 예외를 던진다. 손상된 journal도 원본 계보가 없는 독립 root에 프로젝트 단위로 veto를 적용한다.",
+        "impact": "정상 캠페인 기록이 공존하는 것만으로는 오탐이 없지만, 무관한 캠페인 기록 한 건의 손상으로 이전에 가능하던 독립 Goal의 제자리 재개까지 막힌다. 과금 우회는 아니다.",
+        "minimalFix": "정확한 ID의 소속 증거와 대상에 연결될 가능성이 있는 구 기록을 우선 판독하라. 신뢰할 수 있는 실행 출처로 독립 Goal임을 확인한 대상에는 무관한 기록의 오류를 전파하지 않되, 실제 소속이 모호하면 계속 거절하라.",
+        "regressionTest": "정상 독립 root, 식별 가능한 shard, 무관한 손상 consent 파일을 같은 프로젝트에 둔다. 독립 Goal만 재개되고 실제 shard와 소속 불명 대상은 계속 거절되는지 확인한다."
+      },
+      {
+        "id": "R5-03",
+        "severity": "minor",
+        "consequence": "halt-only",
+        "fileLine": "[src/extension.ts:5211–5234](file://$HOME/pi/piwf-a9r-parallel/src/extension.ts#L5211); [src/goal-campaign.ts:434–438](file://$HOME/pi/piwf-a9r-parallel/src/goal-campaign.ts#L434)",
+        "scenario": "지원되는 비용 추정치 없는 플랜에서 건강한 shard가 1시간을 넘겨 실행된다. r4에서는 이 경우 시간 제한이 없었지만, r5는 살아 있는 watcher를 관측해도 1시간 기본값으로 취소하고 UNKNOWN 처리한다.",
+        "impact": "기존에 허용된 장시간 플랜이 장애 없이도 중단될 수 있다. 확인된 고아를 정리하는 것과는 다른 동작이다.",
+        "minimalFix": "추정치가 없는 플랜의 기존 동작을 보존하라. 기본 시간 제한을 제품 정책으로 넣을 경우 새 동의에 명시하고 해당 동의에 값을 묶어라.",
+        "regressionTest": "비용 추정치 없는 승인 플랜에서 활성 watcher와 진행 중인 가짜 작업을 유지하고 시계를 1시간 이상 전진시킨다. 동의하지 않은 취소가 없고, 실제 고아는 여전히 정리되는지 확인한다."
+      }
+    ],
+    "notReviewed": [
+      "실측 원본의 개별 시행·응답·청구, 실제 provider 호출, 혼합 버전 동시 쓰기와 롤백",
+      "최종 HEAD의 전체 테스트 실행 및 구현자 보고의 과거 전체 테스트 실패 원인 재현"
+    ]
+  }
+}

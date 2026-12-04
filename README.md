@@ -109,7 +109,7 @@ A Goal keeps Pi working on something until checks show it is done, or a limit is
 
 You can also ask for a Goal in the conversation without a command.
 
-Pi looks at the project, picks the check (usually a test command), the files it may change and sensible limits, and asks you to confirm in one dialog: **Run this Goal**, **Change something** or **Cancel**. Nothing runs before you confirm, and a running Goal cannot change its checks, files or limits. While it runs, or after it stops, just ask: "how is it going?", "pause it", "stop it", "continue it". Pi asks you to confirm before it changes anything.
+Pi looks at the project, picks the check (usually a test command), the files it may change and sensible limits, and asks you to confirm in one dialog: **Run**, **Change** or **Cancel**. Nothing runs before you confirm, and a running Goal cannot change its checks, files or limits. While it runs, or after it stops, just ask: "how is it going?", "pause it", "stop it", "continue it". Pi asks you to confirm before it changes anything.
 
 The dialog separates files the worker may change from read-only references. Protecting a file does not grant the worker permission to read it.
 

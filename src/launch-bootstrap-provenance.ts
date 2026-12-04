@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { workflowHeadlessBootstrapDigest } from "./workflow-headless-bootstrap.js";
 import { workflowNativeLaunchTools } from "./workflow-native-host-context.js";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -303,6 +304,9 @@ function launchIdentity(
 		throw new Error("launch-bootstrap prepared extensions are invalid");
 	return {
 		...(preparedLaunch.noExtensions === true ? { noExtensions: true as const } : {}),
+		...(preparedLaunch.headlessBootstrap === undefined ? {} : {
+			headlessBootstrapSha256: workflowHeadlessBootstrapDigest(preparedLaunch.headlessBootstrap),
+		}),
 		extensions: preparedLaunch.extensions.map((path) => {
 			if (typeof path !== "string" || path.length === 0)
 				throw new Error("launch-bootstrap prepared extensions are invalid");
@@ -567,11 +571,14 @@ function isEffectiveLaunch(value: unknown): boolean {
 		!hasAllowedKeys(value, [
 			"extensions",
 			"noExtensions",
+			"headlessBootstrapSha256",
 			"captureToolCalls",
 			"toolResultBudgetSha256",
 			"artifactBinding",
 		]) ||
 		(value.noExtensions !== undefined && value.noExtensions !== true) ||
+		!optionalSha256(value.headlessBootstrapSha256) ||
+		(value.headlessBootstrapSha256 !== undefined && value.noExtensions !== true) ||
 		!Array.isArray(value.extensions) ||
 		typeof value.captureToolCalls !== "boolean" ||
 		!optionalSha256(value.toolResultBudgetSha256) ||

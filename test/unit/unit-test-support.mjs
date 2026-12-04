@@ -240,6 +240,9 @@ const UNIT_TEST_ROOT = mkdtempSync(join(tmpdir(), "pi-workflow-tests-"));
 const UNIT_TEST_HOME = mkdtempSync(join(UNIT_TEST_ROOT, "workflow-unit-home-"));
 process.env.HOME = UNIT_TEST_HOME;
 process.env.USERPROFILE = UNIT_TEST_HOME;
+// An inherited agent override otherwise shares provider cooldown across files,
+// even though each test process has its own HOME.
+process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(UNIT_TEST_ROOT, "workflow-unit-agent-"));
 
 function cleanupUnitTestRoot() {
 	if (process.exitCode !== undefined && process.exitCode !== 0) {

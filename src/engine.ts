@@ -1,3 +1,4 @@
+import { transferWorkflowGoalPreparedLaunch } from "./goal-workflow-runtime.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { appendFile, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -44,7 +45,9 @@ import {
 	toProjectPath,
 	updateIndex,
 	withRunLease,
+	assertWorkflowRunNotVoided,
 	outsideRunLeaseContext,
+	registerWorkflowStopFence,
 	workflowRunPath,
 	writeCompiledRunArtifact,
 	writeJsonAtomic,
@@ -85,6 +88,90 @@ function retainedPublishedWorkflowGoalEvidenceRefs(input: {
 }
 
 /** Content-addressed task artifacts are observations, never admission authority. */
+/** HI: durable copy of the host-published paid sources ($paid: per-frame outcome, stop code,
+ * lane publication; secret-free sizes/hashes/counters). Digest-named, exclusive, idempotent. */
+export async function persistWorkflowGoalPaidSources(input: {
+	cwd: string; task: WorkflowTaskRunRecord; generation: number;
+	sources: ReadonlyArray<{ taskId: string; control: unknown; identity: unknown }>; stopSignal: AbortSignal;
+}): Promise<string | undefined> {
+	const paid = input.sources.filter(source => source.taskId === "$paid");
+	if (!paid.length) return undefined;
+	// No model text on disk: every string `text` field becomes { textBytes, textSha256 }.
+	const redact = (v: unknown): unknown => Array.isArray(v) ? v.map(redact) : v && typeof v === "object"
+		? Object.fromEntries(Object.entries(v).map(([k, x]) => k === "text" && typeof x === "string"
+			? [k, { textBytes: Buffer.byteLength(x, "utf8"), textSha256: createHash("sha256").update(x, "utf8").digest("hex") }] : [k, redact(x)]))
+		: v;
+	const value = { schema: "goal-paid-sources-receipt-v1", generation: input.generation, sources: redact(paid) };
+	const digest = workflowDefinitionFingerprint(value);
+	const file = join(dirname(fromProjectPath(input.cwd, input.task.files.result)), "goal-paid", `${digest}.json`);
+	await writeJsonExclusive(file, { ...value, digest }, input.stopSignal);
+	const stored = await readJson<Record<string, unknown>>(file);
+	// A9 review R2: the whole re-read receipt (not only its digest field) must be the one just published.
+	if (!stored || JSON.stringify(stored) !== JSON.stringify({ ...value, digest })) throw new Error("Goal paid sources publication mismatch or uncertainty");
+	await syncFileAndDirectory(file);
+	return toProjectPath(input.cwd, file);
+}
+/** A9: durable raw text of each known paid frame (goal-paid-answer-text-v1), so a sealed post-hoc scorer can grade the
+ * trial. Receipts stay text-free; each file binds its text to the receipt's textBytes/textSha256. Digest-named,
+ * exclusive, idempotent; a size/hash mismatch refuses publication. */
+export async function persistWorkflowGoalPaidAnswerTexts(input: {
+	cwd: string; task: WorkflowTaskRunRecord; answers: readonly GoalPaidAnswerText[]; stopSignal: AbortSignal;
+	/** Settled path: the $paid sources about to be receipted. When their summary seals answerTextRetention, every known record
+	 * with a text hash must have exactly one answer (frame + hash) and nothing else; without retention there must be none. */
+	sources?: ReadonlyArray<{ taskId: string; control: unknown }>;
+}): Promise<string[]> {
+	if (input.sources) {
+		const summaries = input.sources.filter(source => source.taskId === "$paid").map(source =>
+			(source.control as { summary?: { answerTextRetention?: unknown; records?: unknown } } | null)?.summary);
+		const retained = summaries.some(summary => summary?.answerTextRetention === "goal-paid-text-v1");
+		const expected = retained ? summaries.flatMap(summary => Array.isArray(summary?.records) ? summary.records as Array<{ index?: unknown;
+			disposition?: unknown; outcome?: { textSha256?: unknown } }> : [])
+			.filter(record => record.disposition === "known" && typeof record.outcome?.textSha256 === "string")
+			.map(record => `${String(record.index)}:${String(record.outcome!.textSha256)}`).sort() : [];
+		const actual = input.answers.map(answer => `${answer.frame}:${answer.textSha256}`).sort();
+		if (expected.length !== actual.length || expected.some((key, at) => key !== actual[at]))
+			throw new Error("Goal paid answer texts do not match the paid receipt records");
+	}
+	const written: string[] = [];
+	for (const answer of input.answers) {
+		if (answer?.schema !== "goal-paid-answer-text-v1" || typeof answer.text !== "string" ||
+				answer.textBytes !== Buffer.byteLength(answer.text, "utf8") ||
+				answer.textSha256 !== createHash("sha256").update(answer.text, "utf8").digest("hex"))
+			throw new Error("Goal paid answer text does not match its size/hash");
+		const value = { ...answer };
+		const digest = workflowDefinitionFingerprint(value);
+		const file = join(dirname(fromProjectPath(input.cwd, input.task.files.result)), "goal-paid-text", `${digest}.json`);
+		try { await writeJsonExclusive(file, { ...value, digest }, input.stopSignal); }
+		catch (error) { if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error; }
+		const stored = await readJson<Record<string, unknown>>(file);
+		// A9 review T1: the whole stored record (every field, not only digest/text) must be the one just published.
+		if (!stored || JSON.stringify(stored) !== JSON.stringify({ ...value, digest })) throw new Error("Goal paid answer text publication mismatch or uncertainty");
+		await syncFileAndDirectory(file);
+		written.push(toProjectPath(input.cwd, file));
+	}
+	return written;
+}
+/** JV-C1: durable, secret-free copy of a paid operation's UNKNOWN evidence (goal-paid-unknown-evidence-v1: per-frame
+ * disposition, wire reason, transport facts, usage of completed frames, failed frame index), written BEFORE the task
+ * settles blocked. Digest-named, exclusive, idempotent; `text` fields are reduced to sizes/hashes as for goal-paid. */
+export async function persistWorkflowGoalPaidUnknownEvidence(input: {
+	cwd: string; task: WorkflowTaskRunRecord; evidence: unknown; stopSignal: AbortSignal;
+}): Promise<string | undefined> {
+	if (!input.evidence || typeof input.evidence !== "object") return undefined;
+	const redact = (v: unknown): unknown => Array.isArray(v) ? v.map(redact) : v && typeof v === "object"
+		? Object.fromEntries(Object.entries(v).map(([k, x]) => k === "text" && typeof x === "string"
+			? [k, { textBytes: Buffer.byteLength(x, "utf8"), textSha256: createHash("sha256").update(x, "utf8").digest("hex") }] : [k, redact(x)]))
+		: v;
+	const value = redact(input.evidence) as Record<string, unknown>;
+	const digest = workflowDefinitionFingerprint(value);
+	const file = join(dirname(fromProjectPath(input.cwd, input.task.files.result)), "goal-paid-unknown", `${digest}.json`);
+	try { await writeJsonExclusive(file, { ...value, digest }, input.stopSignal); }
+	catch (error) { if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error; }
+	const stored = await readJson<{ digest?: unknown }>(file);
+	if (!stored || stored.digest !== digest) throw new Error("Goal paid UNKNOWN evidence publication mismatch or uncertainty");
+	await syncFileAndDirectory(file);
+	return toProjectPath(input.cwd, file);
+}
 export async function persistWorkflowGoalOracleEvidence(input: {
 	cwd: string; run: WorkflowRunRecord; task: WorkflowTaskRunRecord;
 	evidence: Readonly<Record<string, unknown>>; generation: number | null;
@@ -123,7 +210,14 @@ import { goalHash } from "./goal-json.js";
 
 import { beginWorkflowGoalRequestHolds, admitWorkflowGoalOutputRepair, assertHumanFamilyKnown, assertPreparedWorkflowGoalPolicyCurrent, assertWorkflowGoalProfileConfigurationCurrent, beginWorkflowGoalInitializationBindings, bindWorkflowGoalRequestTask, bindWorkflowGoalCandidateWorker, captureWorkflowGoalScopedTaskRuntime, captureWorkflowEngineGoalVerifierTask, observeWorkflowGoalCandidate, applyWorkflowGoalCandidateToOrigin, completeWorkflowGoalInitializationBindings, executeWorkflowEngineGoalPolicy, markWorkflowGoalProfilePublicationUnknown, prepareWorkflowEngineGoalRootPlanner, prepareWorkflowEngineGoalWorkers, prepareWorkflowEngineGoalVerifiers, prepareWorkflowEngineGoalVerifierRequest, prepareWorkflowEngineGoalReplanner, prepareWorkflowEngineGoalResume, prepareWorkflowGoalPolicy, prepareWorkflowGoalRootMaterializationPublication, publishWorkflowGoalProfileConfiguration, revokeWorkflowGoalInitializationBindings, workflowGoalProfileConfiguration, workflowEngineGoalAgentDefinitions, workflowEngineGoalVerifierSnapshot, captureWorkflowGoalHumanReview, consumeWorkflowGoalHumanReview, revokeWorkflowGoalHumanReview, type PreparedWorkflowGoalPolicyAdmission, type PreparedWorkflowGoalVerifierRequest, type WorkflowGoalPolicyHost } from "./goal-workflow-runtime.js";
 import type { WorkflowGoalOriginApplyRecord } from "./goal-workflow-origin-apply.js";
-import { readWorkflowGoalRecoveredBy, type WorkflowGoalRecoveryPlan } from "./goal-workflow-recovery.js";
+import { captureWorkflowGoalHostLifetime, assertWorkflowGoalPostProducerRequestsSettled,
+	captureWorkflowGoalHostPostProducerGeneration, workflowGoalHostLifetimeSignal } from "./goal-workflow-runtime.js";
+import { createGoalHostWorkQueue, goalHostGenerationWorkId, goalHostWorkBlockedMessage, type GoalHostWorkQueue } from "./goal-host-work.js";
+import { reserveWorkflowGoalNativeFactory } from "./goal-execution-native-factory.js";
+import { goalPaidUnknownEvidence } from "./goal-paid-unknown-evidence.js";
+import { goalPaidAnswerTexts, type GoalPaidAnswerText } from "./goal-paid-answer-text.js";
+import { assertGoalRecoveryStaging, readWorkflowGoalRecoveredBy, type WorkflowGoalRecoveryPlan } from "./goal-workflow-recovery.js";
+import { readGoalRecoveryWinner } from "./goal-recovery-winner.js";
 import { goalGenerationLimit } from "./goal-workflow-schema.js";
 import {
 	assertWorkflowGoalProfileExceptionCurrent,
@@ -251,7 +345,7 @@ import {
 	reconcileLoopTaskMaterialization,
 	scheduleLoop,
 } from "./loop-runtime.js";
-import { acknowledgeSubagentTaskInterrupted } from "./subagent-backend.js";
+import { discardSubagentCapacityContinuations, pruneSubagentCapacityContinuations, acknowledgeSubagentTaskInterrupted, continueSubagentTaskAfterCapacity, prepareSubagentTaskRetryBackoff } from "./subagent-backend.js";
 import {
 	bindWorkflowLaunchSignal,
 	createWorkflowStopPendingError,
@@ -445,6 +539,11 @@ type DynamicControllerTestHooks = {
 		phase: "before-publication-read" | "published-before-ack" }>) => void | Promise<void>;
 	onGoalGeneratedPublication?: (context: Readonly<{ cwd: string; runId: string;
 		phase: "compiled-written" }>) => void | Promise<void>;
+	beforeGoalHostWorkReconcile?: (context: Readonly<{ cwd: string; runId: string }>) => void | Promise<void>;
+	/** NONAUTHORITY read-only host barrier fixture, never execution/paid permission.
+	 * Invoked after original producer/request drain, outside the physical lease. */
+	onGoalPostProducerWork?: (context: Readonly<{ cwd: string; runId: string;
+		policySpecId: string; generation: number; signal: AbortSignal }>) => Promise<void>;
 };
 
 let dynamicControllerTestHooks: DynamicControllerTestHooks = {};
@@ -507,7 +606,7 @@ async function writeRunRecord(...args: Parameters<typeof writeOriginalRunRecord>
 		}
 	};
 	assertCurrent();
-	const work = writeOriginalRunRecord(args[0], args[1], args[2], assertCurrent);
+	const work = writeOriginalRunRecord(args[0], args[1], args[2], assertCurrent, args[4]);
 	// Register before yielding: publication claims the same original owner and
 	// drains these promises, including renames already submitted to the filesystem.
 	live?.runWrites.add(work);
@@ -709,7 +808,17 @@ const liveGoalPolicyAdmissions = new Map<string, {
 	readonly compiled: CompiledWorkflow;
 	readonly runWrites: Set<Promise<void>>;
 	publicationPending: boolean;
+	hostWork?: Map<string, GoalHostWorkQueue>;
+	nativeFactories?: Map<string, ReturnType<typeof reserveWorkflowGoalNativeFactory>>;
+	hostStopRequested?: boolean;
+	hostStartHolds?: Set<Set<ReturnType<GoalHostWorkQueue["holdStarts"]>>>;
 }>();
+function hasDirtyGoalHostWork(cwd: string, runId: string): boolean {
+	const live = liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${runId}`);
+	// Stop-file publication does not change run.json's mtime. A pre-publication
+	// pass cannot consume the outstanding original stop/finalizer wake.
+	return live?.hostStopRequested === true || [...(live?.hostWork?.values() ?? [])].some(queue => queue.dirty);
+}
 const MAX_SUPERVISOR_CONSECUTIVE_ERRORS = 3;
 
 /**
@@ -747,7 +856,21 @@ export async function pauseWorkflowGoalGracefully(cwd: string, runId: string, op
 } = {}): Promise<{ settled: boolean; waitedMs: number; release(): void; deny(): void } | undefined> {
 	const live = liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${runId}`);
 	if (!live) return undefined;
-	return waitForGoalRequestHolds(beginWorkflowGoalRequestHolds(live.admissions.values()), options);
+	// Hold new native jobs without aborting in-flight physical requests. The same
+	// original root budget below holds new SDK sends and joins existing usage.
+	const hostHolds = new Set([...(live.hostWork?.values() ?? [])].map(queue => queue.holdStarts()));
+	(live.hostStartHolds ??= new Set()).add(hostHolds);
+	let hostHeld = true;
+	const endHostHold = (deny: boolean) => {
+		if (!hostHeld) return;
+		hostHeld = false; live.hostStartHolds?.delete(hostHolds);
+		for (const hold of hostHolds) { if (deny) hold.deny(); else hold.release(); }
+	};
+	try {
+		const held = await waitForGoalRequestHolds(beginWorkflowGoalRequestHolds(live.admissions.values()), options);
+		return { ...held, release() { held.release(); endHostHold(false); },
+			deny() { held.deny(); endHostHold(true); } };
+	} catch (error) { endHostHold(false); throw error; }
 }
 
 /** The wait of a graceful pause over begun holds; see pauseWorkflowGoalGracefully. */
@@ -848,6 +971,7 @@ export async function beginWorkflowGoalHumanReview(
 	signal: AbortSignal,
 ): Promise<{ capability: object; snapshot: Readonly<object> }> {
 	signal.throwIfAborted();
+	await (await import("./goal-campaign.js")).assertNotGoalCampaignShard(cwd, runId);
 	const current = await currentWorkflowGoalHumanReview(cwd, runId, host);
 	const stop = createWorkflowStopSignal(cwd, runId);
 	try {
@@ -968,6 +1092,7 @@ export async function beginWorkflowGoalProfileException(
 	signal: AbortSignal,
 ): Promise<{ capability: object; options: readonly WorkflowGoalProfileExceptionOption[] }> {
 	signal.throwIfAborted();
+	await (await import("./goal-campaign.js")).assertNotGoalCampaignShard(cwd, runId);
 	const current = await currentWorkflowGoalProfileException(cwd, runId, host);
 	signal.throwIfAborted();
 	const stop = createWorkflowStopSignal(cwd, runId);
@@ -1084,6 +1209,7 @@ export async function submitWorkflowGoalProfileException(
 	try {
 		signal.throwIfAborted();
 		state.stop.signal.throwIfAborted();
+		await (await import("./goal-campaign.js")).assertNotGoalCampaignShard(state.cwd, state.runId);
 		await currentWorkflowGoalProfileException(state.cwd, state.runId, state.host, state);
 		signal.throwIfAborted();
 		state.stop.signal.throwIfAborted();
@@ -1272,6 +1398,7 @@ export async function submitWorkflowGoalHumanReview(
 		try {
 			const reviewSignal = AbortSignal.any([signal, leaseSignal, stop.signal]);
 			reviewSignal.throwIfAborted();
+			await (await import("./goal-campaign.js")).assertNotGoalCampaignShard(cwd, runId);
 			const current = await currentWorkflowGoalHumanReview(cwd, runId, host);
 			reviewSignal.throwIfAborted();
 			assertScheduleLeaseActive(leaseSignal);
@@ -1330,6 +1457,15 @@ export async function submitWorkflowGoalHumanReview(
 		} finally {
 			stop.dispose();
 		}
+	}, () => {
+		// A human rejection can materialize the next root planner in this lease.
+		// Its request channel needs the same confirmed physical-release owner as
+		// scheduleRun; never substitute ALS exit or the human publication ACK.
+		for (const queue of liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${runId}`)?.hostWork?.values() ?? []) {
+			try { queue.startAfterLease(); }
+			catch { void queue.stop().catch(() => undefined); }
+		}
+		return undefined;
 	}).catch(error => { submission?.uncertain(); throw error; });
 	try { signal.throwIfAborted(); }
 	catch (error) { submission?.uncertain(); throw error; }
@@ -1376,6 +1512,8 @@ export interface WorkflowRunOptions {
 	executionProfileOverride?: WorkflowCapturedExecutionProfile;
 	/** Cold recovery of an interrupted root Goal run, shown at this run's consent. */
 	goalRecovery?: WorkflowGoalRecoveryPlan;
+	/** Recheck source ownership and KI veto before publishing an ordinary recovery. */
+	beforeGoalRecoveryPublication?: (successorRunId?: string) => Promise<void>;
 }
 
 export interface WorkflowScheduleOptions {
@@ -1693,9 +1831,15 @@ async function runLoadedWorkflowSpecInNativeHostScope(
 		: undefined;
 	if (launchCapture) assertValidWorkflowRunLaunchCapture(launchCapture);
 	const runId = options.runId ?? makeRunId();
+	if (options.goalRecovery)
+		await (await import("./goal-campaign.js")).assertNotGoalCampaignShard(cwd, options.goalRecovery.fromRunId);
+	const replayRecovery = options.runId && options.beforeGoalRecoveryPublication ? options.goalRecovery : undefined;
 	const ancestryRootRunId = childCapture?.rootRunId ?? options.parentRunId ?? runId;
 	options.launchSignal?.throwIfAborted();
-	await assertWorkflowRunAvailable(cwd, runId);
+	if (replayRecovery) {
+		await options.beforeGoalRecoveryPublication!();
+		await assertGoalRecoveryStaging(cwd, runId, replayRecovery);
+	} else await assertWorkflowRunAvailable(cwd, runId);
 	options.launchSignal?.throwIfAborted();
 	const goalPolicyAdmissions = new Map<string, PreparedWorkflowGoalPolicyAdmission>();
 	if (options.goalPolicyHost) {
@@ -1813,7 +1957,8 @@ async function runLoadedWorkflowSpecInNativeHostScope(
 	try {
 	assertNoInitialLiveBindings();
 	try {
-		if (launchCapture?.command.state === "captured")
+		await options.beforeGoalRecoveryPublication?.();
+		if (!replayRecovery && launchCapture?.command.state === "captured")
 			await prepareWorkflowLaunchCommandArtifactPath(cwd, runId);
 		options.launchSignal?.throwIfAborted();
 		initialized = await withRunLease(cwd, run.runId, async (leaseSignal) => {
@@ -1825,6 +1970,11 @@ async function runLoadedWorkflowSpecInNativeHostScope(
 				throw new Error(
 					`Cannot initialize workflow run ${run.runId}: a persisted run already exists`,
 				);
+			}
+			if (replayRecovery) {
+				await options.beforeGoalRecoveryPublication!();
+				await assertGoalRecoveryStaging(cwd, runId, replayRecovery);
+				if (launchCapture?.command.state === "captured") await prepareWorkflowLaunchCommandArtifactPath(cwd, runId);
 			}
 			await assertRunLeaseOwnership(cwd, run.runId, leaseSignal);
 			options.launchSignal?.throwIfAborted();
@@ -1862,7 +2012,13 @@ async function runLoadedWorkflowSpecInNativeHostScope(
 				);
 			}
 			options.launchSignal?.throwIfAborted();
-			await writeRunRecord(cwd, run, leaseSignal);
+			const fence = options.beforeGoalRecoveryPublication;
+			await writeRunRecord(cwd, run, leaseSignal, undefined, fence && (async (finalCheck) => {
+				// The last check, after all staging, commits the recovery route CAS.
+				options.launchSignal?.throwIfAborted();
+				await fence(finalCheck ? run.runId : undefined);
+				options.launchSignal?.throwIfAborted();
+			}));
 			const persisted = await readRunRecord(cwd, run.runId);
 			const persistedCompiled = await readCompiledWorkflow(cwd, run.runId);
 			if (
@@ -1891,8 +2047,12 @@ async function runLoadedWorkflowSpecInNativeHostScope(
 			return persisted;
 		});
 	} catch (error) {
-		if (options.autoLaunchBinding)
-			await removeUnpublishedAutoRunDirectory(cwd, run.runId);
+		if (options.autoLaunchBinding || (options.beforeGoalRecoveryPublication && !options.runId)) {
+			// A failed first launch must not clean up a directory now owned by replay.
+			const reserved = options.goalRecovery && await readGoalRecoveryWinner(cwd, options.goalRecovery.fromRunId)
+				.then(winner => winner?.kind === "ordinary" && winner.successorRunId === runId, () => true);
+			if (!reserved) await removeUnpublishedRunDirectory(cwd, run.runId);
+		}
 		throw error;
 	}
 	if (!initialized) {
@@ -1996,8 +2156,8 @@ async function runLoadedWorkflowSpecInNativeHostScope(
 	}
 }
 
-/** A stale auto source must not leave an unregistered run snapshot discoverable as a workflow. */
-async function removeUnpublishedAutoRunDirectory(
+/** A stale launch source must not leave an unregistered run snapshot discoverable as a workflow. */
+async function removeUnpublishedRunDirectory(
 	cwd: string,
 	runId: string,
 ): Promise<void> {
@@ -2167,6 +2327,10 @@ async function waitForRunWithForegroundSupervisor(
 	);
 	onWaitProgress?.(run);
 
+	// Foreground wait is not observation-only: it calls the scheduler. Keep an
+	// existing campaign run under the campaign runner and its admitted watcher.
+	if (run.goalParticipation !== undefined && hasActiveSchedulerWork(run))
+		await (await import("./goal-campaign.js")).assertNotGoalCampaignShard(cwd, run.runId);
 	while (hasActiveSchedulerWork(run)) {
 		const timeoutMessage = await stillRunningAfterWaitMessage(run, timeout);
 		const scheduled = await awaitWithinWorkflowWaitBoundary(
@@ -2501,6 +2665,12 @@ async function cleanupWorkflowOwnedRun(
 	cwd: string,
 	run: WorkflowRunRecord,
 ): Promise<void> {
+	const hostWork = liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${run.runId}`)?.hostWork;
+	if (hostWork) {
+		const stopped = await Promise.allSettled([...hostWork.values()].map(queue => queue.stop()));
+		const failed = stopped.find(result => result.status === "rejected");
+		if (failed?.status === "rejected") throw failed.reason;
+	}
 	captureWorkflowGoalUnlaunchedStop(run);
 	const ordinaryPolicies = run.tasks.filter(task => task.kind === "goal" &&
 		task.status === "running" && (!task.goal || task.goal.state.startsWith("engine:")));
@@ -2577,6 +2747,7 @@ async function finalizeStopRunWithLease(
 		const run = await readRunRecord(cwd, runId);
 		assertNotProtectedGoalEngineRun(run);
 		if (isTerminalWorkflowStatus(run.status)) {
+			await discardSubagentCapacityContinuations(cwd, run);
 			await clearTerminalWorkflowStopIntentIfPresent(cwd, run);
 			// Another scheduler may have consumed the durable stop intent before
 			// this caller acquired the lease. Preserve the same summary either way.
@@ -2617,6 +2788,7 @@ async function finalizeStopRunWithLease(
 		}
 		const interruptedTaskIds = markRunStopped(run);
 		await writeRunRecord(cwd, run);
+		if (!cleanupError) settleWorkflowGoalHostStopFence(cwd, run);
 		if (cleanupError) {
 			throw new Error(
 				`Workflow stop could not confirm cancellation for ${run.runId}; worker state remains observable${cleanupDetail}`,
@@ -2652,8 +2824,21 @@ async function finalizeStopIntentIfRequested(
 	const interruptedTaskIds = markRunStopped(run);
 	if (interruptedTaskIds.length > 0) await writeRunRecord(cwd, run);
 	await clearWorkflowStopIntent(cwd, run.runId);
+	settleWorkflowGoalHostStopFence(cwd, run);
 	unwatchRun(cwd, run.runId);
 	return true;
+}
+
+/**
+ * KI (a6 2026-11-22 ROOT-CAUSE): the original stop fence (registerWorkflowStopFence -> live.hostStopRequested = true) makes
+ * every scheduling pass return early until the stop is finalized. A stop finalized by stopRun's own lease
+ * (finalizeStopRunWithLease) never passed through scheduleRun's fence branch, so the flag outlived the stop: after an
+ * in-place resume every pass returned at the fence (supervisor heartbeat only) and goal.main stayed pending forever.
+ * Once the run is durably stopped (interrupted, stop intent cleared), the fence is settled.
+ */
+function settleWorkflowGoalHostStopFence(cwd: string, run: WorkflowRunRecord): void {
+	const live = liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${run.runId}`);
+	if (live) live.hostStopRequested = false;
 }
 
 function workflowStoppedTaskIds(run: WorkflowRunRecord): string[] {
@@ -3860,8 +4045,14 @@ export async function resumeRun(
 	cwd: string,
 	runIdOrPrefix: string,
 	options: WorkflowScheduleOptions = {},
+	commitReset: (reset: () => Promise<void>) => Promise<void> = reset => reset(),
+	signal?: AbortSignal,
 ): Promise<ResumeRunSummary> {
 	const current = await readRunRecord(cwd, runIdOrPrefix);
+	await assertWorkflowRunNotVoided(cwd, current.runId);
+	const campaign = current.goalParticipation !== undefined ? await import("./goal-campaign.js") : undefined;
+	const campaignResume = campaign?.isGoalCampaignResumeGate(cwd, current.runId, commitReset) === true;
+	if (campaign && !campaignResume) await campaign.assertNotGoalCampaignShard(cwd, current.runId);
 	let childResumeAdmission: PreparedWorkflowGoalChildAdmission | undefined;
 	if (current.goalChild) {
 		if (!options.goalChildRecovery)
@@ -3887,6 +4078,11 @@ export async function resumeRun(
 			options.goalPolicyHost.runtime !== liveAdmission.runtime ||
 			liveAdmission.rootRunId !== (current.rootRunId ?? current.runId))
 			throw new Error("Goal explicit resume requires original same-live-session host and admissions; cold/foreign recovery denied");
+		// KI: a stop revokes every original host work lifetime of this run (cleanupWorkflowOwnedRun -> queue.stop(); a graceful
+		// pause's deny revokes it too). Such work is never replayed (goal-host-work.ts), so an in-place resume could only
+		// reset goal.main to pending with nothing able to run it. Refuse before any change: the caller offers the continue path.
+		if (!childResumeAdmission && (liveAdmission.hostWork?.size ?? 0) > 0)
+			throw new Error(`Goal run ${current.runId} stopped after its work on this machine had begun; that work is never replayed`);
 		options = { ...options, goalPolicyHost: liveAdmission.host, goalPolicyAdmissions: liveAdmission.admissions };
 	}
 	const assertOrdinaryGoalResume = async (run: WorkflowRunRecord, compiled: CompiledWorkflow) => {
@@ -3922,6 +4118,7 @@ export async function resumeRun(
 
 	const resetTaskIds: string[] = [];
 	const updated = await withRunLease(cwd, current.runId, async (leaseSignal) => {
+		await assertWorkflowRunNotVoided(cwd, current.runId);
 		assertResumeLeaseActive(leaseSignal);
 		const run = await readRunRecord(cwd, current.runId);
 		assertRunResumableForResume(run);
@@ -3958,6 +4155,10 @@ export async function resumeRun(
 		);
 		const resumePermissions = await assertOrdinaryGoalResume(run, activeCompiledFlow);
 		assertResumeLeaseActive(leaseSignal);
+		// Campaign admission wraps only the permission/reset transaction, not host validation or dispatch.
+		signal?.throwIfAborted();
+		await commitReset(async () => {
+		signal?.throwIfAborted();
 		if (!planned) {
 			await resumeLeaseMutation(cwd, run.runId, leaseSignal, async () => {
 				for (const publish of resumePermissions) publish();
@@ -3969,7 +4170,7 @@ export async function resumeRun(
 				}
 				if (resetTaskIds.length > 0) await writeRunRecord(cwd, run, leaseSignal);
 			});
-			return run;
+			return;
 		}
 
 		if (!prepared) {
@@ -4043,6 +4244,7 @@ export async function resumeRun(
 			} as WorkflowInvalidationJournal;
 			await writeRunRecord(cwd, run, leaseSignal);
 		});
+		});
 		return run;
 	});
 	if (!updated)
@@ -4054,9 +4256,17 @@ export async function resumeRun(
 			`No failed, interrupted, skipped, or resumable blocked tasks to resume in ${current.runId}`,
 		);
 
-	const scheduled =
-		(await scheduleRun(cwd, current.runId, undefined, options)) ??
-		(await readRunRecord(cwd, current.runId));
+	// Reset is durable. For a campaign resume the original host-bound watcher owns the
+	// handoff even if the first scheduling pass throws before it takes the run lease.
+	if (campaignResume) watchRun(cwd, current.runId, options);
+	let scheduled: WorkflowRunRecord;
+	try {
+		scheduled = (await scheduleRun(cwd, current.runId, undefined, options)) ?? (await readRunRecord(cwd, current.runId));
+	} catch (error) {
+		if (!campaignResume) throw error;
+		await recordSupervisorError(cwd, current.runId, error).catch(() => undefined);
+		scheduled = await readRunRecord(cwd, current.runId).catch(() => updated);
+	}
 	if (shouldWatchRun(scheduled)) watchRun(cwd, scheduled.runId, options);
 	return { run: scheduled, resetTaskIds };
 }
@@ -4117,6 +4327,10 @@ export async function stopWorkflowWatchersForTests(cwds: readonly string[]): Pro
 	}
 }
 
+export function hasWorkflowRunWatcher(cwd: string, runId: string): boolean {
+	return supervisorTimers.has(`${cwd}\0${runId}`);
+}
+
 export function watchRun(
 	cwd: string,
 	runId: string,
@@ -4143,7 +4357,7 @@ export function watchRun(
 					currentMtime <= previousMtime;
 				// Pending inventory may outlive occupied launch slots without a run-file
 				// write. Retry only through the original scheduler and its admission gates.
-				if (!unchanged || refreshed.tasks.some(task => task.status === "pending")) {
+				if (!unchanged || refreshed.tasks.some(task => task.status === "pending") || hasDirtyGoalHostWork(cwd, runId)) {
 					dynamicControllerTestHooks.onSchedulerObservation?.(Object.freeze({
 						cwd, runId, phase: "watch-schedule", admissionPresent: options.goalChildAdmission !== undefined,
 					}));
@@ -4170,7 +4384,11 @@ export function watchRun(
 			const failures = (supervisorErrorCounts.get(key) ?? 0) + 1;
 			supervisorErrorCounts.set(key, failures);
 			await recordSupervisorError(cwd, runId, error).finally(() => {
-				if (failures >= MAX_SUPERVISOR_CONSECUTIVE_ERRORS)
+				// a9r (2026-11-30, disk full for a few seconds): a Goal run admitted in this process has its in-memory
+				// admission and host work reconciled ONLY by this watcher. Dropping it after transient errors left a settled
+				// paid operation waiting forever while other lease holders kept the run looking alive. Keep polling; a
+				// terminal run or a missing run still ends the watch above.
+				if (failures >= MAX_SUPERVISOR_CONSECUTIVE_ERRORS && !hasLiveWorkflowGoalAdmission(cwd, runId))
 					unwatchRun(cwd, runId);
 			});
 		});
@@ -4227,18 +4445,55 @@ export async function scheduleRun(
 	compiled?: CompiledWorkflow,
 	options: WorkflowScheduleOptions = {},
 ): Promise<WorkflowRunRecord | undefined> {
+	let hostWakeSnapshot: Array<readonly [GoalHostWorkQueue, number]> = [];
+	await assertWorkflowRunNotVoided(cwd, runId);
 	return withRunLease(cwd, runId, async (leaseSignal) => {
+		await assertWorkflowRunNotVoided(cwd, runId);
 		assertScheduleLeaseActive(leaseSignal);
+		hostWakeSnapshot = [...(liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${runId}`)?.hostWork?.values() ?? [])]
+			.map(queue => [queue, queue.wakeGeneration] as const);
 		dynamicControllerTestHooks.onSchedulerObservation?.(Object.freeze({
 			cwd, runId, phase: "schedule-lease", admissionPresent: options.goalChildAdmission !== undefined,
 			leaseActive: !leaseSignal.aborted,
 		}));
 		let run = await readRunRecord(cwd, runId);
+		const stoppedHostWork = liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${runId}`);
+		if (stoppedHostWork?.hostStopRequested) {
+			// The original synchronous fence wins even before stop-file publication.
+			// Never turn its UNKNOWN/revocation into an irreversible blocked task:
+			// the ordinary finalizer must join owned cleanup and mark workflow_stopped.
+			if (await finalizeStopIntentIfRequested(cwd, run)) {
+				if (!(await readWorkflowStopIntent(cwd, runId))) stoppedHostWork.hostStopRequested = false;
+			}
+			return readRunRecord(cwd, runId);
+		}
 		if (run.goalChild) {
 			if (!options.goalChildAdmission) throw new Error("Goal child cold/foreign scheduling has no live original admission");
 			const childCompiled = compiled ?? await readCompiledWorkflow(cwd, runId);
 			if (!childCompiled) throw new Error("Goal child compiled inventory unavailable");
 			await assertWorkflowGoalChildCurrent(options.goalChildAdmission, run, childCompiled);
+		}
+		if (run.goalParticipation !== undefined) {
+			// Durable waiting is DATA, not an original in-memory queue/admission.
+			// Refuse unsupported cold recovery before inspecting a replacement host
+			// or asking for consent. Never leave an orphaned running task polling.
+			const queues = liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${runId}`)?.hostWork;
+			const orphaned = run.tasks.filter(record => {
+				if (record.kind !== "goal" || record.status !== "running" || record.statusDetail !== "goal_host_work_waiting") return false;
+				const generation = record.goalRoot?.generations.at(-1)?.generation;
+				return generation === undefined || !queues?.get(record.specId)?.observe(goalHostGenerationWorkId(generation));
+			});
+			if (orphaned.length) {
+				// An already published stop owns terminal disposition. Cold recovery
+				// cannot invent its cleanup authority or replace it with blocking.
+				if (await readWorkflowStopIntent(cwd, runId)) return run;
+				run.goalParticipation.resumeRequired = true;
+				for (const record of orphaned)
+					setTaskTerminal(record, "blocked", "goal_host_work_owner_required", {
+						lastMessage: "Host work stopped with an UNKNOWN outcome; it is not resumed or retried." });
+				await writeRunRecord(cwd, run);
+				return run;
+			}
 		}
 		if (run.goalParticipation !== undefined && options.goalPolicyHost === undefined) {
 			run.goalParticipation.resumeRequired = true;
@@ -4271,9 +4526,46 @@ export async function scheduleRun(
 							assertCurrent: () => throwIfWorkflowStopRequested(cwd, run.runId),
 						}, prepared);
 					}
+					if (run.tasks.some(record => record.kind === "goal" && record.statusDetail === "goal_host_work_waiting") &&
+						dynamicControllerTestHooks.beforeGoalHostWorkReconcile)
+						await dynamicControllerTestHooks.beforeGoalHostWorkReconcile(Object.freeze({ cwd, runId }));
+					// JV-C1: a paid operation that ended UNKNOWN has its secret-free evidence (if the paid factory kept any) on disk
+					// BEFORE its task settles blocked below. Best effort; it never changes the classification.
+					for (const record of run.tasks) {
+						if (record.kind !== "goal" || record.status !== "running" || record.statusDetail !== "goal_host_work_waiting") continue;
+						const generation = record.goalRoot?.generations.at(-1)?.generation;
+						const admitted = liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${runId}`);
+						const observed = generation === undefined ? undefined : admitted?.hostWork?.get(record.specId)?.observe(goalHostGenerationWorkId(generation));
+						const factory = admitted?.nativeFactories?.get(record.specId);
+						const evidence = factory && generation !== undefined && observed?.phase === "unknown" ? goalPaidUnknownEvidence(factory, generation) : null;
+						if (evidence) await persistWorkflowGoalPaidUnknownEvidence({ cwd, task: record, evidence,
+							stopSignal: AbortSignal.timeout(30_000) }).catch(() => undefined);
+						// A9: texts of frames that completed before the UNKNOWN (best effort; never reclassifies).
+						if (factory && generation !== undefined && observed?.phase === "unknown")
+							await persistWorkflowGoalPaidAnswerTexts({ cwd, task: record, answers: goalPaidAnswerTexts(factory, generation),
+								stopSignal: AbortSignal.timeout(30_000) }).catch(() => undefined);
+					}
+					const lateStoppedHostWork = liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${runId}`);
+					if (lateStoppedHostWork?.hostStopRequested) {
+						if (await finalizeStopIntentIfRequested(cwd, run)) {
+							if (!(await readWorkflowStopIntent(cwd, runId))) lateStoppedHostWork.hostStopRequested = false;
+						}
+						return readRunRecord(cwd, runId);
+					}
+					// No yield or external callback between this stop recheck and the
+					// irreversible ownership transitions below.
 					for (const record of run.tasks) {
 						if (record.kind === "goal" && record.status === "running" && record.statusDetail === "goal_catalog_child_waiting")
 							record.status = "pending";
+						if (record.kind === "goal" && record.status === "running" && record.statusDetail === "goal_host_work_waiting") {
+							const generation = record.goalRoot?.generations.at(-1)?.generation;
+							const queue = liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${runId}`)?.hostWork?.get(record.specId);
+							const observed = generation === undefined ? undefined : queue?.observe(goalHostGenerationWorkId(generation));
+							if (observed?.phase === "settled") record.status = "pending";
+							else if (!observed || ["unknown", "denied", "revoked"].includes(observed.phase))
+								setTaskTerminal(record, "blocked", "goal_host_work_owner_required", {
+									lastMessage: goalHostWorkBlockedMessage(observed) });
+						}
 					}
 				}
 				run.goalParticipation.resumeRequired = false;
@@ -4295,6 +4587,7 @@ export async function scheduleRun(
 			if (!isRefreshPollAggregateError(error)) throw error;
 			await recordSupervisorError(cwd, run.runId, error);
 		}
+		await pruneSubagentCapacityContinuations(cwd, run);
 		if (isTerminalWorkflowStatus(run.status)) {
 			await clearTerminalWorkflowStopIntentIfPresent(cwd, run);
 			return run;
@@ -4320,7 +4613,17 @@ export async function scheduleRun(
 		assertScheduleLeaseActive(leaseSignal);
 
 		run = await readRunRecord(cwd, run.runId);
+		await pruneSubagentCapacityContinuations(cwd, run);
 		return run;
+	}, () => {
+		// Only a successful, physically released original lease reaches here.
+		// Consume precisely the observed wake; newer transitions stay dirty.
+		for (const [queue, generation] of hostWakeSnapshot) queue.consumeWake(generation);
+		for (const queue of liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${runId}`)?.hostWork?.values() ?? []) {
+			try { queue.startAfterLease(); }
+			catch { void queue.stop().catch(() => undefined); }
+		}
+		return undefined;
 	});
 }
 
@@ -4706,6 +5009,9 @@ async function launchForeachBatchAt(
 	const memberCompiled = compiledFlow.tasks[plan.memberIndex];
 	if (!leaderTask || !memberTask || !leaderCompiled || !memberCompiled)
 		return "unavailable";
+	await throwIfWorkflowStopRequested(cwd, run.runId);
+	if (!hasCurrentIssuedCapacityAttempt(run, leaderTask) &&
+		await prepareSubagentTaskRetryBackoff(cwd, run, leaderTask)) return "deferred";
 
 	let record = plan.record;
 	let leaderLaunchTask: CompiledTask;
@@ -4881,38 +5187,41 @@ async function launchForeachBatchAt(
 	const stop = createWorkflowStopSignal(cwd, run.runId);
 	try {
 		await throwIfWorkflowStopRequested(cwd, run.runId);
-		const preparedLaunch = await backend.prepareTaskLaunch(
-			cwd,
-			run,
-			leaderTask,
-			leaderLaunchTask,
-		);
-		const provenance = await createLaunchBootstrapProvenance(
-			cwd,
-			run,
-			leaderTask,
-			leaderLaunchTask,
-			backend.id,
-			preparedLaunch,
-		);
-		recordLaunchBootstrapProvenance(leaderTask, provenance);
-		const authority = createWorkflowLaunchAuthority(
-			run,
-			leaderTask,
-			backend.id,
-			provenance,
-		);
-		issueWorkflowLaunchAuthority(leaderTask, authority);
-		await writeRunRecord(cwd, run);
-		const launch = await backend.launchTask(
-			cwd,
-			run,
-			leaderTask,
-			leaderLaunchTask,
-			leaseSignal,
-			stop.signal,
-			{ ...preparedLaunch, authority },
-		);
+		let launch = await continueSubagentTaskAfterCapacity(cwd, run, leaderTask, leaderLaunchTask, leaseSignal, stop.signal);
+		if (!launch) {
+			const preparedLaunch = await backend.prepareTaskLaunch(
+				cwd,
+				run,
+				leaderTask,
+				leaderLaunchTask,
+			);
+			const provenance = await createLaunchBootstrapProvenance(
+				cwd,
+				run,
+				leaderTask,
+				leaderLaunchTask,
+				backend.id,
+				preparedLaunch,
+			);
+			recordLaunchBootstrapProvenance(leaderTask, provenance);
+			const authority = createWorkflowLaunchAuthority(
+				run,
+				leaderTask,
+				backend.id,
+				provenance,
+			);
+			issueWorkflowLaunchAuthority(leaderTask, authority);
+			await writeRunRecord(cwd, run);
+			launch = await backend.launchTask(
+				cwd,
+				run,
+				leaderTask,
+				leaderLaunchTask,
+				leaseSignal,
+				stop.signal,
+				transferWorkflowGoalPreparedLaunch(cwd, run, leaderTask, leaderLaunchTask, preparedLaunch, authority),
+			);
+		}
 		if (launch.kind === "fatal") {
 			await fallbackForeachBatch(
 				cwd,
@@ -5252,6 +5561,8 @@ async function applyFailFastCancellation(
 	assertNotProtectedGoalEngineRun(run);
 	const summary = markFailFastCancellations(run, compiledFlow);
 	if (summary.cancelledTaskIds.length === 0) return false;
+	for (const task of run.tasks)
+		if (summary.cancelledTaskIds.includes(task.taskId)) await discardSubagentCapacityContinuations(cwd, run, task);
 	await writeRunRecord(cwd, run);
 	const cancellationErrors: unknown[] = [];
 	const physicalCancellationTaskIds = new Set<string>();
@@ -6945,6 +7256,13 @@ async function extractPartialForeachItems(
 	};
 }
 
+// Issued DATA only suppresses destructive expiry cleanup before the private
+// continuation lookup. It cannot authorize a launch or recreate a lost owner.
+function hasCurrentIssuedCapacityAttempt(run: WorkflowRunRecord, task: WorkflowTaskRunRecord): boolean {
+	const attempt = workflowTaskAttemptIdentity(task, workflowTaskSessionId(run, task));
+	return task.launchAuthority?.records.some(record => record.grant.attemptKey === attempt && record.state.phase === "issued") === true;
+}
+
 async function persistFinalPromptMetadata(
 	cwd: string,
 	run: WorkflowRunRecord,
@@ -7016,6 +7334,14 @@ async function launchPendingTaskAt(
 	const parentStopSignal = options.goalChildAdmission
 		? workflowGoalChildStopSignal(options.goalChildAdmission) : undefined;
 	try {
+		// Before FIRST capture settle retry DATA. A retained issued attempt keeps
+		// its original retry DATA and must redeem the private owner below; JSON
+		// alone cannot turn this cleanup suppression into launch authority.
+		if (compiledTask.kind !== "support" && compiledTask.kind !== "dynamic" && compiledTask.kind !== "goal") {
+			await throwIfWorkflowStopRequested(cwd, run.runId);
+			if (!hasCurrentIssuedCapacityAttempt(run, task) &&
+				await prepareSubagentTaskRetryBackoff(cwd, run, task)) return false;
+		}
 		launchTask = await prepareDagTask(
 			cwd,
 			run,
@@ -7094,6 +7420,14 @@ async function launchPendingTaskAt(
 				if (lineage && lineage.definitionFingerprint !== launchTask.goal!.definitionFingerprint)
 					throw new Error("Root generation immutable definition changed");
 				const generation = lineage?.generations.at(-1);
+				// FW/ID: a paid declaration (mode absent, request-benchmark) is scheduled
+				// like offline-only; the paid factory re-checks the Goal consent envelope
+				// outside the lease (no second question).
+				const goalAuthority = launchTask.goal!.definition.goal.authority;
+				const paidExecution = !!goalAuthority.execution && (goalAuthority.execution as { mode?: unknown }).mode === undefined &&
+					goalAuthority.execution.paidApproval === "required" && goalAuthority.allowedEffects.includes("request-benchmark");
+				const nativeExecution = !!generation && (goalAuthority.execution?.mode === "offline-only" || paidExecution);
+				let nativeFactory: ReturnType<typeof reserveWorkflowGoalNativeFactory> | undefined;
 				const childSources: Array<{ taskId: string; control: unknown; identity: unknown }> = [];
 				const terminalChildren = new Map<string, () => Promise<number | null>>();
 				const planner = generation && run.tasks.find(candidate => candidate.specId === generation.plannerSpecId);
@@ -7317,7 +7651,65 @@ async function launchPendingTaskAt(
 						if (workers.some(worker => worker?.status !== "completed"))
 							throw new Error("Goal mixed oracle requires original terminal local workers");
 					}
-					for (const [slot, admission] of admittedChildren) {
+					if (nativeExecution) {
+						const prepared = policyInput.preparedAdmission!;
+						const live = liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${run.runId}`);
+						if (!live || live.host !== policyInput.host || live.admissions.get(compiledTask.id) !== prepared)
+							throw new Error("Native offline work requires the original live root admission");
+						assertScheduleLeaseActive(leaseSignal);
+						policyInput.stopSignal.throwIfAborted();
+						// Capture and reserve ONLY. Original request/candidate drains run in
+						// the fixed queue after the successful physical lease-release observer.
+						const handoff = captureWorkflowGoalHostPostProducerGeneration(policyInput, prepared, run, compiledFlow);
+						nativeFactory = live.nativeFactories?.get(compiledTask.id);
+						if (!nativeFactory) {
+							if (live.hostWork?.has(compiledTask.id))
+								throw new Error("Native offline factory cannot replace another original host queue");
+							nativeFactory = reserveWorkflowGoalNativeFactory(handoff.lifetime);
+							(live.nativeFactories ??= new Map()).set(compiledTask.id, nativeFactory);
+							const queue = nativeFactory.queue;
+							(live.hostWork ??= new Map()).set(compiledTask.id, queue);
+							for (const group of live.hostStartHolds ?? []) group.add(queue.holdStarts());
+							const unregister = registerWorkflowStopFence(cwd, run.runId, () => {
+								live.hostStopRequested = true;
+								void queue.stop().catch(() => undefined); return undefined;
+							});
+							const lifetimeSignal = workflowGoalHostLifetimeSignal(handoff.lifetime);
+							lifetimeSignal.addEventListener("abort", unregister, { once: true });
+							if (lifetimeSignal.aborted) unregister();
+						} else if (live.hostWork?.get(compiledTask.id) !== nativeFactory.queue) {
+							throw new Error("Native offline original factory/queue binding changed");
+						}
+						const observed = nativeFactory.stageGeneration({ generation: handoff.generation, fingerprint: handoff.fingerprint });
+						if (observed.phase !== "settled") {
+							if (observed.phase !== "staged" && observed.phase !== "running") {
+								// JV-C1: the paid UNKNOWN evidence reaches disk before the task settles (best effort; never reclassifies).
+								const unknownEvidence = paidExecution ? goalPaidUnknownEvidence(nativeFactory, handoff.generation) : null;
+								if (unknownEvidence) await persistWorkflowGoalPaidUnknownEvidence({ cwd, task, evidence: unknownEvidence,
+									stopSignal: stop.signal }).catch(() => undefined);
+								if (paidExecution) await persistWorkflowGoalPaidAnswerTexts({ cwd, task,
+									answers: goalPaidAnswerTexts(nativeFactory, handoff.generation), stopSignal: stop.signal }).catch(() => undefined);
+								throw new Error("Native offline work is denied/revoked/UNKNOWN; no replay");
+							}
+							task.status = "running"; task.statusDetail = "goal_host_work_waiting";
+							task.lastMessage = paidExecution
+								? "Paid trials are running, within what you agreed to."
+								: "Offline trials are running; no paid trial requests.";
+							try { await writeRunRecord(cwd, run); }
+							catch (error) { await nativeFactory.queue.stop(); throw error; }
+							outsideRunLeaseContext(() => watchRun(cwd, run.runId, options));
+							return false;
+						}
+						const nativeSources = nativeFactory.sources(handoff.generation);
+						// A9: answer texts are durable (and complete against the records) BEFORE the receipt that references them;
+						// a settled paid trial without its answer text could never be scored, so this is not best effort.
+						if (paidExecution) await persistWorkflowGoalPaidAnswerTexts({ cwd, task, sources: nativeSources as never,
+							answers: goalPaidAnswerTexts(nativeFactory, handoff.generation), stopSignal: stop.signal });
+						if (paidExecution) await persistWorkflowGoalPaidSources({ cwd, task, generation: handoff.generation,
+							sources: nativeSources as never, stopSignal: stop.signal });
+						childSources.push(...nativeSources);
+					}
+					if (!nativeExecution) for (const [slot, admission] of admittedChildren) {
 						const childId = generation!.slots[slot];
 						const readTerminalChild = async () => {
 							await policyInput.assertCurrent();
@@ -7359,7 +7751,7 @@ async function launchPendingTaskAt(
 					}
 				}
 				const sources: Array<{ taskId: string; control: unknown; identity: unknown }> = childSources;
-				for (const dependency of lineage ? Object.entries(generation!.slots)
+				if (!nativeExecution) for (const dependency of lineage ? Object.entries(generation!.slots)
 					.filter(([slot]) => !generation!.children?.[slot]).map(([, id]) => id) : launchTask.dependsOn ?? []) {
 					const producer = run.tasks.find(candidate => candidate.specId === dependency);
 					if (lineage && producer && compiledFlow.tasks.find(candidate => candidate.id === producer.specId)
@@ -7380,6 +7772,49 @@ async function launchPendingTaskAt(
 							}, control: lineage && launchTask.goal!.definition.goal.authority.allowedEffects.includes("candidate-write")
 								? await observeWorkflowGoalCandidate(policyInput, policyInput.preparedAdmission!, run, producer)
 								: await readArtifactGraphControl(cwd, producer) });
+				}
+				const originalHostWorkProbe = dynamicControllerTestHooks.onGoalPostProducerWork;
+				const liveHostWork = liveGoalPolicyAdmissions.get(`${resolve(cwd)}\0${run.runId}`);
+				const workId = generation && goalHostGenerationWorkId(generation.generation);
+				let hostQueue = liveHostWork?.hostWork?.get(compiledTask.id);
+				if (!nativeExecution && generation && (originalHostWorkProbe || (workId && hostQueue?.observe(workId)))) {
+					const prepared = policyInput.preparedAdmission!;
+					if (!liveHostWork || liveHostWork.admissions.get(compiledTask.id) !== prepared)
+						throw new Error("Post-producer work requires the original live root admission");
+					await assertWorkflowGoalPostProducerRequestsSettled(policyInput, prepared, run, compiledFlow);
+					if (!hostQueue) {
+						const lifetime = captureWorkflowGoalHostLifetime(policyInput, prepared);
+						hostQueue = createGoalHostWorkQueue({ lifetime,
+							// This fixture owns no model/driver/publication channel. Production
+							// execution must install its actual bounded cleanup, never this probe.
+							stopOwned: async () => {} });
+						(liveHostWork.hostWork ??= new Map()).set(compiledTask.id, hostQueue);
+						for (const group of liveHostWork.hostStartHolds ?? []) group.add(hostQueue.holdStarts());
+						const originalQueue = hostQueue;
+						const unregister = registerWorkflowStopFence(cwd, run.runId, () => {
+							liveHostWork.hostStopRequested = true;
+							void originalQueue.stop().catch(() => undefined); return undefined;
+						});
+						workflowGoalHostLifetimeSignal(lifetime).addEventListener("abort", unregister, { once: true });
+					}
+					const fingerprint = workflowDefinitionFingerprint({ generation: generation.generation,
+						slots: generation.slots, sources });
+					const context = Object.freeze({ cwd, runId: run.runId, policySpecId: compiledTask.id,
+						generation: generation.generation });
+					const observed = hostQueue.stage({ id: workId!, fingerprint }, async signal => {
+						await originalHostWorkProbe?.(Object.freeze({ ...context, signal }));
+						return "known";
+					});
+					if (observed.phase !== "settled") {
+						if (observed.phase !== "staged" && observed.phase !== "running")
+							throw new Error("Original host work is denied/revoked/UNKNOWN; no replay");
+						task.status = "running"; task.statusDetail = "goal_host_work_waiting";
+						task.lastMessage = "Waiting for Pi to finish preparing the run on this machine.";
+						try { await writeRunRecord(cwd, run); }
+						catch (error) { await hostQueue.stop(); throw error; }
+						outsideRunLeaseContext(() => watchRun(cwd, run.runId, options));
+						return false;
+					}
 				}
 				if (generation && !generation.verifiers && launchTask.goal!.definition.goal.criteria.some(c => c.verifier.kind === "model-rubric")) {
 					const prepared = policyInput.preparedAdmission!;
@@ -7502,8 +7937,11 @@ async function launchPendingTaskAt(
 					for (const [slot, id] of Object.entries(generation.slots)) {
 						if (generation.children?.[slot]) {
 							const terminal = terminalChildren.get(slot);
-							if (generation.children[slot].runId !== id || !terminal || await terminal() === null)
+							if (generation.children[slot].runId !== id || (!nativeFactory && (!terminal || await terminal() === null)))
 								throw new Error("Root replan requires exact known terminal child custody and settlement");
+							// Production already established original family coverage offlease;
+							// validate that same retained source set, never redrain under this lease.
+							if (nativeFactory) nativeFactory.sources(generation.generation);
 						} else if (run.tasks.find(candidate => candidate.specId === id)?.status !== "completed") {
 							throw new Error("Root replan requires exact known terminal workers");
 						}
@@ -7650,40 +8088,43 @@ async function launchPendingTaskAt(
 			await persistFinalPromptMetadata(cwd, run, task, worktreeLaunchTask);
 			if (options.goalChildAdmission)
 				await settleWorkflowGoalChildStagePredecessors(options.goalChildAdmission, run, compiledFlow, task);
-			const preparedLaunch = await backend.prepareTaskLaunch(
-				cwd,
-				run,
-				task,
-				worktreeLaunchTask,
-			);
-			const provenance = await createLaunchBootstrapProvenance(
-				cwd,
-				run,
-				task,
-				worktreeLaunchTask,
-				backend.id,
-				preparedLaunch,
-			);
-			recordLaunchBootstrapProvenance(task, provenance);
-			const authority = createWorkflowLaunchAuthority(
-				run,
-				task,
-				backend.id,
-				provenance,
-			);
-			issueWorkflowLaunchAuthority(task, authority);
-			const authorizedLaunch = { ...preparedLaunch, authority };
-			await writeRunRecord(cwd, run);
-			await throwIfWorkflowStopRequested(cwd, run.runId);
-			launch = await backend.launchTask(
-				cwd,
-				run,
-				task,
-				worktreeLaunchTask,
-				leaseSignal,
-				stop.signal,
-				authorizedLaunch,
-			);
+			launch = await continueSubagentTaskAfterCapacity(cwd, run, task, worktreeLaunchTask, leaseSignal, stop.signal);
+			if (!launch) {
+				const preparedLaunch = await backend.prepareTaskLaunch(
+					cwd,
+					run,
+					task,
+					worktreeLaunchTask,
+				);
+				const provenance = await createLaunchBootstrapProvenance(
+					cwd,
+					run,
+					task,
+					worktreeLaunchTask,
+					backend.id,
+					preparedLaunch,
+				);
+				recordLaunchBootstrapProvenance(task, provenance);
+				const authority = createWorkflowLaunchAuthority(
+					run,
+					task,
+					backend.id,
+					provenance,
+				);
+				issueWorkflowLaunchAuthority(task, authority);
+				const authorizedLaunch = transferWorkflowGoalPreparedLaunch(cwd, run, task, worktreeLaunchTask, preparedLaunch, authority);
+				await writeRunRecord(cwd, run);
+				await throwIfWorkflowStopRequested(cwd, run.runId);
+				launch = await backend.launchTask(
+					cwd,
+					run,
+					task,
+					worktreeLaunchTask,
+					leaseSignal,
+					stop.signal,
+					authorizedLaunch,
+				);
+			}
 		} finally {
 			stop.dispose();
 		}
@@ -7691,6 +8132,7 @@ async function launchPendingTaskAt(
 		if (launch.kind === "capacity") return false;
 		return launch.kind === "launched";
 	} catch (error) {
+		await discardSubagentCapacityContinuations(cwd, run, task);
 		if (leaseSignal?.aborted) throw error;
 		// Terminal settlement may already have cleared the transient handle. The
 		// consumed native grant owns the attempt identity; snapshot it before awaits.
@@ -7812,6 +8254,8 @@ async function launchPendingTaskAt(
 		markDagDependentsSkipped(run, compiledFlow);
 		await writeRunRecord(cwd, run).catch(() => undefined);
 		return false;
+	} finally {
+		if (task.status !== "pending") await discardSubagentCapacityContinuations(cwd, run, task);
 	}
 }
 

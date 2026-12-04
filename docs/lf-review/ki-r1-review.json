@@ -1,0 +1,91 @@
+{
+  "summary": "BLOCKED — 5e62c23은 run 64를 해제하지 못한다. goal.result는 goal.main이 한 번 실행되어 만든 설정 단계의 worker다. 정상 엔진은 이때 goal.main.startedAt과 dynamic/task.generated 기록을 남기는데, KI는 둘 중 하나만 있어도 거절한다. 신규 테스트는 두 기록을 모두 생략해 통과한다. 이는 유료 요청을 중복 전송하는 결함이 아니라 실제 복구를 막는 배포 차단 결함이다. 반대로 두 검사를 단순 삭제하는 것도 안전하지 않다. 확인해야 할 경계는 ‘정책이 한 번도 실행되지 않음’이 아니라 ‘최초 result 생산 단계에서 멈춰 native 유료 단계로 넘어가지 않음’이다.",
+  "changedFiles": [
+    "src/goal-campaign.ts",
+    "src/extension.ts",
+    "test/unit/goal-kf-campaign-unsent-release.test.mjs"
+  ],
+  "verification": {
+    "status": "정적 독립 검토 완료. 빌드·테스트는 직접 실행하지 않음.",
+    "evidence": [
+      "저장소 HEAD의 master ref가 5e62c23을 가리키는 것을 읽고 KI.diff, 변경 소스, 사건 기록, 테스트 fixture를 대조했다.",
+      "engine.ts:7322-7325, 7536-7583, 9940-9987 및 dynamic-events.ts:75-81, 134-140에서 정책 시작 → result 생성 이벤트 → 의존성 변경 및 pending 복귀 순서를 추적했다. engine-run-graph.ts:1721-1746과 store.ts:3821-3837의 dependency skip은 startedAt을 지우지 않는다.",
+      "유료 경계는 별도다. engine.ts:7599-7629의 post-producer handoff 뒤 native factory가 작동한다. goal-execution-native-factory.ts:653-709와 goal-execution-controller.ts:145-152에서 wire보다 먼저 원 run의 goal-native-control 저장소를 연다. 그 아래 sessions와 budgets가 있다(goal-execution-store.ts:399-428).",
+      "180 shards의 봉인 v4는 shard당 3, 표당 max(10, ceil(180×5%))=10이다. KI 자체는 이전 infra-failed 및 비-K release를 세고 같은 restart 슬롯을 예약하며, Goal-work 최악 비용을 센트 단위로 올린 chargeMicros와 60/300/900초 backoff를 쓴다. release는 unknown-trial이 아니며 owner 원장에만 재시도와 비용을 이월한다.",
+      "동일 버전에서는 settlement가 남으면 해제 불가이고, release CAS에서 stop·quota·settlement·publication을 재검사한다. release 자체가 retire까지 새 claim을 막는다. claim-denied는 승인된 claim으로 세지 않으며, 다음 attempt에는 별도 exclusive claim과 run consent가 필요하다.",
+      "parent-tests.txt의 부모 보고: build exit 0, 대상 파일 13/13, 관련 테스트 475개 중 468 통과·0 실패·7 skip. 전체 unit은 패킷 작성 시 진행 중이었다. 이 결과는 실제 scheduler가 쓴 run 64 형태에 대한 통합 검증이 아니다."
+    ]
+  },
+  "blockers": [
+    "KI-01: 정상 생성된 goal.result가 있는 사건을 거절한다. run 64 복구용으로 배포하기 전, 설정 단계와 native 유료 단계를 구분하는 증명 및 실제 writer 기반 회귀 테스트가 필요하다."
+  ],
+  "limitations": [
+    "실측 작업 폴더·실제 run.json·프로세스 목록에 접근하지 않았다. 사건 판정은 제공된 사건 기록과 배포 기준 대비 KI.diff에서 바뀌지 않은 엔진 writer에 근거한다.",
+    "SHA256SUMS는 읽었으나 해시를 독립 재계산하지 않았다. 명령 실행, 수정, 네트워크, 다른 에이전트 사용은 없었다.",
+    "현재 고정 엔진에서 정상적으로 전송된 유료 frame이 통상적인 단일 중단만으로 KI를 통과하는 경로는 찾지 못했다. 이는 임의로 손상된 기록이나 서로 다른 버전의 writer·reader에 대한 보장은 아니다."
+  ],
+  "details": {
+    "verdict": "BLOCKED",
+    "findings": [
+      {
+        "id": "KI-01",
+        "severity": "blocker",
+        "consequence": "halt-only",
+        "fileLine": "src/goal-campaign.ts:4460-4472; src/engine.ts:7322-7325, 7536-7583, 9940-9987; test/unit/goal-kf-campaign-unsent-release.test.mjs:216-251",
+        "scenario": "rootPlanner 완료 뒤 goal.main이 goal.result를 materialize한다. 정책은 이미 startedAt을 기록했고, task.generated를 dynamic/events.jsonl에 쓴 뒤 result를 의존성으로 삼아 pending으로 돌아간다. result가 stale/interrupted가 되면 그 pending 정책이 skipped_after_dependency_failure가 된다.",
+        "impact": "최종 skipped는 ‘정책 미실행’을 뜻하지 않는다. startedAt 검사에서 먼저 false이고, 그 검사만 고쳐도 dynamic 디렉터리 검사에서 다시 false다. 테스트의 손으로 만든 run에는 startedAt도 생성 이벤트도 없다. 반면 정책 진입 자체가 유료 진입이었다는 뜻도 아니다.",
+        "minimalFix": "rootPlanner 자체 중단과 최초 result 생산 중단을 분리한다. 후자는 frozen compiled graph, goalRoot의 최초 generation·slot, goal.main의 실제 dependsOn, 해당 controller의 task.generated 이벤트와 terminal result를 맞춰 설정 단계만 허용한다. 후속 generation·child·native handoff/paid 증거 또는 불명확한 기록은 계속 거절한다.",
+        "regressionTest": "유료 transport 없이 실제 materializer와 dependency-skip writer로 result를 만든 뒤 stale 처리한다. startedAt과 dynamic 이벤트를 그대로 둔 채 owner continue가 성공하고, 같은 fixture에 후속 generation 또는 native/paid 흔적을 하나만 추가하면 release가 한 줄도 생기지 않아야 한다."
+      },
+      {
+        "id": "KI-02",
+        "severity": "minor",
+        "consequence": "spend-risk",
+        "fileLine": "src/goal-campaign.ts:3028-3029, 4041-4071, 4450-4483; src/extension.ts:5162-5182",
+        "scenario": "증명기는 role 이름과 최종 상태를 확인하지만 role 사이의 의존성, compiled graph, generation 이력은 확인하지 않는다. tasks 디렉터리에서 발견한 항목이 알려진 ID인지는 검사하지만 예상되는 실행 task의 기록이 실제 존재하는지는 검사하지 않는다. 따라서 현재 writer로는 생길 수 없는 ‘실행된 동적 result는 있는데 생성 이력은 없음’도 긍정 증거로 채택한다.",
+        "impact": "run 루트의 goal-native-*와 dynamic, task 및 artifacts 바로 아래의 goal-paid/paid-frame 계열 이름은 veto다. native session store는 상위 goal-native-control의 존재로 통째로 veto되지만, 외부 subagent mirror·세션·재개 이력과의 모순은 검사하지 않는다. 또 영수증이 없을 때 paid cost를 known zero로 만드는 데 바로 이 orchestrationOnly 판정을 쓰므로, 비용 0은 독립 증명이 아니다. 정상 paid 전송은 먼저 native 저장소를 만들므로 현재 단일 stale 사건의 중복 지출로 보지는 않는다.",
+        "minimalFix": "KI-01을 고칠 때 허용되는 설정 이력을 적극적으로 검증하고, 있어야 할 증거의 누락이나 실행 이력 간 모순은 거절한다. rootPlanner/result의 정상 mirror는 허용하되 이를 paid frame으로 세지 말고, 예상 밖 task·attempt·후속 단계의 증거는 거절한다.",
+        "regressionTest": "정상 result mirror 및 orchestration 요청은 허용한다. 생성 이벤트 누락, 잘못된 dependency/slot, 예상 밖 attempt 또는 paid session·receipt·text 중 하나만 있는 경우는 각각 거절한다. 빈 영수증 목록이나 sentCount 0만으로는 통과하지 않아야 한다."
+      },
+      {
+        "id": "KI-03",
+        "severity": "minor",
+        "consequence": "spend-risk",
+        "fileLine": "src/extension.ts:5299-5324; src/goal-campaign.ts:3050-3053, 3506-3511, 3620-3625, 3670-3674, 3737-3741",
+        "scenario": "owner가 release를 쓴 직후 intent 또는 retire 전에 중단되고, watcher가 pause한 형제에서 부모가 continue를 누른다. KI 검사는 ‘owner 미커밋’으로 올바르게 거절하지만 CLI는 그 이유를 반환하지 않고 paused용 LA/LD 경로로 떨어진다. 이때 active stop은 이미 해제되었고 LA/LD는 pending publication을 검사하지 않는다.",
+        "impact": "새 shard claim의 publication fence가 뚫리는 것은 아니다. 그러나 형제에게 ‘owner에서 재시도’ 대신 다른 규칙 동의가 제시될 수 있다. 예를 들어 v1 K인 180-shard 표에서는 부모가 그 별도 동의를 승인하면 KI 채택 대신 K 3→9가 기록될 수 있다. 별도 명시 승인이 필요하므로 무단 자동 지출과는 구분한다.",
+        "minimalFix": "미완료 KI publication이 있는 paused 형제에서는 owner 복구 안내로 종료한다. LA/LD 검사와 amendment CAS에서도 다른 미완료 publication을 거절한다.",
+        "regressionTest": "owner의 release 후 intent 직전 중단을 주입하고 paused 형제의 실제 CLI continue 분기를 호출한다. LA/LD 동의·amendment가 없어야 하며, owner 복구 후에는 기존 K 그대로 KI만 채택해야 한다."
+      },
+      {
+        "id": "KI-04",
+        "severity": "minor",
+        "consequence": "spend-risk",
+        "fileLine": "src/goal-campaign.ts:3017-3025, 3055-3068, 3356-3369; src/extension.ts:5347-5353",
+        "scenario": "KI는 선행 restart release를 포함해 세지만, 같은 shard가 나중에 기존 KB/KF restart-release 분기로 가면 그 분기의 priorRestarts는 run/infra-failed 행만 세고 KI·KS·KB release는 빼 버린다.",
+        "impact": "후속 KB/KF가 실제로 게시 가능하면 backoff를 한 단계 짧게 선택하거나 shard 한도를 과소 계산할 수 있다. 재개 후 원장 검증이 잘못된 backoff를 검출하는 것과 release 전 방지는 다르다. 다만 고정 설정의 직후속 v4→v4 KB는 대개 같은 successor ID라서 쓰기 전 거절되고, 정상 v4 infra 실패는 자동 정산되므로 run 64의 첫 KI나 평상시의 즉시 초과 지출 경로는 아니다.",
+        "minimalFix": "모든 restart release에서 같은 비-K restart 집계 함수를 쓰고 owner 원장의 attempt와 일치시킨다. 동일 규칙 후속 동의를 지원할 경우에는 기존 marker 상속이나 pin 변경에 의존하지 말고 해당 release의 stopSeq를 identity에 묶는다.",
+        "regressionTest": "한 shard에서 KI 후 KB/KF 검사에 진입시켜 두 번째 backoff가 300초인지, 세 번 소진 후 네 번째가 journal 쓰기 전에 거절되는지 확인한다. 연속 KI는 서로 다른 stopSeq로 서로 다른 ID를, 동일 release 재시도는 같은 ID를 써야 한다."
+      }
+    ],
+    "incidentWalkthrough": {
+      "steps": [
+        "기존 캠페인의 최초 interrupted 관측은 즉시 restart가 아니라 paused다. 부모가 resume에 동의한 뒤 in-place 재개가 실패하면 stepLocked가 같은 Goal ID를 interrupted로 최종 정산한다. 표시된 ‘at least $0.082’는 이 미정산 run의 유료 frame 영수증이 아니다.",
+        "continue는 원장·journal을 재검증한다. 266 settling이 267 terminal run으로 닫히고 268이 그 중단을 설명하는 단일 stop이면 KI 후보가 된다. w2 run 74의 승인된 claim은 265다. 269의 running 기록은 stop 뒤의 새 claim이 아니므로 그것만으로 해제를 거절하지 않는다.",
+        "owner의 partition 소유, run ID·attempt·run consent, 비용 미정산, 상한 등을 통과하더라도 port.observe가 같은 Goal의 기록에서 beforePaidInterrupt를 입증해야 한다. 267은 UNKNOWN이 아니므로 기존 final-UNKNOWN 보정으로 우회하지 않는다.",
+        "사건의 task-3 goal.result를 만드는 정상 경로에서는 task-2 goal.main.startedAt과 dynamic 생성 기록이 남는다. 최종 task-2가 dependency skip이고 goal-native-control이 없어도 interruptedOrchestrationOnly는 false다. 따라서 유료 데이터가 있었다고 판정하는 것이 아니라 ‘미시작 증명 불충분’으로 거절한다.",
+        "이 거절은 restart 슬롯 예약·amendment·release·새 동의 게시 전이다. w1 비용이나 K는 바뀌지 않고 w2·w3가 채택할 release도 없다."
+      ],
+      "wouldSucceed": false,
+      "risks": [
+        "정상 writer의 흔적을 삭제해 fixture 형태에 맞춰서는 안 된다. 그 흔적이 바로 유료 단계 전후를 구분할 증거다.",
+        "수정본 배포 시 세 worker 모두 같은 fence 판독 코드를 사용해야 한다. 기존 기록을 새 코드가 읽는 호환성과, 6482f8f 프로세스가 새 KI release를 publication fence로 이해하는 하위 호환성은 다르다. 후자는 기존 preStart 전용 조건으로 보장되지 않는다.",
+        "수정 후에도 다른 active stop, 미완료 sibling settlement, 취소, 초과 quota, 원장과 attempt 불일치가 있으면 독립적으로 거절해야 한다. 265/269 순서 자체는 그런 조건이 아니다."
+      ]
+    },
+    "notReviewed": [
+      "실측 원본, watcher 실행 상태, 실제 계정·과금·배포 상태",
+      "전체 unit 최종 결과 및 실제 3-process 장애 주입 실행"
+    ]
+  }
+}

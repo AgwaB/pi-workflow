@@ -1,0 +1,295 @@
+{
+  "schema": "goal-paid-sources-receipt-v1",
+  "generation": 0,
+  "sources": [
+    {
+      "taskId": "$paid",
+      "control": {
+        "schema": "goal-paid-sources-v1",
+        "operationId": "paid-36fc9110fbd33e5114181f1bf5e0850b",
+        "phase": "settled",
+        "outcome": "known",
+        "summary": {
+          "formatOutcomes": [],
+          "includedInResultTable": false,
+          "label": "scientific",
+          "ledger": 80,
+          "maximumRequests": 77,
+          "planSha256": "86d96468409d93fac0214e16acfd60d66020a76a012141b51f17a0026ab283bd",
+          "progress": {
+            "attempted": 4,
+            "formatFailures": 0,
+            "known": 4,
+            "planned": 4,
+            "skipped": 0,
+            "stopped": null,
+            "unknown": 0
+          },
+          "protocolHash": "49361d6c2fb8632e20a8c82a34f5d16c841921411ef9e3ad06bea99a43dbb423",
+          "records": [
+            {
+              "disposition": "known",
+              "finalBytes": 416715,
+              "finalSha256": "850718e2012157f9b66b3957866f138936b37244d00064919270d828b48a9826",
+              "index": 0,
+              "outcome": {
+                "kind": "initial",
+                "stopReason": "stop",
+                "textBytes": 4701,
+                "textSha256": "1f2d72eae6776e7c738c75e36cbe6ccb1f4402a34ee7ebe7525f7a7595182446",
+                "usage": {
+                  "cacheRead": 0,
+                  "cacheWrite": 139318,
+                  "input": 4,
+                  "output": 11731
+                }
+              },
+              "requestId": "86d96468409d93fa-f0",
+              "role": "planner"
+            },
+            {
+              "disposition": "known",
+              "finalBytes": 421452,
+              "finalSha256": "a88e5ff3701a094a36a25eb64877504f29cf0eef7a1cfaef5084395e632a0519",
+              "index": 1,
+              "outcome": {
+                "kind": "handoff-template",
+                "stopReason": "stop",
+                "textBytes": 6014,
+                "textSha256": "06203e810581bf9bf216e2f6befa288f165695abb36125bdb6f6b39758923d52",
+                "usage": {
+                  "cacheRead": 0,
+                  "cacheWrite": 141094,
+                  "input": 4,
+                  "output": 9795
+                }
+              },
+              "requestId": "86d96468409d93fa-f1",
+              "role": "worker-a"
+            },
+            {
+              "disposition": "known",
+              "finalBytes": 421452,
+              "finalSha256": "b92632f11e70ce382c10c085561ae4976d4f37e083d0b56d5cc2a2c6ceeddc5a",
+              "index": 2,
+              "outcome": {
+                "kind": "handoff-template",
+                "stopReason": "stop",
+                "textBytes": 3645,
+                "textSha256": "2eb0dae490d2cbfe06a30129433d4b1e5c4fca125018eec4eb54f956023307f8",
+                "usage": {
+                  "cacheRead": 0,
+                  "cacheWrite": 141094,
+                  "input": 4,
+                  "output": 8274
+                }
+              },
+              "requestId": "86d96468409d93fa-f2",
+              "role": "worker-b"
+            },
+            {
+              "disposition": "known",
+              "finalBytes": 426445,
+              "finalSha256": "51f8ea995a272d02cad45f04cb34c45fdc1147a271b3d86f9ba90b2d8d41d920",
+              "index": 3,
+              "outcome": {
+                "kind": "handoff-template",
+                "stopReason": "stop",
+                "textBytes": 6084,
+                "textSha256": "65472f972718a4ae2f659e3c5cf11e76b1f155a1f9da7093970ec5f4bc7ccdfe",
+                "usage": {
+                  "cacheRead": 0,
+                  "cacheWrite": 143085,
+                  "input": 4,
+                  "output": 6899
+                }
+              },
+              "requestId": "86d96468409d93fa-f3",
+              "role": "merger"
+            }
+          ],
+          "schema": "goal-paid-summary-v1",
+          "status": "paid-frames-known",
+          "stop": {
+            "cause": null,
+            "code": null,
+            "frame": null
+          }
+        },
+        "extensionLane": {
+          "schema": "goal-paid-lane-publication/v1",
+          "approvalViewHash": "08fe3a18c476d17a16de4561972707ccec5a87da9d7322f67b23e079602781d8",
+          "ledger": {
+            "used": 4,
+            "ceiling": 77,
+            "records": [
+              {
+                "frame": 1,
+                "status": "completed",
+                "usage": {
+                  "input": 4,
+                  "output": 11731,
+                  "cacheRead": 0,
+                  "cacheWrite": 139318,
+                  "tokens": 151053
+                },
+                "stopReason": "stop",
+                "countingLevel": "stream-call",
+                "countingNote": "Counted once per SDK stream call; provider-internal retries are not visible at this level.",
+                "provenanceKind": "pinned-extension",
+                "provenance": {
+                  "name": "@cortexkit/pi-anthropic-auth",
+                  "version": "2.6.0",
+                  "identityHash": "89e3b46dea3effc0869555221bcb8029f24a6137aa468aa7ff9d9a5a63165ed1",
+                  "providerId": "anthropic",
+                  "api": "cortexkit-anthropic-messages"
+                },
+                "dtoHash": "41b4155a68a96284acea13ebc236d61f0e2e55acc329cf1c9f4b5b8549bf1051"
+              },
+              {
+                "frame": 2,
+                "status": "completed",
+                "usage": {
+                  "input": 4,
+                  "output": 9795,
+                  "cacheRead": 0,
+                  "cacheWrite": 141094,
+                  "tokens": 150893
+                },
+                "stopReason": "stop",
+                "countingLevel": "stream-call",
+                "countingNote": "Counted once per SDK stream call; provider-internal retries are not visible at this level.",
+                "provenanceKind": "pinned-extension",
+                "provenance": {
+                  "name": "@cortexkit/pi-anthropic-auth",
+                  "version": "2.6.0",
+                  "identityHash": "89e3b46dea3effc0869555221bcb8029f24a6137aa468aa7ff9d9a5a63165ed1",
+                  "providerId": "anthropic",
+                  "api": "cortexkit-anthropic-messages"
+                },
+                "dtoHash": "41b4155a68a96284acea13ebc236d61f0e2e55acc329cf1c9f4b5b8549bf1051"
+              },
+              {
+                "frame": 3,
+                "status": "completed",
+                "usage": {
+                  "input": 4,
+                  "output": 8274,
+                  "cacheRead": 0,
+                  "cacheWrite": 141094,
+                  "tokens": 149372
+                },
+                "stopReason": "stop",
+                "countingLevel": "stream-call",
+                "countingNote": "Counted once per SDK stream call; provider-internal retries are not visible at this level.",
+                "provenanceKind": "pinned-extension",
+                "provenance": {
+                  "name": "@cortexkit/pi-anthropic-auth",
+                  "version": "2.6.0",
+                  "identityHash": "89e3b46dea3effc0869555221bcb8029f24a6137aa468aa7ff9d9a5a63165ed1",
+                  "providerId": "anthropic",
+                  "api": "cortexkit-anthropic-messages"
+                },
+                "dtoHash": "41b4155a68a96284acea13ebc236d61f0e2e55acc329cf1c9f4b5b8549bf1051"
+              },
+              {
+                "frame": 4,
+                "status": "completed",
+                "usage": {
+                  "input": 4,
+                  "output": 6899,
+                  "cacheRead": 0,
+                  "cacheWrite": 143085,
+                  "tokens": 149988
+                },
+                "stopReason": "stop",
+                "countingLevel": "stream-call",
+                "countingNote": "Counted once per SDK stream call; provider-internal retries are not visible at this level.",
+                "provenanceKind": "pinned-extension",
+                "provenance": {
+                  "name": "@cortexkit/pi-anthropic-auth",
+                  "version": "2.6.0",
+                  "identityHash": "89e3b46dea3effc0869555221bcb8029f24a6137aa468aa7ff9d9a5a63165ed1",
+                  "providerId": "anthropic",
+                  "api": "cortexkit-anthropic-messages"
+                },
+                "dtoHash": "41b4155a68a96284acea13ebc236d61f0e2e55acc329cf1c9f4b5b8549bf1051"
+              }
+            ]
+          },
+          "evidence": [
+            {
+              "id": "86d96468409d93fa-f0",
+              "bindingId": "haiku-high",
+              "frame": 1,
+              "text": {
+                "textBytes": 4701,
+                "textSha256": "1f2d72eae6776e7c738c75e36cbe6ccb1f4402a34ee7ebe7525f7a7595182446"
+              },
+              "sha256": "1f2d72eae6776e7c738c75e36cbe6ccb1f4402a34ee7ebe7525f7a7595182446"
+            },
+            {
+              "id": "86d96468409d93fa-f1",
+              "bindingId": "haiku-high",
+              "frame": 2,
+              "text": {
+                "textBytes": 6014,
+                "textSha256": "06203e810581bf9bf216e2f6befa288f165695abb36125bdb6f6b39758923d52"
+              },
+              "sha256": "06203e810581bf9bf216e2f6befa288f165695abb36125bdb6f6b39758923d52"
+            },
+            {
+              "id": "86d96468409d93fa-f2",
+              "bindingId": "haiku-high",
+              "frame": 3,
+              "text": {
+                "textBytes": 3645,
+                "textSha256": "2eb0dae490d2cbfe06a30129433d4b1e5c4fca125018eec4eb54f956023307f8"
+              },
+              "sha256": "2eb0dae490d2cbfe06a30129433d4b1e5c4fca125018eec4eb54f956023307f8"
+            },
+            {
+              "id": "86d96468409d93fa-f3",
+              "bindingId": "haiku-high",
+              "frame": 4,
+              "text": {
+                "textBytes": 6084,
+                "textSha256": "65472f972718a4ae2f659e3c5cf11e76b1f155a1f9da7093970ec5f4bc7ccdfe"
+              },
+              "sha256": "65472f972718a4ae2f659e3c5cf11e76b1f155a1f9da7093970ec5f4bc7ccdfe"
+            }
+          ],
+          "sources": [
+            {
+              "id": "86d96468409d93fa-f0",
+              "bindingId": "haiku-high",
+              "sha256": "1f2d72eae6776e7c738c75e36cbe6ccb1f4402a34ee7ebe7525f7a7595182446"
+            },
+            {
+              "id": "86d96468409d93fa-f1",
+              "bindingId": "haiku-high",
+              "sha256": "06203e810581bf9bf216e2f6befa288f165695abb36125bdb6f6b39758923d52"
+            },
+            {
+              "id": "86d96468409d93fa-f2",
+              "bindingId": "haiku-high",
+              "sha256": "2eb0dae490d2cbfe06a30129433d4b1e5c4fca125018eec4eb54f956023307f8"
+            },
+            {
+              "id": "86d96468409d93fa-f3",
+              "bindingId": "haiku-high",
+              "sha256": "65472f972718a4ae2f659e3c5cf11e76b1f155a1f9da7093970ec5f4bc7ccdfe"
+            }
+          ]
+        }
+      },
+      "identity": {
+        "kind": "host-paid-frames",
+        "generation": 0,
+        "operationId": "paid-36fc9110fbd33e5114181f1bf5e0850b",
+        "requestFingerprint": "b09232a1544f6e6e64ca4981b49d92e9a27980769842b0e23224a87de244f2a8"
+      }
+    }
+  ],
+  "digest": "199139fd2ea0efc05c87c29060382ef121b6b8682c6d8768d3cda25b5f7c1688"
+}

@@ -1,0 +1,147 @@
+{
+  "summary": "BLOCKED. LF의 r3 재현 5건은 교정됐다. run 20처럼 일치하는 고아 workflow가 정확히 하나이고 최초 게시 상태가 온전히 남아 있으면, KS가 그 run을 무효화하고 비용 $0·K 미사용·restart 1회로 넘기는 경로도 있다. 그러나 후보가 0개인 경우에는 ‘유료 실행이 없었다’는 보장이 성립하지 않는다. 정상적인 프로젝트 디렉터리나 KS 자체의 중단된 쓰기 때문에 정지가 영구화되는 경우도 있다. 운영상 중요한 차이는 정상 KS `continue`가 후속 head만 게시하고 반환하지 않는다는 점이다. Run을 누르면 단일 runner가 바로 시작되어 pause보다 먼저 shard 21을 유료로 시작할 수 있다.",
+  "changedFiles": [],
+  "verification": {
+    "status": "읽기 전용 정적 검토. 명령·테스트·네트워크·다른 에이전트를 사용하지 않았고 실측 작업 폴더를 읽지 않았다.",
+    "evidence": [
+      "검토 저장소의 .git/HEAD와 refs/heads/master에서 c2e44e5를 확인하고, 두 diff를 최종 src/goal-campaign.ts, src/goal-campaign-prestart.ts, src/store.ts, src/engine.ts, src/extension.ts 및 복구·보존 경로와 대조했다.",
+      "parent-tests.txt의 부모 격리 결과는 build exit 0, 관련 466건 중 458 pass / 0 fail / 8 skip이다. 패킷 시점 전체 유닛 결과는 미완료다. 구현자의 별도 전체 통과 주장을 이 수치에 합산하지 않았다.",
+      "test/unit/goal-ks-campaign-prestart.test.mjs는 구 빌드 산출물이 없으면 현재 모듈로 대체하고, 실제 구 extension을 쓰는 마지막 시험은 skip한다. 검토 트리에는 .tmp/ks-old가 없다. shard 20 fixture의 앞선 결과는 모의 관찰이며, 마지막 extension 시험은 KS 화면에서 Cancel한다. 이 시험들이 실측 19개 기록 검증부터 KS 승인·pause·fork까지 통과했다는 뜻은 아니다.",
+      "양성 후보의 실행 차단은 근거가 있다. engine.ts:4014–4018,4080–4085,4391–4398에서 resume와 schedule은 marker를 확인하며 supervisor lease 안에서 재확인한다. goal-workflow-recovery.ts:123–130,355–359와 extension.ts:5579–5582는 recovery lease 및 계획 단계에서 차단한다. 기동 시 generic supervisor도 Goal을 자동 인수하지 않는다(engine.ts:4223–4240).",
+      "A2는 run.json 게시 전 오류를 성공으로 바꾸지 않는다. store.ts:2400–2462의 경고 대상은 게시 후 파생 index 갱신이며 abort 검사는 남는다. engine.ts:1996–2025,2103–2119의 원본 run·compiled readback, Goal 바인딩 및 최초 schedule도 남는다. 즉 이미 동의된 정상 launch가 캐시 장애만으로 ID를 잃지 않게 한 것이지, run.json 쓰기 자체를 유료 dispatch로 간주한 것이 아니다."
+    ]
+  },
+  "blockers": [
+    "KS-ZERO-INVENTORY — 현재 인벤토리에 후보가 없다는 사실을 과거 실행 부재로 인정한다. 정상 보존 정리 뒤에는 이미 사용된 시도를 $0로 풀 수 있다.",
+    "KS-INVENTORY-NAMESPACE — 정상 auto-router 산출물 하나가 동일 프로젝트의 KS를 막을 수 있다.",
+    "KS-VOID-TEMP — 고아 무효화 파일을 게시하는 도중 Pi가 종료되면, KS 자신의 임시 파일 때문에 정상 continue 재시도가 영구 거절될 수 있다."
+  ],
+  "limitations": [
+    "incident-run20.md의 관찰을 출발점으로 삼았으며, 실측 인벤토리 전체, supervisor sidecar, 원장, 다른 계정의 ACL, 실제 여유 공간은 확인하지 않았다. SHA256SUMS는 읽었으나 해시를 재계산하지 않았다.",
+    "‘영구’는 증거 파일을 수동으로 지우거나 고치지 않고 제공된 명령만 재시도할 때를 뜻한다. 같은 사용자에 의한 의도적 변조나 같은 worker의 두 Pi 동시 운영을 전제로 한 판정은 아니다.",
+    "고아 marker와 journal의 권위는 다른 OS 계정이 해당 파일이나 상위 디렉터리를 교체할 수 없는 배포 권한을 전제로 한다. 파일 내용 대조나 프로세스 내 consent MAC만으로 실제 디렉터리 권한을 대신 검증할 수는 없다."
+  ],
+  "details": {
+    "verdict": "BLOCKED",
+    "resolved": [
+      {
+        "id": "R3-STOP-IO",
+        "resolved": true,
+        "note": "목록에 있던 entry의 read 오류는 JSON·체인 손상 판정과 달리 throw한다. 분할 step은 검증 불가능한 체인에 로컬 최종 tampered만 쓰지 않고, 정상 체인에서는 표 veto를 먼저 확정한다. r3의 ‘읽기 복구 후 형제만 시작’ 경로가 끊겼다."
+      },
+      {
+        "id": "R3-LIVE-OBSERVE",
+        "resolved": true,
+        "note": "실제 extension 관찰이 running을 별도 값으로 반환한다. 소유자는 같은 ID를 재관찰하며 claim bound를 유지하고, live라는 이유로 settlement·UNKNOWN·새 start를 만들지 않는다."
+      },
+      {
+        "id": "R3-CANCEL-FENCE",
+        "resolved": true,
+        "note": "starting/running 관찰이 cancel 최종화보다 앞선다. held shard도 자기 attempt의 빈 fence가 있으면 새 resume-in-place 대신 관찰한다. 정산 뒤 partition의 실제 stopping terminal은 cancel에 가려지지 않는다."
+      },
+      {
+        "id": "R3-KP-RETRY-TARGET",
+        "resolved": true,
+        "note": "원래의 ID 있는 KP 사례는 source 원장의 미계승 index·run ID와 자기 release.stopSeq를 찾아 재게시한다. ID 없는 KS에는 이 선택기가 적용되지 않는 별도 경계가 남는다."
+      },
+      {
+        "id": "R3-PUBLISH-MESSAGE",
+        "resolved": true,
+        "note": "runner는 publication 대기를 restart backoff와 구별하고 원본 campaign ID를 포함한 continue 명령을 표시한다."
+      }
+    ],
+    "findings": [
+      {
+        "id": "KS-ZERO-INVENTORY",
+        "severity": "major",
+        "consequence": "spend-risk",
+        "fileLine": "src/goal-campaign-prestart.ts:41–50,89–98,112–117; src/goal-campaign.ts:3069–3080; src/run-retention.ts:275–298,351–388,2374–2394",
+        "scenario": "run-consent 후 실제 workflow가 시작됐지만 campaign이 ID를 보존하지 못한 경우를 생각하면 된다. 그 workflow가 보존 정리 대상인 자식 없는 achieved Goal이라면, 지원되는 단일-root prune은 primary와 mirror를 제거하고 index를 재구축한다. 이 분기는 다중-member 정리의 .goal-retention-* 트랜잭션을 남기지 않는다. 이후 KS는 후보 0개와 깨끗한 캐시를 받아들인다. 후보가 없을 때는 남아 있는 별도 subagent mirror조차 조사하지 않는다.",
+        "impact": "이미 모델 요청이 있었던 시도와 consent 직후 아무 workflow도 만들지 못한 시도가 같은 $0 release가 된다. 표 정지를 풀고 다시 유료 시도를 시작할 수 있다. 모든 Goal이 prune 가능하다는 주장은 아니다. 단일-root 정리는 oracle 등 자체 적격 조건이 있으며, 보고된 run 20은 삭제된 achieved가 아니라 남아 있는 pending 후보다. 문제는 KS의 일반 해제 조건이 이 구별을 증명하지 않는다는 것이다.",
+        "minimalFix": "이번 배포에서는 적어도 유효한 run-consent가 있는데 후보가 0개이면 거절하라. 그 경우까지 지원하려면 실행 전에 기록하는 attempt→workflow ID 또는 모든 삭제 경로를 포함하는 내구적 비실행 증명이 필요하다. 현재 index나 디렉터리 부재를 그 증명으로 쓰지 말라.",
+        "regressionTest": "ID 게시만 실패한 보존 적격 standalone Goal을 완료시키고 공식 prune 및 index 재구축 뒤 continue한다. $0 release와 새 start가 없어야 한다. 별도로 primary 없이 mirror/session 흔적만 남은 경우도 거절하고, run 20 형태의 단일 pristine 양성 후보는 계속 허용해야 한다."
+      },
+      {
+        "id": "KS-INVENTORY-NAMESPACE",
+        "severity": "major",
+        "consequence": "halt-only",
+        "fileLine": "src/goal-campaign-prestart.ts:54–77; src/workflow-router.ts:72,1502–1526,1555–1562",
+        "scenario": "동일 프로젝트에서 정상 auto 비교를 한 적이 있으면 .pi/workflows/auto-router-runs/ 아래에 one-shot 산출물이 남을 수 있다. KS는 이 컨테이너 자체를 한 workflow run으로 열고 바로 아래의 run.json·compiled.json을 요구한다.",
+        "impact": "실제 고아가 정확히 하나이고 pristine이어도 inventory incomplete로 거절된다. 같은 continue, 공간 확보, Pi 재시작으로는 해결되지 않는다. 실측 폴더에 이 디렉터리가 있다는 뜻은 아니다.",
+        "minimalFix": "엔진의 run namespace와 공식 부속 저장소를 구분하라. 공식 컨테이너를 안전하게 식별하되, 임의의 불완전한 run 디렉터리를 모두 무시하도록 완화하지 말라.",
+        "regressionTest": "정상 auto-router-runs 레이아웃과 구 빌드의 pristine 고아를 함께 두면 정확히 한 후보를 찾아야 한다. 별도의 미완성 workflow 게시 디렉터리가 있으면 여전히 거절해야 한다."
+      },
+      {
+        "id": "KS-VOID-TEMP",
+        "severity": "major",
+        "consequence": "halt-only",
+        "fileLine": "src/goal-campaign-prestart.ts:129–136,154–168; src/store.ts:1148–1187; src/goal-campaign.ts:3072–3086,3114–3122",
+        "scenario": "voidPrestartWorkflow가 고아 디렉터리에 marker를 쓸 때 writeJsonExclusive는 같은 디렉터리에 임시 파일을 쓰고 link한 뒤 finally에서 unlink한다. 임시 파일 생성 후, 특히 marker link 성공과 unlink 사이에 Pi가 종료되면 .tmp가 남는다. 재시도는 기존 marker를 완결하기 전에 provePristine을 다시 호출하고 이 파일을 예상 밖 sidecar로 거절한다.",
+        "impact": "marker가 이미 고아 실행을 차단해도 journal void 또는 release까지 도달하지 못한다. 별개인 두 번의 장애가 아니라 한 번의 프로세스 종료로 충분하다. 제공된 after-marker 시험은 이보다 늦은 journal link에서 실패시킨다.",
+        "minimalFix": "marker staging을 pristine inventory 바깥의 보호된 위치에 두고 동일 파일시스템의 exclusive link로 게시하거나, attempt에 결박된 준비 기록으로 자기 미완료 게시만 검증·완결하라. 임의 .tmp를 모두 허용하는 방식은 피하라.",
+        "regressionTest": "실제 프로세스를 임시 파일 생성 직후와 marker link 직후 각각 종료한다. lease 회수 후 같은 continue로 marker·void·release 각 하나만 확정되고, 외부의 미확인 sidecar는 계속 거절돼야 한다."
+      },
+      {
+        "id": "KS-RESTART-ACCOUNTING",
+        "severity": "minor",
+        "consequence": "spend-risk",
+        "fileLine": "src/goal-campaign.ts:1313–1325,1389–1394,1560–1580,3040–3045,3090–3094,3119–3127",
+        "scenario": "구 단일 worker는 infra-failed 원장을 먼저 쓰고 그 다음 journal append를 한다. 다른 shard의 append 하나가 실패해도 재검증은 원장에 그 restart가 있는 앞선 상태를 허용한다. 이후 원장상 표 한도가 정확히 10이고 journal만 9인 상태에서 ID 없는 별도 실패가 나면 KS는 해당 shard의 history와 표 journal 9만 보고 해제한다.",
+        "impact": "후속 원장에 11번째 restart가 들어갈 수 있다. 다시 연 원장 검증이나 LF fork는 이를 거절하더라도 정상 게시 직후의 child는 trusted 상태로 실행할 수 있다. 앞선 다른 shard의 쓰기 중단, 상한 도달, 이후 KS 대상 실패가 모두 필요해 minor로 분류했다. 주어진 run 20에 이 조건이 있다는 증거는 없다.",
+        "minimalFix": "단일-worker 최초 KS release 전에 검증된 원장의 전체 restart 합계와 표 journal 합계를 대조하라. 다르면 해제하지 말고, 어느 쪽으로든 상한에 도달했으면 거절하라.",
+        "regressionTest": "다른 shard의 마지막 infra-failed journal append만 유실시켜 원장 10/journal 9로 재개한 뒤 KS를 요청한다. marker·release·후속 유료 start가 없어야 한다."
+      },
+      {
+        "id": "KS-RETRY-TARGET",
+        "severity": "minor",
+        "consequence": "halt-only",
+        "fileLine": "src/goal-campaign.ts:2908–2920,3027–3036,3123–3136",
+        "scenario": "분할 뒤 W1이 KS release A를 쓴 후 intent 전에 실패한다. publication fence가 신규 claim은 막지만 이미 승인된 W2는 종료할 수 있다. W2가 별도 stop B를 내면 W1의 ownRelease 검색은 원장의 goalRunId가 없는 A를 찾지 못하고 B를 선택할 수 있다.",
+        "impact": "W1이 자기 게시를 끝내지 못해 A의 publication fence가 남는다. 분할 상태의 좁은 쓰기 중단 구간과 별도 in-flight stopping 결과가 필요하므로 minor다. 현재 단일 head의 첫 KS에는 형제가 없다.",
+        "minimalFix": "KS는 source의 ID 없는 UNKNOWN을 release.campaignId, preStart.index, attempt, stopSeq 및 void와 결합해 선택하라. A를 게시한다고 B까지 해제해서는 안 된다.",
+        "regressionTest": "A release 직후 intent를 실패시키고 이미 승인된 형제에서 B를 정지시킨다. W1이 A만 게시하고 B의 veto는 보존하는지 확인한다."
+      },
+      {
+        "id": "A1-OWNER-PROVENANCE",
+        "severity": "minor",
+        "consequence": "halt-only",
+        "fileLine": "src/store.ts:65–76,1769–1782,1863–1874,2001–2010",
+        "scenario": "새 모듈끼리 같은 isolate를 쓰면 open 전 등록하고 release 종료까지 등록을 유지하므로 정상 active owner를 보호한다. 다만 ‘내 PID·hex 접두사인데 Set에 없음’을 곧바로 버려진 owner로 인정한다. 구 모듈의 더 짧은 PID-hex 토큰도 일치한다. 같은 PID에 두 버전이 겹쳐 구 코드의 작업이 아직 진행 중이면 그 owner는 새 Set에 등록된 적이 없다.",
+        "impact": "혼용 시 진행 중인 작업의 잠금이 회수되어 원래 작업이 lease를 잃을 수 있다. 계획처럼 구 Pi를 완전히 종료하고 새 PID로 교체하는 경우의 장애는 아니다. 동일 새 모듈의 정상 active owner를 재현 없이 위험하다고 분류하지 않았다.",
+        "minimalFix": "부재 추론 대신 이 isolate가 실제 발급했고 release/abandon을 마쳤음을 아는 토큰만 즉시 회수하라. 최소한 구 형식은 local shortcut에서 제외하라.",
+        "regressionTest": "동일 PID에서 구 모듈이 보유한 live lease를 새 모듈이 획득하지 못하는지, 반대로 새 모듈 자신의 이중 ENOSPC 종료 토큰은 즉시 회수하는지 함께 확인한다."
+      },
+      {
+        "id": "KS-CONSENT-NEXT-RUN",
+        "severity": "minor",
+        "consequence": "display-only",
+        "fileLine": "src/goal-campaign.ts:743–749,2318–2320,3144–3152; src/extension.ts:5334–5359,5397–5410",
+        "scenario": "KS 전용 승인 헤더는 해당 shard의 다음 attempt와 backoff를 강조한다. 그러나 정상 승인 경로는 live consent를 가진 후속자를 반환해 곧바로 runner를 띄운다. 20이 60초 backoff 중이면 첫 startable shard는 21일 수 있다.",
+        "impact": "전체 캠페인의 Run 승인 자체를 우회하거나 restart를 두 번 소비하는 것은 아니다. 다만 ‘해제만 하고 후속 ID에서 별도 resume’로 읽으면 이미 유료 run이 시작된 뒤 pause하게 된다. 별도 resume만 안내하고 반환하는 것은 중단 게시 복구 분기다.",
+        "minimalFix": "헤더에 ‘승인 즉시 단일 캠페인이 계속되며 다른 shard가 먼저 시작될 수 있음’을 명시하라. 운영 목적이 유료 시작 없는 인계라면 표시 변경만 하지 말고 paused successor 게시 후 반환하는 동작을 제공하라.",
+        "regressionTest": "실제 extension의 KS 동의에서 Cancel이 아니라 Run을 선택하고 fake clock과 start spy로 첫 index를 확인한다. 인계 전용 모드를 제공한다면 fork 전 start 수가 0이어야 한다."
+      }
+    ],
+    "operatorWalkthrough": {
+      "steps": [
+        "1. 현재는 구 head campaign-hard-cmp-a9r-1feb7a54896c를 stopped(unknown) 그대로 두고 배포 승인을 보류한다. 교정 후에는 구 Pi와 supervisor를 종료하고 새 프로세스로 교체한다. launch facts에는 확장 소스가 없지만 cwd 실경로·Node·Pi 패키지·mode·runtime·sign-in·봉인 plan과 가격 증거까지 같아야 한다. 기존 control·claim·고아 파일을 삭제하지 않는다.",
+        "2. 원본 ID에서 /workflow goal campaign continue를 요청한다. 구형 claim/consent에는 새 admissionId나 명시적 attempt 0이 필수는 아니다. 61 claim → 62 ID 없는 UNKNOWN → 63 stop, 조상의 KP 셀, 이전 비용을 먼저 검증한다. KS는 claim·consent·정의·요청과 물리 workflow 디렉터리를 대조한다. 이 사건에는 후보 0개를 대안으로 승인하지 말고 정확히 workflow_mx4874bk_c9c21f 하나인지 확인한다. 두 후보, task 실행 필드, tasks 하위 항목, 해당 ID의 subagent/session 디렉터리, supervisor 진행 흔적 또는 생존 가능성이 있으면 거절이 맞다.",
+        "3. 단일 pristine 후보라면 recovery·supervisor lease 아래 재검사 → 고아 marker → journal void → $0 release → continuation intent → child 게시·원본 퇴역 순이다. stopSeq 63이 새 binding에 들어가므로 단일 worker도 원본과 ID가 다르다. 정상 일치 이력에서 shard 20은 attempt 0 실패를 restart 1/3으로 소비하고 표 restart도 1 증가한다. K는 기존 1/3, 중지선은 $1000 그대로다. 고아를 resume/recover하지 않는다.",
+        "4. 깨끗한 승인에서는 새 단일 runner가 자동 진행한다. 후속 ID를 확인하자마자 그 ID에 pause를 요청하고, 이미 승인된 run은 정산되기를 기다린다. pause 요청 성공만으로 fork하지 말고 실제 ledger가 paused이며 열린 shard가 없는지 확인한다. 유료 run 하나도 시작하기 전에 인계해야 한다면 현 CLI의 승인 후 pause는 그 조건을 보장하지 않는다. 중단 게시의 재시도에서는 반대로 runner가 없을 수 있으므로 pause 비트와 paused 원장을 혼동하지 않는다.",
+        "5. 준비된 단일 후속 ID에서 /workflow goal campaign continue <후속-ID> --workers 3을 사용한다. LF는 KS/KP 사건 식별자를 세 자식의 새 binding에 반복하지 않고, 원본 계보·void·restart 및 과거 셀은 검증한다. settled 합, done, restart 수, K, in-flight, ID 충돌을 대조한 뒤 예약·원본 퇴역·세 paused child·fork commit을 게시한다. fork 자체는 유료 start가 아니다.",
+        "6. 같은 프로젝트에서 서로 다른 세 새 Pi가 각각 자기 child ID만 resume하고 Run을 선택한다. 각 60개 위치를 소유하며 shard 20은 worker 2 소유다. 20이 단일 구간에서 이미 재실행됐다면 분할 후 다시 하지 않고, pending이면 같은 restart 이력과 notBefore를 지킨다. 이후의 KS도 미완료 settling이 있으면 해제하지 않으며, claim-denied는 index 없는 미승인 세대 기록이어서 KS의 실제 claim 증거가 되지 않는다. 분할 release와 publication fence는 같은 journal 항목이므로 commit 전 신규 claim이 막힌다."
+      ],
+      "wouldSucceed": null,
+      "risks": [
+        "제시된 사건 기록은 단일 양성 후보 경로와 일치한다. 그러나 전체 workflow 인벤토리와 sidecar, 비용 재검증 결과를 보지 않았으므로 현재 실측에서 화면이 뜨고 세 worker까지 성공한다고 단정할 수 없다.",
+        "‘정상 continue 후 pause하여 정산된 head를 fork’는 조건부 가능하다. ‘KS 승인부터 fork까지 신규 유료 시작 0회’가 성공 조건이라면 현재 정상 경로의 답은 아니오다.",
+        "모호한 0후보 승인, 표 상한 불일치 또는 재시도 실패를 해결하려고 원본 기록을 지우거나 같은 worker를 두 Pi에서 돌리지 않는다."
+      ]
+    },
+    "notReviewed": [
+      "실측 폴더, provider 청구 기록, 실제 OS 계정 권한 및 디스크 감시 설정",
+      "실제 세 Pi 동시 실행, 프로세스 강제 종료·ENOSPC 주입, 물리 전원 장애 시험",
+      "구 git 객체의 독립 빌드와 전체 유닛 재실행, LF·KS 밖의 전체 런타임 감사"
+    ]
+  }
+}

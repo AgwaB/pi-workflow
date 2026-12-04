@@ -1,0 +1,13 @@
+{
+  "extends": "../../../tsconfig.json",
+  "compilerOptions": {
+    "allowImportingTsExtensions": true,
+    "lib": ["ES2023"],
+    "rootDir": ".",
+    "declaration": false,
+    "baseUrl": "../../..",
+    "paths": {"@earendil-works/pi-coding-agent":["node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts"],"@earendil-works/pi-tui":["node_modules/@earendil-works/pi-tui/dist/index.d.ts"],"typebox":["node_modules/typebox/build/index.d.mts"],"@anthropic-ai/sandbox-runtime":["node_modules/@anthropic-ai/sandbox-runtime/dist/index.d.ts"],"*":["node_modules/*"]},
+    "typeRoots": ["../../../node_modules/@types"]
+  },
+  "include": ["src/**/*.ts"]
+}

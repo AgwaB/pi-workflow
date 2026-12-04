@@ -1,4 +1,4 @@
-import { assertGoalHostSessionIssuer, type GoalHostSessionIssuer, type GoalHostSessionLease } from "./goal-host-session.js";
+import { assertGoalHostSessionIssuer, type GoalHostSessionFence, type GoalHostSessionIssuer, type GoalHostSessionLease } from "./goal-host-session.js";
 
 /**
  * Live interactive session binding for ordinary workflow-engine Goals.
@@ -10,6 +10,9 @@ import { assertGoalHostSessionIssuer, type GoalHostSessionIssuer, type GoalHostS
 export interface WorkflowGoalEngineRuntime {
 	captureWorkflowEngineSession(): object;
 	assertWorkflowEngineSession(token: object): void;
+	/** Native host cleanup is started at the original lifecycle fence, not by
+	 * polling a serialized status or retaining a scheduler-pass lease. */
+	bindWorkflowEngineSessionFence(token: object, fence: GoalHostSessionFence): void;
 }
 
 const runtimes = new WeakSet<object>();
@@ -33,6 +36,11 @@ export function createWorkflowGoalEngineRuntime(session: GoalHostSessionIssuer):
 			const lease = leases.get(token);
 			if (!lease) throw new Error("Goal workflow engine session admission unavailable");
 			session.assertCurrent(lease);
+		},
+		bindWorkflowEngineSessionFence(token: object, fence: GoalHostSessionFence): void {
+			const lease = leases.get(token);
+			if (!lease) throw new Error("Goal workflow engine session admission unavailable");
+			session.bindFence(lease, fence);
 		},
 	});
 	runtimes.add(runtime);

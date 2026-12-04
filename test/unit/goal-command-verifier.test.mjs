@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
+import { createHash } from 'node:crypto';
 import { chmod,
   mkdir, mkdtemp, readFile, realpath,
   rm, symlink, writeFile } from "node:fs/promises";
@@ -71,6 +72,30 @@ test("Goal definitions accept a candidate command criterion and reject other sha
   assert.throws(() => parseGoalWorkflowSpec(definition({ ...valid, producerId: "json-exact-value-v1" })));
 });
 
+
+test('S1: command verifier checks argv and staged oracle, native plan and data bytes before spawn', sandboxed, async () => {
+  const f = await fixture('');
+  const hash = data => createHash('sha256').update(data).digest('hex');
+  const [oracle, nativePlan, runner] = await Promise.all([['test/oracle.py', 'raise SystemExit(0)\n'], ['test/PLAN.json', '{}\n'], ['test/run.py', '# data\n']]
+    .map(async ([path, contents]) => { await writeFile(join(f.origin, path), contents); return { path, sha256: hash(contents) }; }));
+  const approvedInputs = { oracle, nativePlan, oracleData: [runner] };
+  const input = { originRoot: f.origin, workspace: f.workspace, approvedInputs, config: { argv: ['/usr/bin/python3', '-I', '-S', oracle.path] } };
+  await assert.rejects(runGoalCommandVerifier({ ...input, config: { argv: ['/usr/bin/python3', '-I', '-S', runner.path] } }), /APPROVED_VERIFIER_ARGV_DRIFT/);
+  // r4 S1: the non-isolated form (script directory first on sys.path) is refused for approved code-tools oracles.
+  await assert.rejects(runGoalCommandVerifier({ ...input, config: { argv: ['/usr/bin/python3', oracle.path] } }), /APPROVED_VERIFIER_ARGV_DRIFT/);
+  for (const pin of [oracle, nativePlan, runner]) {
+    const at = join(f.origin, pin.path), original = await readFile(at);
+    await writeFile(at, Buffer.concat([original, Buffer.from('\n')]));
+    await assert.rejects(runGoalCommandVerifier(input), /APPROVED_INPUT_DRIFT/);
+    await writeFile(at, original);
+  }
+  const overlay = 'raise SystemExit(23)\n';
+  await mkdir(join(f.workspace.workspaceRoot, 'test'));
+  await writeFile(join(f.workspace.workspaceRoot, oracle.path), overlay);
+  const workspace = { ...f.workspace, async inspectCandidate() { return { ...f.candidate, files: [{ path: oracle.path,
+    value: { kind: 'file', links: 1, mode: '0644', hex: Buffer.from(overlay).toString('hex') } }] }; } };
+  await assert.rejects(runGoalCommandVerifier({ ...input, workspace }), /APPROVED_INPUT_DRIFT/);
+});
 
 test("a changed candidate is not run against the observed subject", sandboxed, async () => {
   const f = await fixture("export const sum = (a, b) => a + b;\n");
@@ -272,13 +297,18 @@ test("host command verification reads captured references after the producer ret
 
 test("reference preparation has its own bounded deadline before command execution", sandboxed, async t => {
   const f = await referenceCommandFixture(t);
-  const delayed = { ...f.workspace, async readReferencePage(path, cursor) {
+  const paged = { ...f.workspace, readReferenceBytes: undefined, async readReferencePage(path, cursor) {
     await new Promise(resolve => setTimeout(resolve, 1100));
     return f.workspace.readReferencePage(path, cursor);
   } };
-  await assert.rejects(runGoalCommandVerifier({ originRoot: f.origin, workspace: delayed,
-    config: { timeoutMs: 1000, argv: [process.execPath, "-e", "throw Error('must not launch')"] } }),
-    { message: "Goal command reference preparation timed out; command was not run" });
+  const whole = { ...f.workspace, async readReferenceBytes(path) {
+    await new Promise(resolve => setTimeout(resolve, 1100));
+    return f.workspace.readReferenceBytes(path);
+  } };
+  for (const delayed of [paged, whole])
+    await assert.rejects(runGoalCommandVerifier({ originRoot: f.origin, workspace: delayed,
+      config: { timeoutMs: 1000, argv: [process.execPath, "-e", "throw Error('must not launch')"] } }),
+      { message: "Goal command reference preparation timed out; command was not run" });
 });
 
 test("captured reference copies count toward the existing verifier copy budget", sandboxed, async t => {
@@ -362,21 +392,24 @@ test(
     const f = await referenceCommandFixture(t);
     const altered = {
       ...f.workspace,
+      readReferenceBytes: undefined,
       async readReferencePage(path, cursor) {
         const page = await f.workspace.readReferencePage(path, cursor);
         return { ...page, page: { ...page.page, content: "another epoch" } };
       },
     };
-    await assert.rejects(
-      runGoalCommandVerifier({
-        originRoot: f.origin,
-        workspace: altered,
-        config: {
-          argv: [process.execPath, "-e", "throw Error('must not execute')"],
-        },
-      }),
-      /differs from consent-bound bytes/,
-    );
+    const alteredWhole = { ...f.workspace, async readReferenceBytes() { return Buffer.from("another epoch"); } };
+    for (const workspace of [altered, alteredWhole])
+      await assert.rejects(
+        runGoalCommandVerifier({
+          originRoot: f.origin,
+          workspace,
+          config: {
+            argv: [process.execPath, "-e", "throw Error('must not execute')"],
+          },
+        }),
+        /differs from consent-bound bytes/,
+      );
     await chmod(join(f.origin, "docs/ref.txt"), 0o644);
     await assert.rejects(
       runGoalCommandVerifier({

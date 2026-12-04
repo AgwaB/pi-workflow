@@ -1,0 +1,90 @@
+{
+  "summary": "BLOCKED. 정상 lease 아래에서는 KI 최종 관측 중 원본에 기록된 취소가 승계를 막고, release가 먼저면 원본 취소를 성공으로 안내하지 않는다. 그러나 안내대로 후속자에 취소를 보내도, 첫 shard의 실행 동의가 아직 기록되기 전에 취소 성공이 표시되고 새 유료 run이 시작될 수 있다. 일반 v1 승계의 부모 원장 쓰기 실패는 재생할 수 있지만, 그보다 앞선 직렬 run 정산의 단일 중단이 새 승계 intent를 영구히 막는 회귀도 확인했다.",
+  "verification": {
+    "status": "읽기 전용 정적 검토. 명령·빌드·테스트·장애 주입은 실행하지 않았다.",
+    "evidence": [
+      ".git/HEAD와 master ref에서 82a9279를 확인했다. 고정 입력 4개와 SHA256SUMS를 읽고, diff를 HEAD의 생산자·판독기·CLI·회귀 테스트와 대조했다.",
+      "KI는 최종 관측, 원본 recovery lease, publication lease 안의 control 재확인, release journal link, intent, retire, 후속자 runner 시작 순서로 추적했다. 추가 테스트 소스는 관측 중 취소, 승계 완료 후 원본 취소 거절, release 후 intent 이전 중단을 다룬다. 후속자 취소 테스트는 첫 step 전에 취소하므로 shard 시작 중 경쟁은 다루지 않는다.",
+      "일반 승계의 부모 원장 rename·retire link 실패, 두 재생 진입점, 구 v1 부분 기록의 보완 및 커밋된 기록의 읽기 경로를 대조했다. 정상 재생은 기존 intent의 자식 ID와 초기 원장을 유지하며, retire가 이미 있으면 진행된 자식 원장을 덮어쓰지 않는다.",
+      "parent-tests.txt는 격리 빌드 exit 0, 관련 테스트 505건 중 498 pass / 0 fail / 7 skip, 완료 캡처 판독 OK·recoveryPending 0·정산 일치를 보고한다. 전체 테스트는 그 패킷 작성 시점에 진행 중이었다. 구현자의 별도 전체 테스트 수치와 실패 원인 설명은 독립 검증 결과가 아니다."
+    ]
+  },
+  "blockers": [
+    "R2-01 (major, spend-risk): KI 후속자 자신의 cancel이 성공한 뒤에도, 아직 승인되지 않았던 다음 shard가 유료 실행을 시작할 수 있다."
+  ],
+  "limitations": [
+    "SHA256SUMS를 읽었으나 해시를 독립 재계산하지 않았다. 실측 작업 폴더에 접근하지 않았다.",
+    "구 기록 호환은 신판이 정상 커밋된 구 v1 기록 및 특정 부분 기록을 읽는 방향이다. 구판 판독기는 causeSeq 없는 새 ordinary intent를 거절하며, 구판 취소 쓰기는 신판 publication lease를 사용하지 않는다. 같은 프로젝트에서 혼합 버전 쓰기나 무변환 롤백을 안전하다고 볼 수 없다."
+  ],
+  "details": {
+    "verdict": "BLOCKED",
+    "resolved": [
+      {
+        "id": "REV-01",
+        "resolved": true,
+        "note": "r1의 원본 취소 유실은 정상 lease에서 해소됐다. 취소 rename과 KI의 최종 control 판독부터 release·승계 게시까지가 같은 campaign-publication lease로 직렬화된다. cancel이 먼저면 release를 거절한다. 승계가 먼저면 후속자 ID와 함께 미적용을 알리고, release만 있거나 lease 대기 시간이 초과돼도 미적용을 알린다. 즉, release 뒤 원본에만 취소를 접수하는 동작은 없다. 명시적 거절 뒤 기존 Run 승인으로 후속자가 계속되는 것 자체는 취소 성공을 속이는 문제가 아니지만, 안전한 후속 취소 경로에는 R2-01·R2-03이 남는다."
+      },
+      {
+        "id": "REV-02",
+        "resolved": true,
+        "note": "r1의 정확한 부모 rename 실패점은 해소됐다. 새 intent는 부모의 변경 전 digest 또는 정확한 superseded 원장만 허용하고, 일치하는 자식 파일과 retire를 보완한다. 재생 자체는 Run 권한을 부여하지 않는다. 구 v1의 일치하는 retired 표식·자식 초기 원장·paused/drift 부모 또는 같은 시각의 superseded 부모도 보완한다. 별도로 R2-02의 직렬 정산 중단이 남는다."
+      },
+      {
+        "id": "REV-03",
+        "resolved": false,
+        "note": "ordinary launch에 lease abort가 연결됐고 양쪽 모두 마지막 게시 직전 소유권을 재검사한다. 추가 테스트가 다루는 검사 전 회수는 막지만 마지막 검사와 파일 게시가 원자적이지 않아, 검사 직후 회수되는 경우까지는 닫히지 않았다(R2-04)."
+      },
+      {
+        "id": "REV-04",
+        "resolved": true,
+        "note": "불변 run.json에 유효한 recovery 또는 부모 계보가 있으면 전체 저널 스캔을 건너뛴다. KI 가능성이 남는 원본은 관련성 미확인 저널을 판독할 수 없을 때 계속 거절한다."
+      }
+    ],
+    "findings": [
+      {
+        "id": "R2-01",
+        "severity": "major",
+        "consequence": "spend-risk",
+        "fileLine": "[src/goal-campaign.ts:2948–2957, 3043–3053](file://$HOME/pi/piwf-a9r-parallel/src/goal-campaign.ts#L2948); [src/extension.ts:5019–5033, 5210–5232](file://$HOME/pi/piwf-a9r-parallel/src/extension.ts#L5019)",
+        "scenario": "KI 후속자가 첫 실행 가능 shard를 시작한다. per-run confirm이 cancel=false를 읽은 뒤, run-consent 파일을 link하기 전에 다른 Pi가 후속자 ID에 cancel을 보낸다. CLI는 원장이 아직 starting이고 Goal run ID도 없어 중단할 run을 찾지 못한 채 성공을 표시한다. confirm은 취소를 다시 읽거나 같은 lease를 잡지 않고 동의를 기록한다.",
+        "impact": "장애나 stale lease 없이도 '다음 run을 시작하지 않는다'는 안내 뒤 새 Goal이 게시되고 유료 요청으로 진행할 수 있다. 기존 실행 경로의 경쟁이지만 r2가 안내하는 후속자 취소에도 그대로 적용된다.",
+        "minimalFix": "최종 control 판독과 shard 동의 게시를 취소와 같은 경계에서 순서화하라. 동의가 먼저인 경우에는 starting 세대에도 취소가 전달되도록 첫 run 게시 및 dispatch를 차단하거나, 이미 승인된 실행의 상태를 확인해 정확히 안내하라.",
+        "regressionTest": "KI 승계 직후 첫 실행 가능 shard의 run-consent link 직전에서 멈추고 독립 CLI로 후속자를 취소한다. 취소가 동의보다 먼저 기록되면 동의 파일·신규 run.json·가짜 유료 dispatch가 모두 0이어야 한다. 반대 순서에서는 starting 세대의 중단과 안내를 확인한다."
+      },
+      {
+        "id": "R2-02",
+        "severity": "major",
+        "consequence": "halt-only",
+        "fileLine": "[src/goal-campaign.ts:1453–1468, 2301–2308, 2421–2429, 2563–2579](file://$HOME/pi/piwf-a9r-parallel/src/goal-campaign.ts#L1453)",
+        "scenario": "비분할 직렬 run이 paused로 정산될 때 원장 rename은 성공하고 직후 run journal append 한 번만 실패한다. 재개 검증은 이전 running journal과 같은 run ID인 paused 원장을 허용한다. 설정 drift로 새 승계에 동의하면 intent를 먼저 게시하지만, ordinaryRetirementEvidence는 누락된 paused journal을 요구해 실패한다.",
+        "impact": "intent가 부모를 이미 승계된 것으로 가리켜 부모는 진행할 수 없다. 자식 consent가 아직 없으며, 부모의 continue 재시도도 같은 증거 검사에서 멈춘다. 파일 쓰기 장애가 해소돼도 복구되지 않는다.",
+        "minimalFix": "intent가 부모를 막기 전에 검증을 마쳐라. 정상적인 직렬 부분 정산은 동일 run·claim·동의와 authoritative 상태를 대조해 누락된 journal 항목을 멱등 보완한 다음 승계하라.",
+        "regressionTest": "비분할 실경로 fixture에서 paused 원장 rename 직후 journal link만 실패시킨다. 재시작과 설정 drift 뒤 같은 Goal만 한 번 재개·정산하고 retire도 한 건인지 확인한다. 상충하는 claim은 계속 거절해야 한다."
+      },
+      {
+        "id": "R2-03",
+        "severity": "minor",
+        "consequence": "spend-risk",
+        "fileLine": "[src/goal-campaign.ts:2185–2192, 3514–3522](file://$HOME/pi/piwf-a9r-parallel/src/goal-campaign.ts#L2185); [src/extension.ts:5294–5300, 5371–5385, 5412–5432](file://$HOME/pi/piwf-a9r-parallel/src/extension.ts#L5294)",
+        "scenario": "KI release 링크 후 intent 게시 전 한 번 중단된다. 원본 cancel은 미적용임을 알리지만 '승계를 마친 뒤 후속자를 취소하라'고 한다. 이 시점에는 취소할 후속자가 없고, CLI continue는 intent 재생 전용 분기가 아니라 다시 Run을 묻고, 승인되면 곧바로 runner를 시작한다.",
+        "impact": "안내대로 승계를 마치는 것만으로는 취소할 기회가 보장되지 않는다. backoff는 중단됐던 shard에만 적용되므로 다른 shard가 먼저 유료 실행될 수 있다. 명시적 취소 거절과 별도의 Run 선택이 필요한 경로라 R2-01과는 구분한다.",
+        "minimalFix": "release만 있는 상태에서 취소를 내구적으로 남겨 후속자 시작을 금지하거나, 실행 없이 승계 게시만 복구하는 명령을 제공하고 그 명령을 안내하라. KI 동의 문구에도 다른 shard가 즉시 시작할 수 있음을 명시하라.",
+        "regressionTest": "release 후 intent 이전에 중단하고 실제 CLI에서 원본 cancel과 안내된 복구 절차를 따른다. 다른 pending shard가 있어도 취소를 완료하기 위해 Run을 선택할 필요가 없고 새 dispatch가 0인지 확인한다."
+      },
+      {
+        "id": "R2-04",
+        "severity": "minor",
+        "consequence": "spend-risk",
+        "fileLine": "[src/store.ts:1111–1119, 1176–1186, 1881–1901](file://$HOME/pi/piwf-a9r-parallel/src/store.ts#L1176); [src/goal-campaign.ts:3635–3648, 3661–3671](file://$HOME/pi/piwf-a9r-parallel/src/goal-campaign.ts#L3635)",
+        "scenario": "KI가 release의 마지막 소유권 검사를 통과한 직후 link 제출 전에 장기 정지한다. 다른 Pi가 만료된 원본 recovery lease를 회수하고, 아직 release가 없으므로 ordinary 후속자를 게시한다. KI가 돌아오면 이전 검사 결과로 release를 link할 수 있다. ordinary 게시는 테이블 journal의 CAS 위치를 바꾸지 않는다.",
+        "impact": "두 복구 경로가 모두 게시될 수 있다. 장기 정지·회수·재개가 필요한 드문 경계이며, 현재 테스트는 마지막 재검사 전에 lease를 회수한다.",
+        "minimalFix": "두 복구가 같은 원본에 대해 단일 내구적 승자 CAS를 사용하고, 승자가 아닌 쪽은 release나 최초 dispatch를 할 수 없게 하라. 소유권 판독을 한 번 더 추가하는 것만으로는 이 경계가 닫히지 않는다.",
+        "regressionTest": "마지막 소유권 검사가 반환된 뒤 파일 게시가 제출되기 전에 이전 소유자를 멈추고 새 소유자로 반대 복구를 커밋한다. 이전 소유자를 재개해도 두 번째 복구 게시·dispatch가 생기지 않는지 양방향으로 확인한다."
+      }
+    ],
+    "notReviewed": [
+      "실제 실측 파일·개별 시행·provider 청구, 실제 Pi 세션의 경합이나 장애 주입",
+      "전체 엔진 변경 범위 밖 전수 감사, 전체 테스트 실패의 기준선 재현, 실제 혼합 버전 배포"
+    ]
+  }
+}

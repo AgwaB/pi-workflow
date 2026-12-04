@@ -279,7 +279,7 @@ test("inline Goal help advertises the request syntax while reserved commands and
   assert.deepEqual(await readdir(cwd), ["src", "test"]);
 });
 
-test("the draft tool saves the draft and asks once: Run, Change something or Cancel", async t => {
+test("the draft tool saves the draft and asks once: Run, Change or Cancel", async t => {
   const cwd = await project(t);
   const { tools, handlers } = surface();
   // A live Pi session, as when the model calls the tool in the TUI.
@@ -296,10 +296,10 @@ test("the draft tool saves the draft and asks once: Run, Change something or Can
   }));
   const consent = dialogs.find(dialog => dialog.title.startsWith("Run this Goal?\n"));
   assert.ok(consent, JSON.stringify(dialogs.map(d => d.title.slice(0, 60))));
-  assert.deepEqual(consent.options, ["Run this Goal", "Change something", "Cancel"]);
-  assert.match(consent.title, /^  fix-csv\n  Make the CSV tests pass\.\n  This time: 고쳐줘$/m);
+  assert.deepEqual(consent.options, ["Run", "Change", "Cancel"]);
+  assert.match(consent.title, /^  fix-csv; Make the CSV tests pass\.\n  This time: 고쳐줘$/m);
   assert.match(consent.title, /^    • You accept that: The parser output looks right$/m);
-  assert.match(consent.title, /^  What it may change\n    • src\/csv\.mjs$/m);
+  assert.match(consent.title, /^  May change\n    • src\/csv\.mjs$/m);
   assert.match(text(cancelled), /^The user cancelled\. Nothing was started\. The draft stays saved in \.pi\/workflows\/fix-csv\.json\.$/);
   const saved = JSON.parse(await readFile(join(cwd, ".pi", "workflows", "fix-csv.json"), "utf8"));
   assert.equal(saved.name, "fix-csv");
@@ -310,7 +310,7 @@ test("the draft tool saves the draft and asks once: Run, Change something or Can
   // "Change something" asks what to change and hands it back to the model; the draft is revised in place.
   const changed = await tool.execute("call", { ...draft, checks: [{ kind: "human", statement: "Looks right to me" }] },
     new AbortController().signal, undefined, tuiContext(cwd, {
-      select: async (title, options) => title.startsWith("Run this Goal?") ? "Change something" : options[0],
+      select: async (title, options) => title.startsWith("Run this Goal?") ? "Change" : options[0],
       input: async title => { assert.equal(title, "What should change?"); return "use npm test instead"; },
     }));
   assert.match(text(changed), /^The user wants changes before running it: "use npm test instead"\. Revise the draft and call workflow_goal_draft again/);
@@ -335,7 +335,7 @@ test("a read-only protected file reaches human consent unchanged and cancellatio
   }));
   const consent = dialogs.find(dialog => dialog.title.startsWith("Run this Goal?\n"));
   assert.ok(consent, text(result));
-  assert.deepEqual(consent.options, ["Run this Goal", "Change something", "Cancel"]);
+  assert.deepEqual(consent.options, ["Run", "Change", "Cancel"]);
   assert.match(consent.title, /sealed\/BUNDLE\.json/);
   assert.match(text(result), /^The user cancelled\. Nothing was started\./);
   assert.equal(await readFile(file, "utf8"), bytes);
@@ -599,9 +599,9 @@ test("with optional approval the draft tool shows the full summary and goes ahea
   const shown = notices.find(n => n.message.startsWith("Starting this Goal\n"));
   assert.ok(shown, JSON.stringify(notices.map(n => n.message.slice(0, 60))));
   assert.equal(shown.level, "info");
-  assert.match(shown.message, /^  fix-csv\n  Make the CSV tests pass\.\n  This time: 고쳐줘$/m);
+  assert.match(shown.message, /^  fix-csv; Make the CSV tests pass\.\n  This time: 고쳐줘$/m);
   assert.match(shown.message, /^    • You accept that: The parser output looks right$/m);
-  assert.match(shown.message, /^  What it may change\n    • src\/csv\.mjs$/m);
+  assert.match(shown.message, /^  May change\n    • src\/csv\.mjs$/m);
   assert.ok(shown.message.endsWith(`\n\n${GOAL_APPROVAL_OPTIONAL_NOTE}`));
   assert.deepEqual((await readdir(join(cwd, ".pi", "workflows"))).filter(name => name.startsWith("workflow_")), [],
     "the cancelled call started nothing after the summary");

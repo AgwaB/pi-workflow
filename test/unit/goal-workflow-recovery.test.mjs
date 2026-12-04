@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, realpath, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -38,7 +39,8 @@ const authoredDefinition = {
 
 /** An interrupted root Goal run as a dead Pi session leaves it. */
 async function interruptedRun({ candidateText = "export const a = 2;\n", achieved = false, receipts = true,
-  candidateFiles, priorRecovery, executionProfile, definitionPatch } = {}) {
+  candidateFiles, priorRecovery, executionProfile, definitionPatch, runId = RUN } = {}) {
+  const RUN = runId;
   const cwd = await realpath(await mkdtemp(join(tmpdir(), "goal-recovery-")));
   roots.push(cwd);
   await mkdir(join(cwd, "src")); await mkdir(join(cwd, "test")); await mkdir(join(cwd, "workflows"));
@@ -93,6 +95,98 @@ async function interruptedRun({ candidateText = "export const a = 2;\n", achieve
 }
 
 const notLive = () => false;
+const unit = new URL('../../.tmp/unit/', import.meta.url).href;
+const offlineRecovery = `
+  import { existsSync } from 'node:fs';
+  import { join } from 'node:path';
+  const [unit, cwd, id, mode] = process.argv.slice(1);
+  const { claimWorkflowGoalRecovery, planWorkflowGoalRecovery } = await import(unit + 'goal-workflow-recovery.js');
+  const { resolveOrdinaryWorkflowGoal } = await import(unit + 'goal-workflow-commands.js');
+  const { readGoalRecoveryWinner } = await import(unit + 'goal-recovery-winner.js');
+  const { setRunLeaseTestHooksForTests } = await import(unit + 'store.js');
+  const { runWorkflowSpec, setDynamicControllerHooksForTests } = await import(unit + 'engine.js');
+  const { installGoalHostSessionIssuer } = await import(unit + 'goal-host-session.js');
+  const { createWorkflowGoalEngineRuntime } = await import(unit + 'goal-workflow-engine-runtime.js');
+  globalThis.fetch = () => { throw new Error('network forbidden'); };
+  const handlers = new Map(), issuer = installGoalHostSessionIssuer({ on(name, fn) { handlers.set(name, fn); } });
+  const manager = { getSessionId: () => 'offline-replay', getSessionFile: () => join(cwd, 'session.jsonl'), getCwd: () => cwd };
+  await handlers.get('session_start')({}, { cwd, sessionManager: manager });
+  const MODEL = 'openai/offline-recovery';
+  const host = { executionFoundation: 'workflow-engine', runtime: createWorkflowGoalEngineRuntime(issuer),
+    currentRuntime: { model: MODEL, thinking: 'high' }, availableModels: [{ provider: 'openai', id: 'offline-recovery', fullId: MODEL, reasoning: true }],
+    confirm: async () => { console.log('offline consent'); return true; } };
+  const { run } = await resolveOrdinaryWorkflowGoal(cwd, id);
+  const claim = await claimWorkflowGoalRecovery(cwd, run.runId);
+  try {
+    const { specPath, task, plan } = await planWorkflowGoalRecovery(cwd, run.runId, () => false);
+    setRunLeaseTestHooksForTests({ async onBeforeLeaseOwnershipCheck({ runId }) {
+      if (mode !== 'cut' || runId === run.runId) return;
+      const winner = await readGoalRecoveryWinner(cwd, run.runId);
+      if (winner?.successorRunId === runId && !existsSync(join(cwd, '.pi', 'workflows', runId, 'run.json'))) process.exit(73);
+    } });
+    setDynamicControllerHooksForTests({ onSchedulerObservation({ phase, runId }) {
+      if (phase === 'pre-schedule') { console.log('offline dispatch ' + runId); throw new Error('offline fixture stops before scheduling'); }
+    } });
+    await runWorkflowSpec(specPath, cwd, { task, goalPolicyHost: host, goalRecovery: plan, launchSignal: claim.signal,
+      runId: claim.reservedRunId, beforeGoalRecoveryPublication: claim.assertCanPublish });
+  } finally { await claim.release(); }
+`;
+const recoverOffline = (cwd, id, mode) => spawnSync(process.execPath, ['--input-type=module', '-e', offlineRecovery, unit, cwd, id, mode], {
+  encoding: 'utf8', env: { ...process.env, PI_CODING_AGENT_DIR: join(cwd, 'offline-agent') }, timeout: 15000,
+});
+
+test('R3-02: crash after durable winner, reject dirty staging, then replay exactly that ID after fresh consent', async () => {
+  const { cwd } = await interruptedRun({ receipts: false });
+  const { readGoalRecoveryWinner, commitGoalRecoveryWinner } = await import(unit + 'goal-recovery-winner.js');
+  const cut = recoverOffline(cwd, RUN, 'cut');
+  assert.equal(cut.status, 73, cut.stdout + cut.stderr);
+  assert.match(cut.stdout, /offline consent/);
+  assert.doesNotMatch(cut.stdout, /offline dispatch/);
+  const winner = await readGoalRecoveryWinner(cwd, RUN);
+  assert.equal(winner.kind, 'ordinary');
+  const { successorRunId } = winner, dir = join(cwd, '.pi', 'workflows', successorRunId), published = join(dir, 'run.json');
+  assert.ok(existsSync(join(dir, 'compiled.json')));
+  assert.equal(existsSync(published), false);
+  // The leases intentionally have a grace period. Age only the dead test child's locks.
+  const old = new Date(Date.now() - 120_000);
+  for (const file of [join(cwd, '.pi', 'workflows', RUN, 'goal-recovery.lock'), join(dir, 'supervisor.lock'),
+    join(cwd, '.pi', 'workflows', 'retention.lock')]) {
+    if (existsSync(file)) await utimes(file, old, old);
+  }
+  await assert.rejects(commitGoalRecoveryWinner(cwd, RUN, { kind: 'campaign', campaignId: 'campaign-offline', stopSeq: 3 }, async () => {}), /already reserved ordinary recovery/);
+  const unexpected = join(dir, 'tasks', 'execution-evidence');
+  await writeFile(unexpected, 'evidence');
+  const dirty = recoverOffline(cwd, RUN, 'retry');
+  assert.match(dirty.stderr, /staging.*execution evidence/);
+  assert.doesNotMatch(dirty.stdout, /offline dispatch/);
+  assert.equal(await readFile(unexpected, 'utf8'), 'evidence');
+  await rm(unexpected);
+  const retry = recoverOffline(cwd, RUN, 'retry');
+  assert.match(retry.stderr, /offline fixture stops before scheduling/, retry.stdout + retry.stderr);
+  assert.deepEqual(retry.stdout.trim().split('\n'), ['offline consent', 'offline dispatch ' + successorRunId]);
+  const bytes = await readFile(published, 'utf8');
+  assert.equal(JSON.parse(bytes).goalRecovery.fromRunId, RUN);
+  assert.deepEqual(await readGoalRecoveryWinner(cwd, RUN), winner);
+  assert.deepEqual((await readdir(join(cwd, '.pi', 'workflows'))).filter(name => name.startsWith('workflow_')).sort(), [RUN, CHILD, successorRunId].sort());
+  const duplicate = recoverOffline(cwd, RUN, 'retry');
+  assert.match(duplicate.stderr, /already recovered as/);
+  assert.equal(duplicate.stdout, '');
+  assert.equal(await readFile(published, 'utf8'), bytes);
+});
+
+test('R3-04: ordinary Goal recovery resolves dotted source IDs by prefix and cannot reinitialize', async () => {
+  const dotted = 'custom-root.v1', { cwd } = await interruptedRun({ runId: dotted, receipts: false });
+  const { readGoalRecoveryWinner } = await import(unit + 'goal-recovery-winner.js');
+  assert.equal(await readGoalRecoveryWinner(cwd, dotted), undefined);
+  const first = recoverOffline(cwd, 'custom-root', 'retry');
+  assert.match(first.stderr, /offline fixture stops before scheduling/, first.stdout + first.stderr);
+  const winner = await readGoalRecoveryWinner(cwd, dotted);
+  assert.deepEqual(first.stdout.trim().split('\n'), ['offline consent', 'offline dispatch ' + winner.successorRunId]);
+  assert.equal((await readGoalRecoveryWinner(cwd, 'custom-root')), undefined);
+  const duplicate = recoverOffline(cwd, 'custom-root', 'retry');
+  assert.match(duplicate.stderr, /already recovered as/);
+  assert.equal(duplicate.stdout, '');
+});
 
 test("recovery plan counts every request of the interrupted family, keeps the latest feedback, and carries the candidate", async () => {
   const { cwd, usesPath } = await interruptedRun();
@@ -168,13 +262,13 @@ test("recovery is refused for a changed definition, an achieved Goal, a live own
 
 test("a run is recovered at most once and concurrent recoveries are refused", async () => {
   const { cwd } = await interruptedRun();
-  const release = await claimWorkflowGoalRecovery(cwd, RUN);
+  const claim = await claimWorkflowGoalRecovery(cwd, RUN);
   await assert.rejects(claimWorkflowGoalRecovery(cwd, RUN), /being recovered by another command/,
     "a second recover in the same process is refused while the first waits for consent");
-  await release();
+  await claim.release();
   const second = await claimWorkflowGoalRecovery(cwd, RUN);
   await completeWorkflowGoalRecovery(cwd, RUN, "workflow_mvzrecov_newrun");
-  await second();
+  await second.release();
   assert.equal(existsSync(join(cwd, ".pi", "workflows", RUN, "goal-recovery.lock")), false, "a released claim leaves no lock");
   assert.equal(await readWorkflowGoalRecoveredBy(cwd, RUN), "workflow_mvzrecov_newrun", "completion survives release");
   await assert.rejects(planWorkflowGoalRecovery(cwd, RUN, notLive), /already recovered as workflow_mvzrecov_newrun/);
@@ -203,6 +297,24 @@ test("recovery accumulates prior requests across a chain and starts clean withou
   const { plan } = await planWorkflowGoalRecovery(bare.cwd, RUN, notLive);
   assert.deepEqual([plan.feedbackGeneration, plan.feedback, plan.seed, plan.seedSkipped], [null, [], null, null]);
   assert.equal(plan.priorRequests, 5, "requests still count without any oracle observation");
+});
+
+test("REV-04: immutable recovery lineage bypasses unrelated journal damage; a possible KI source fails closed", async () => {
+  const priorRecovery = { fromRunId: "workflow_mvzrecov_older0", priorRequests: 3, priorGenerations: 1,
+    feedbackGeneration: 0, seededPaths: [] };
+  const [chained, bare] = [await interruptedRun({ priorRecovery }), await interruptedRun()];
+  for (const { cwd } of [chained, bare]) {
+    const entries = join(cwd, ".pi", "workflow-campaign-journal", `table-${"a".repeat(64)}`, "entries");
+    await mkdir(entries, { recursive: true });
+    await writeFile(join(entries, "00000000.json"), "{ corrupt chain");
+  }
+  const claim = await claimWorkflowGoalRecovery(chained.cwd, RUN);
+  try {
+    assert.equal((await planWorkflowGoalRecovery(chained.cwd, RUN, notLive)).plan.priorRequests, 8);
+    await claim.assertCanPublish();
+  } finally { await claim.release(); }
+  await assert.rejects(claimWorkflowGoalRecovery(bare.cwd, RUN), /campaign journal is damaged/);
+  await assert.rejects(planWorkflowGoalRecovery(bare.cwd, RUN, notLive), /campaign journal is damaged/);
 });
 
 test("only receipts of recorded generations for the consented criteria are used", async () => {

@@ -1,0 +1,106 @@
+{
+  "summary": "BLOCKED — 시험 4회의 표·모델·effort·횟수는 고정됐고, 시작 중 취소와 Docker 정리 미확인 뒤의 다음 shard 차단도 연결됐다. 그러나 승인 해시가 실제 실행에 쓰이는 native plan·oracle 파일까지 묶지는 않는다. 이 무결성 결함을 수정하기 전에는 Run을 누르지 않는 것이 맞다. 새 도구 한도는 의도대로 연결됐지만, 최대 출력과 누적 thinking을 함께 수용하거나 $5–15를 보장하지는 않는다.",
+  "verification": {
+    "status": "읽기 전용 정적 검토 완료",
+    "evidence": [
+      "[Git ref](file://$HOME/pi/piwf-a9r-codetools/.git/refs/heads/master)에서 bad05f1을 확인했다. 제공 diff의 관련 변경을 작업 트리 소스와 대조했다.",
+      "[승인 파일](file://$HOME/pi/piwf-a9r-codetools/docs/approvals/code-smoke-07h-01.json)과 입력 승인 기록의 내용이 일치한다. [작업 표](file://$HOME/goal-code-smoke-01/SHARD-PLAN.json#L95)는 M0→S0→FR→CP 순서, Sonnet 5.5 high, 구조당 1회, 총 solver 130턴·도구 120슬롯·Root 최대 320슬롯이다. 해시는 표시값을 대조했으며 재계산하지 않았다.",
+      "[Docker 실행부](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-code-tools-docker.ts#L360)와 [결과 인코더](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-code-tools-codec.ts#L39)를 따라 90초 명령, stdout 20 KiB/stderr 4 KiB의 독립 prefix와 잘림 표시, 64 KiB 명령 제한을 확인했다. 145 KiB는 모델에 주는 로그 양이 아니라 두 스트림과 JSON 이스케이프를 담는 envelope다.",
+      "[프레임 루프](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-code-tools-frames.ts#L136)는 역할마다 이력을 새로 만들고, M0/FR/CP에는 지정된 선행 답변만 넘긴다. [컴파일러](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-science-request-plan.ts#L441)는 최대 2×64 KiB handoff가 144 KiB 초기 문맥에 들어가는지 검사한다. 정적 경로에서 멀티 구조가 반드시 막히는 결함은 찾지 못했다. [제공 테스트 소스](file://$HOME/pi/piwf-a9r-codetools/test/unit/goal-code-tools-live.test.mjs#L447)의 네 구조 사례는 가짜 lane/Docker와 짧은 handoff를 사용한다.",
+      "[기존 a9r 표](file://$HOME/pi/pi-workflow-analyze/reports/analysis/hard-tasks-20261111/comparison-scaled-20261130/science-a9r/SHARD-PLAN.json#L1)는 v1이다. [v1 파서](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L355)는 새 v2 승인·정산 분기와 분리돼 있다. 이전 07h live v2 증거도 [기존 형식 해시와 JSON 결과 분기](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-code-tools-codec.ts#L39)가 유지되어 기존 [채점 수집기](file://$HOME/pi/piwf-a9r-codetools/tools/release/score-code-tools-07h.mjs#L54)로 읽는 경로가 남는다. 과거 실행을 다시 허용한다는 뜻은 아니다."
+    ]
+  },
+  "blockers": [
+    "S1 — 승인된 digest를 확인한 파일과 Goal/native가 실제로 사용하는 파일이 동일해야 한다. 특히 실제 oracle의 내용을 승인 해시와 대조하기 전에는 유료 시험을 시작하지 말아야 한다."
+  ],
+  "limitations": [
+    "빌드·테스트·launcher·Docker·채점·모델 요청을 실행하지 않았고 파일을 수정하지 않았다. SHA256SUMS와 Git diff를 재생성하지 않았다.",
+    "[부모 기록](file://$HOME/pi/pi-workflow-analyze/.pi/agent/review-inputs/a9r-codetools-mainprep-20261203/parent-tests.txt)은 build, 관련 262/262, launcher 점검 통과를 보고한다. 독립 재실행 결과가 아니다. 구현자 보고서의 전체 스위트 실패 3건도 기준 HEAD에서 비교 재실행되지 않았다.",
+    "인증 파일과 설치된 인증 확장 내부는 읽지 않았다. Root는 SDK 호출 단위다. 동일 호출 안의 물리 재전송 및 중복 청구 가능성은 남지만, aae5740 대비 새로 생긴 전송 허용으로 확인되지는 않았다."
+  ],
+  "details": {
+    "verdict": "BLOCKED",
+    "resolved": [
+      {
+        "id": "S1",
+        "resolved": false,
+        "note": "정확한 표·작업 폴더 및 일회용 Root 권한은 고정한다. 그러나 파일 해시를 검증한 참조와 실행 경로가 분리돼 있다."
+      },
+      {
+        "id": "S2",
+        "resolved": true,
+        "note": "정상 취소 경로에서 starting부터 AbortSignal과 취소 표식을 확인하고, ID 인계 직후 재확인해 늦게 생성된 run도 중단한다. Goal·native 전송 경계에도 취소 검사가 있다. 표 파일을 읽지 못할 때 취소 명령 자체가 실패하는 별도 경로는 남는다."
+      },
+      {
+        "id": "S3",
+        "resolved": true,
+        "note": "Docker 정리 확인에 실패하면 live runner가 테이블 공용 정지 표식을 기록한다. 다음 claim과 새 Goal 동의 전에 이를 검사하므로, 사용량이 모두 알려진 단일 정리 실패에서도 다음 shard의 유료 작업을 열지 않는다."
+      },
+      {
+        "id": "S5",
+        "resolved": false,
+        "note": "관측값이 정산 함수에 도달하면 blocked·orphan·lost-wait·UNKNOWN에 shard 전체 추정액과 확인 소계 중 큰 값을 한 번만 적용한다. 다만 launch 후 ID를 잃거나, 분리되어 paused인 열린 run을 취소하면 관측 또는 정산 자체를 건너뛸 수 있다."
+      }
+    ],
+    "findings": [
+      {
+        "id": "S1",
+        "severity": "major",
+        "consequence": "integrity",
+        "fileLine": "[goal-campaign.ts:421–455](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L421); [goal-workflow-runtime.ts:8569–8582](file://$HOME/pi/piwf-a9r-codetools/src/goal-workflow-runtime.ts#L8569); [goal-execution-code-tools-live.ts:193–200](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-code-tools-live.ts#L193)",
+        "scenario": "launcher 점검 뒤, shard의 native-plan 또는 oracle 참조와 Goal 정의의 실제 사용 경로가 달라진다. 캠페인은 참조된 파일의 승인 해시를 확인하지만 그 경로가 정의의 planPath·offlineTestPath 및 실제 verifier 입력과 같은지는 확인하지 않는다. live runner도 실제 native plan의 구조는 검사하지만 승인된 파일 digest와 비교하지 않는다.",
+        "impact": "승인된 표와 정의 해시가 그대로여도, 달라진 파일로 Goal 검증이 진행될 수 있다. 모델·턴 상한 우회가 확인된 것은 아니지만, 승인받지 않은 검증 입력으로 유료 실행이 진행되고 결과의 출처가 달라질 수 있다.",
+        "minimalFix": "승인된 경로와 digest를 동일한 항목으로 봉인하고, 첫 Goal 요청 전에 실제 native plan·oracle·verifier 입력을 대조한다. native release와 verifier에서는 사용하려는 캡처 바이트가 그 digest인지 다시 확인한다."
+      },
+      {
+        "id": "S5",
+        "severity": "moderate",
+        "consequence": "integrity",
+        "fileLine": "[extension.ts:5242–5248](file://$HOME/pi/piwf-a9r-codetools/src/extension.ts#L5242); [goal-campaign.ts:1520–1539](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L1520); [goal-campaign.ts:1614–1623](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L1614); [goal-campaign.ts:1676–1684](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L1676)",
+        "scenario": "Goal이 run ID를 반환했지만 직후 consent 기록 읽기가 실패하면 start가 ID 없이 예외를 던져 `null`로 정산한다. 별도로 세션 분리로 원장이 paused이고 열린 run이 남은 상태에서 cancel하면, `cancelledOpen`은 running 원장만 대상으로 하므로 재개 단계에서 열린 행을 정산하지 않고 멈출 수 있다.",
+        "impact": "첫 경로는 보수 추정액으로 멈추지만 실제 run과 연결되지 않아 사용량·증거를 다시 대조할 수 없다. 두 번째 경로는 취소된 캠페인에 미정산 행을 남길 수 있다. 두 경우 모두 자동 재전송은 확인되지 않았다.",
+        "minimalFix": "ID를 받은 즉시 원장에 연결하고, 이후 검증 실패는 그 ID를 관측한 뒤 단일 UNKNOWN 함수로 보낸다. 취소된 v2의 열린 행은 원장이 running인지 paused인지와 무관하게 먼저 정산한다."
+      },
+      {
+        "id": "CANCEL-DRIFT",
+        "severity": "moderate",
+        "consequence": "spend-risk",
+        "fileLine": "[extension.ts:5010–5014](file://$HOME/pi/piwf-a9r-codetools/src/extension.ts#L5010); [goal-campaign.ts:1902–1908](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L1902)",
+        "scenario": "실행 중 SHARD-PLAN 또는 참조 파일 하나가 사라지거나 바뀐 뒤 사용자가 캠페인 cancel을 요청한다. 제어 명령은 취소 표식을 쓰기 전에 전체 계획을 다시 여는 데 실패한다.",
+        "impact": "성공으로 잘못 알리는 경로는 아니지만, 취소 신호는 기록되지 않는다. 현재 run이 자체 검사로 해당 변경을 감지하지 못하면 추가 유료 턴을 보낼 수 있다.",
+        "minimalFix": "취소는 캠페인 폴더와 기존 동의 레코드의 정체성만 검증한 뒤 먼저 기록한다. 계획 재검증이나 상태 조회 실패가 취소 기록을 막지 않도록 분리한다."
+      },
+      {
+        "id": "CTX",
+        "severity": "moderate",
+        "consequence": "halt-only",
+        "fileLine": "[goal-execution-code-tools-frames.ts:169–174](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-code-tools-frames.ts#L169); [goal-execution-code-tools-live.ts:68–94](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-code-tools-live.ts#L68); [goal-execution-code-tools-codec.ts:253–260](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-code-tools-codec.ts#L253)",
+        "scenario": "S0에서 30개 결과가 모두 24 KiB면 결과 원문만 737,280 B다. 936,000에서 이를 빼고 16 KiB를 예약하면 명령·thinking·프롬프트·메타데이터에 약 182 KB 미만이 남는다. 멀티 구조는 이력을 역할별로 끊어 여유가 더 크지만, 긴 handoff나 누적 thinking까지 보장하지 않는다.",
+        "impact": "개별 출력과 명령이 모두 적법해도 B30 소진 전에 문맥 검사로 멈출 수 있다. 미리 검사한 문맥은 통과하고 변환된 payload만 초과하면, 그 로컬 거절도 전송 UNKNOWN으로 분류되어 나머지 시험 전체를 멈출 수 있다.",
+        "minimalFix": "최대 결과·긴 handoff·signed thinking을 조합해 실제 converter를 무전송으로 검증한다. 미전송이 입증된 payload 거절은 알려진 문맥 실패로 구분하고, 화면에는 토큰 실측이 아닌 보수 추정치라고 표시한다."
+      },
+      {
+        "id": "COST",
+        "severity": "moderate",
+        "consequence": "spend-risk",
+        "fileLine": "[prepare-goal-codetools.mjs:194–209](file://$HOME/pi/piwf-a9r-codetools/tools/pilot/prepare-goal-codetools.mjs#L194); [goal-campaign.ts:827–837](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L827)",
+        "scenario": "$4.30–5.26 예측은 이전 S0 비용에 턴 수만 비례 적용한다. 네 구조가 모두 슬롯을 쓰고 결과가 매번 24 KiB라면, 역할별 이력을 다시 보내는 횟수를 합산했을 때 결과 텍스트만 약 24.6 MB가 누적 입력된다. 4 B/token·캐시 미적중을 가정하면 결과 재입력만 약 $12.28이다.",
+        "impact": "이는 실제 청구 예측이 아니라 민감도 예시다. 다만 Goal 작업·명령·thinking·출력까지 합치면 장애나 추가 SDK 호출 없이도 $15를 넘을 수 있다. $30 중지선은 진행 중 요청이나 shard를 끊지 않는다.",
+        "minimalFix": "역할별 누적 입력과 캐시 적중률을 나눈 비용 시나리오를 실제 Run 화면에 제시한다. $15를 강제하려면 지금의 다음-shard 중지선과 별개인 전송 전 예산 가드가 필요하다."
+      },
+      {
+        "id": "CONSENT",
+        "severity": "moderate",
+        "consequence": "display-only",
+        "fileLine": "[extension.ts:5041–5051](file://$HOME/pi/piwf-a9r-codetools/src/extension.ts#L5041); [goal-campaign.ts:474–490](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L474); [goal-execution-code-tools-contract.ts:96–108](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-code-tools-contract.ts#L96)",
+        "scenario": "실화면에는 유료 제목과 마지막 중단 문구가 유지되고 pin·sign-in·Goal 모델·다음 shard 중지선 설명이 추가된다. 하지만 미리보기 문서 머리의 승인 해시, Goal effort, $5–15 근거는 실화면 본문에 없고, launch facts 원문 대신 binding digest만 표시한다. 같은 본문에 ‘No retry’와 ‘provider-internal retries are not visible’도 함께 나온다.",
+        "impact": "운영자가 실화면만 보고 승인 해시를 대조할 수 없고, ‘up to’나 ‘No retry’를 실제 청구 상한 또는 물리 무재전송으로 오해할 수 있다. 64 KiB 명령 및 stdout/stderr 분리 한도도 캠페인 본문이 직접 설명하지 않는다.",
+        "minimalFix": "미리보기와 실화면에 같은 본문 빌더를 쓰고 승인 해시, Goal 모델과 effort, 스트림·명령 한도를 표시한다. ‘캠페인/하네스 재시도 없음’, ‘전송 내부 재시도는 미계수’, ‘비용은 시나리오 추정’을 분리한다."
+      }
+    ],
+    "notReviewed": [
+      "실제 Sonnet high의 완료율·signed thinking 왕복·캐시율·청구액, 실제 TUI 렌더링 및 새 답안 채점",
+      "기존 a9r 원장 전체 재개·재채점, 과거 오프라인 fixture 증거의 재검증"
+    ]
+  }
+}

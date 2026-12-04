@@ -403,6 +403,9 @@ export async function openGoalAuthenticatedLocalSession(client: GoalAuthenticate
         if (closed || !stream || !frames) throw new Error("Goal authenticated session closed");
         const max = Buffer.byteLength(JSON.stringify(payload));
         const request = encode(client, operationId, fingerprint, nonce, "request", payload, max);
+        // Neither queueing nor encoding grants authority to send.
+        signal?.throwIfAborted();
+        exchangeSignal?.throwIfAborted();
         stream.write(request);
         requestSent = true;
         const identity = { version: 1 as const, attemptKey: client.attemptKey, channelId: client.channelId, operationId, fingerprint, nonce };
@@ -410,7 +413,8 @@ export async function openGoalAuthenticatedLocalSession(client: GoalAuthenticate
         stream.write(encode(client, operationId, fingerprint, nonce, "ack", { resultDigest: result.digest }, 4096));
         const settled = parse(await active(frames, exchangeSignal ?? signal ?? new AbortController().signal), GOAL_AUTHENTICATED_RESPONSE_LIMIT, { ...identity, phase: "settled" });
         if (settled.payload.status === "acknowledged") return result.payload;
-        if (settled.payload.status === "blocked" || settled.payload.status === "unknown") return settled.payload;
+        if (settled.payload.status === "blocked" || settled.payload.status === "unknown" ||
+            settled.payload.status === "denied") return settled.payload;
         throw new Error("Goal authenticated operation settlement rejected");
       });
       chain = task.then(() => undefined, error => {

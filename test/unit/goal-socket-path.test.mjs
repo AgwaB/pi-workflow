@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,7 +32,7 @@ test("Goal socket directories fall back to /tmp only when TMPDIR is too long for
   for (const [prefix, socket] of [["pi-goal-requests-", "requests.sock"], ["pi-goal-candidate-rpc-", "tools.sock"]]) {
     const relative = join("rpc", socket);
     process.env.TMPDIR = owned;
-    assert.equal(goalSocketTemporaryParent(prefix, relative), owned, "a short TMPDIR is used as is");
+    assert.equal(goalSocketTemporaryParent(prefix, relative), await realpath(owned), "a short TMPDIR keeps its physical parent");
     process.env.TMPDIR = long;
     assert.equal(tmpdir(), long);
     // The previous location really cannot listen.
@@ -46,7 +46,7 @@ test("Goal socket directories fall back to /tmp only when TMPDIR is too long for
     });
     assert.equal(naiveEndpoint, false, "the previous location cannot hold a Goal endpoint at its full path");
     const parent = goalSocketTemporaryParent(prefix, relative);
-    assert.equal(parent, "/tmp");
+    assert.equal(parent, await realpath("/tmp"));
     const directory = await mkdtemp(join(parent, prefix));
     created.push(directory);
     await mkdir(join(directory, "rpc"));

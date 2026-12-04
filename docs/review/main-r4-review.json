@@ -1,0 +1,68 @@
+{
+  "summary": "BLOCKED — S5 잔여·CANCEL-DRIFT·CONSENT는 해소됐다. S1은 직접 입력의 경로와 해시를 봉인하지만, 본실측 verifier가 승인되지 않은 작업 폴더의 Python 모듈을 불러올 수 있어 남아 있다. 18회 생성 경로에서 승인 밖 모델·표 실행이나 qualification 문서 없는 캠페인 시작 경로는 발견하지 못했다.",
+  "verification": {
+    "status": "읽기 전용 정적 검토 완료",
+    "evidence": [
+      "[Git ref](file://$HOME/pi/piwf-a9r-codetools/.git/refs/heads/master)에서 61ee86e를 확인하고 제공 diff의 관련 변경을 작업 트리 소스와 대조했다.",
+      "[생성기](file://$HOME/pi/piwf-a9r-codetools/tools/pilot/prepare-goal-codetools.mjs#L97)는 고정 workspace에서 Opus·Sonnet·Haiku 5.5 high × S0·M0 × 3을 시드 70701로 생성한다. [실행 승인 검사](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L1900)는 정확한 workspace·표·shard 목록·승인 파일 바이트를 다시 대조한다. 현재 [승인 기록](file://$HOME/pi/piwf-a9r-codetools/docs/approvals/code-main-07h-01.json)은 실행 불가 pending이고, [모델별 pin](file://$HOME/pi/piwf-a9r-codetools/src/goal-code-tools-qualification-pins.ts#L10)은 Sonnet만 등록돼 있다.",
+      "[캠페인 admission](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L428)은 모델별 경로·pin SHA·사본의 실제 SHA를 검사한다. [문서 검증기](file://$HOME/pi/piwf-a9r-codetools/src/goal-execution-code-tools-contract.ts#L117)는 문서 안의 모델과 세 턴의 sign-in provenance도 확인한다. 사본 누락, SHA 불일치, 다른 모델 문서 재사용은 거절된다. 부모용 유료 qualification probe는 별도 경로이며 캠페인 실행 권한을 부여하지 않는다.",
+      "[Haiku 비용 시나리오](file://$HOME/pi/piwf-a9r-codetools/tools/pilot/code-main-07h-cost.mjs#L3)는 턴별 합산 입력이 100,000을 초과한 관측치를 상위 tier로 재가격하고, 최악 시나리오는 상위 tier 입력·출력 단가를 사용한다. [런타임 정산](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L3097)도 호스트 카탈로그에 tier가 있으면 동일한 초과 조건을 쓴다. 실제 sign-in 레지스트리가 반환하는 단가는 확인하지 않았다."
+    ]
+  },
+  "blockers": [
+    "S1 — 본실측 Run 전에 verifier의 Python import 경로를 격리하고, 봉인되지 않은 작업 폴더 파일이 oracle 판정에 개입하지 못하게 해야 한다."
+  ],
+  "limitations": [
+    "파일을 수정하거나 명령·빌드·테스트·Docker·네트워크 요청을 실행하지 않았다. 인증 파일은 읽지 않았다. SHA256SUMS의 해시와 Git diff는 재계산하지 않았다.",
+    "[부모 기록](file://$HOME/pi/pi-workflow-analyze/.pi/agent/review-inputs/a9r-codetools-main-r4-20261203/parent-tests.txt)은 build 성공과 관련 테스트 277/277을 보고한다. 독립 재실행 결과는 아니다."
+  ],
+  "details": {
+    "verdict": "BLOCKED",
+    "resolved": [
+      {
+        "id": "S1",
+        "resolved": false,
+        "note": "native plan·oracle·명시된 보조 입력의 경로와 SHA는 승인에 묶이고 Goal 시작 전, native 캡처, verifier 복사본에서 다시 확인된다. 다만 verifier가 실제로 불러오는 모듈까지는 봉인되지 않는다."
+      },
+      {
+        "id": "S5",
+        "resolved": true,
+        "note": "반환된 Goal ID를 후속 동의 검사 전에 원장에 붙인다. 검사 실패는 같은 ID를 취소·관측해 UNKNOWN으로 한 번 정산하고, 취소된 열린 행은 원장이 paused여도 우선 정산한다."
+      },
+      {
+        "id": "CANCEL-DRIFT",
+        "resolved": true,
+        "note": "디렉터리와 기존 동의 레코드의 정체성을 확인한 뒤 표·원장 재조회보다 먼저 durable 취소 표식을 기록한다. 표나 원장이 유실되면 분리된 행의 정산에는 복구가 필요하지만 취소 기록 자체는 남는다."
+      },
+      {
+        "id": "CONSENT",
+        "resolved": true,
+        "note": "미리보기와 실화면이 같은 본문 빌더를 사용한다. 승인 SHA, Goal Opus 5.5 medium, 65,536 B 명령·20/4 KiB 독립 prefix, 비용 시나리오, 캠페인·하네스 무재시도와 전송 내부 재시도 미계수를 구분한다. $60은 진행 중 요청의 결제 상한이 아니라 다음 shard 시작을 막는 정산선이다."
+      }
+    ],
+    "findings": [
+      {
+        "id": "S1",
+        "severity": "major",
+        "consequence": "integrity",
+        "fileLine": "[prepare-goal-codetools.mjs:156–180](file://$HOME/pi/piwf-a9r-codetools/tools/pilot/prepare-goal-codetools.mjs#L156); [goal-command-verifier.ts:286,383–405](file://$HOME/pi/piwf-a9r-codetools/src/goal-command-verifier.ts#L383)",
+        "scenario": "본실측 oracle은 표준 라이브러리를 import하지만 일반 Python 스크립트 모드로 실행된다. verifier는 허용된 입력만 스테이징하지 않고 작업 트리를 통째로 복사하므로, 승인에 포함되지 않은 동일 이름의 로컬 모듈이 복사본에 있으면 Python이 이를 먼저 선택할 수 있다.",
+        "impact": "봉인된 파일이 모두 일치해도 검증에 다른 코드가 관여해 종료 코드와 shard 판정이 달라질 수 있다. 모델·요청 상한 우회는 확인되지 않았다.",
+        "minimalFix": "본실측 oracle을 `-I -S` 격리 모드로 실행하고 생성기와 두 argv 검사를 함께 갱신한다. 승인된 캡처와 참조 파일만 verifier에 스테이징하고, 비핀 파일이 판정에 영향을 주지 않는 회귀 테스트를 추가한다."
+      },
+      {
+        "id": "R4-SCORE-UNKNOWN",
+        "severity": "moderate",
+        "consequence": "integrity",
+        "fileLine": "[goal-campaign.ts:1698–1716](file://$HOME/pi/piwf-a9r-codetools/src/goal-campaign.ts#L1698); [score-code-tools-07h.mjs:100–105](file://$HOME/pi/piwf-a9r-codetools/tools/release/score-code-tools-07h.mjs#L100)",
+        "scenario": "r4는 시작 후 동의 검증에 실패한 행에도 Goal ID를 보존하고 UNKNOWN으로 정산한다. 해당 ID에 완결된 solver 증거가 있다면, 본실측용 캠페인 채점기는 원장 상태를 출력에만 붙이고 실제 채점을 호출한다.",
+        "impact": "본실측 문서상 미채점이어야 할 UNKNOWN 행에 점수가 생성될 수 있다. 추가 모델 호출은 없다.",
+        "minimalFix": "캠페인 채점에서 승인된 최종 상태만 채점하고, UNKNOWN·취소·미완료는 solver 증거가 있어도 미채점으로 기록한다."
+      }
+    ],
+    "notReviewed": [
+      "실 qualification 호출, 실제 생성 표의 launcher --check, TUI 렌더링, 18회 실행 및 실청구·실채점.",
+      "r3에서 재검토 대상으로 지정하지 않은 기존 이슈와 과거 표의 재개·재채점."
+    ]
+  }
+}
