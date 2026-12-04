@@ -1,6 +1,6 @@
 // Offline, DATA-only handoff to a separately qualified 07h bridge. No Docker, subprocess, network,
 // legacy-run mutation, extractor/scorer implementation or model code execution in this module.
-import { goalPaidToolSha256, verifyGoalPaidToolEvidence, type GoalPaidToolBlob, type GoalPaidToolEvent,
+import { goalPaidToolMaxTurns, goalPaidToolSha256, verifyGoalPaidToolEvidence, type GoalPaidToolBlob, type GoalPaidToolEvent,
   type GoalPaidToolOutcome, type GoalPaidToolPosition, type GoalPaidToolScope, type GoalPaidToolUsage } from './goal-paid-tool-evidence.js';
 
 export const GOAL_CODE_TOOLS_07H_REFERENCE = Object.freeze({
@@ -62,7 +62,7 @@ export function collectGoalCodeToolsAnswer(pointer: GoalCodeToolsEvidencePointer
     const { seal, events, readBlob } = checked;
     if (seal.outcome.kind !== 'complete') return pointer.final === null ? { status: 'unscored', outcome: seal.outcome.kind } : MISMATCH;
     if (!pointer.final || !seal.final || !samePosition(pointer.final, seal.final) || !sameBlob(pointer.final.text, seal.final.text)
-      || !Array.isArray(pointer.receipts) || pointer.receipts.length > 34 || !Array.isArray(pointer.cleanup) || pointer.cleanup.length > 4) return MISMATCH;
+      || !Array.isArray(pointer.receipts) || pointer.receipts.length > goalPaidToolMaxTurns(pointer.scope) || !Array.isArray(pointer.cleanup) || pointer.cleanup.length > 4) return MISMATCH;
     const texts = new Map<string, GoalPaidToolBlob>();
     const history: { callId: string; assistant: GoalPaidToolBlob; result: GoalPaidToolBlob }[] = [];
     let inFrame = -1, receiptAt = 0, cleanupAt = 0, tools = 0;

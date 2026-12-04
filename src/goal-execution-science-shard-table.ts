@@ -7,8 +7,8 @@
 import { createHash } from 'node:crypto';
 import { SCIENCE_MINIMUM_ALLOCATION, SCIENCE_STRUCTURES, type ScienceRoleAllocation, type ScienceShardBinding,
   type ScienceStructure, compileScienceCodeToolsPlanV2, isScienceCodeToolsApproval, isScienceCodeToolsProfile,
-  isScienceCodeToolsProtocol, isScienceCodeToolsStructure, isScienceCodeToolsTask, SCIENCE_CODE_TOOLS_REQUEST_CEILING,
-  SCIENCE_CODE_TOOLS_SLOTS, SCIENCE_CODE_TOOLS_DOCKER_CONTRACT, scienceCodeToolsContextFits, scienceCodeToolsRoles,
+  isScienceCodeToolsProtocol, isScienceCodeToolsStructure, isScienceCodeToolsTask, scienceCodeToolsRequestCeiling,
+  scienceCodeToolsSlots, SCIENCE_CODE_TOOLS_DOCKER_CONTRACT, scienceCodeToolsContextFits, scienceCodeToolsRoles,
   type ScienceBudget, type ScienceCodeToolsPlan, type ScienceCodeToolsProtocol, type ScienceCodeToolsTask,
   type ScienceFrozenSource, type ScienceRefusal } from './goal-execution-science-request-plan.js';
 
@@ -237,13 +237,13 @@ export function compileScienceCodeToolsShardTableV2(input: ScienceCodeToolsShard
   const requestsPerTrial: Partial<Record<ScienceStructure, number>> = {};
   let perCellGroupTurns = 0, perCellGroupRoles = 0, maxRunRequests = 0;
   for (const s of structures) {
-    const roles = scienceCodeToolsRoles(s);
+    const roles = scienceCodeToolsRoles(s, limits);
     if (roles.some(role => !scienceCodeToolsContextFits(limits, role.toolSlots))) return refuse('context-too-large', 'one role exceeds the sealed context allowance');
     const toolSlots = roles.reduce((sum, role) => sum + role.toolSlots, 0), maxModelTurns = toolSlots + roles.length;
-    if (toolSlots !== SCIENCE_CODE_TOOLS_SLOTS) return refuse('allocation', 'invalid B30 role allocation');
+    if (toolSlots !== scienceCodeToolsSlots(limits)) return refuse('allocation', 'invalid code-tools role allocation');
     const required = maxModelTurns + orchestrationReserve;
     if (!isCount(required)) return refuse('overflow', 'per-run request arithmetic overflow');
-    if (required > Math.min(perRunRequestCeiling, SCIENCE_CODE_TOOLS_REQUEST_CEILING))
+    if (required > Math.min(perRunRequestCeiling, scienceCodeToolsRequestCeiling(limits)))
       return refuse('run-ceiling', 'a shard exceeds the request ceiling including orchestration reserve; no clamp');
     maxRunRequests = Math.max(maxRunRequests, required);
     countsPerTrial[s] = { roleFrames: roles.length, toolSlots, maxModelTurns };
@@ -252,7 +252,7 @@ export function compileScienceCodeToolsShardTableV2(input: ScienceCodeToolsShard
   }
   const groups = profiles.length * tasks.length, cells = groups * structures.length, trials = cells * repetitions;
   const paidRequests = groups * perCellGroupTurns * repetitions, roleFrames = groups * perCellGroupRoles * repetitions;
-  const toolSlots = trials * SCIENCE_CODE_TOOLS_SLOTS;
+  const toolSlots = trials * scienceCodeToolsSlots(limits);
   if (![groups, cells, trials, paidRequests, roleFrames, toolSlots].every(n => isCount(n, 1))) return refuse('overflow', 'whole-table count arithmetic overflow');
   if (trials > MAX_CODE_TOOLS_SHARDS) return refuse('table-too-large', 'too many materialized shards; no partial table');
   const shards: ScienceCodeToolsShard[] = [], next = rng(seed), width = String(trials).length;

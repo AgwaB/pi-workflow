@@ -1,0 +1,6 @@
+{
+ "schema": "code-tools-campaign-approval-pending-v1",
+ "tableId": "code-main-07h-b100-01",
+ "status": "pending",
+ "note": "Not executable. Install the exact owner-approved record only after review of the B100 table, costs, time and stop line."
+}

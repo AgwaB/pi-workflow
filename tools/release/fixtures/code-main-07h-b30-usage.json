@@ -1,0 +1,473 @@
+{
+ "source": "code-main-07h-01 main-runs.json and ledger.json; usage sums from exactly one goal-code-tools attempt/evidence model-end event stream per settled row. Only numeric usage and non-sensitive grouping labels; no packet, prompts, commands, responses or run identifiers.",
+ "runs": [
+  {
+   "index": 1,
+   "model": "claude-sonnet-5-5",
+   "structure": "M0",
+   "repetition": 1,
+   "minutes": 24.3,
+   "goalMicros": 624117,
+   "roles": [
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 6912,
+     "cacheRead": 134615,
+     "cacheWrite": 70479,
+     "firstTurnCacheRead": 0
+    },
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 6808,
+     "cacheRead": 157452,
+     "cacheWrite": 84473,
+     "firstTurnCacheRead": 0
+    },
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 3673,
+     "cacheRead": 82395,
+     "cacheWrite": 38763,
+     "firstTurnCacheRead": 0
+    }
+   ]
+  },
+  {
+   "index": 2,
+   "model": "claude-haiku-5-5",
+   "structure": "S0",
+   "repetition": 1,
+   "minutes": 27.2,
+   "goalMicros": 341715,
+   "roles": [
+    {
+     "turns": 31,
+     "input": 66,
+     "output": 46078,
+     "cacheRead": 1040171,
+     "cacheWrite": 123603,
+     "firstTurnCacheRead": 0
+    }
+   ]
+  },
+  {
+   "index": 3,
+   "model": "claude-opus-5-5",
+   "structure": "M0",
+   "repetition": 1,
+   "minutes": 26.5,
+   "goalMicros": 813135,
+   "roles": [
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 11050,
+     "cacheRead": 93472,
+     "cacheWrite": 46632,
+     "firstTurnCacheRead": 0
+    },
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 9315,
+     "cacheRead": 151657,
+     "cacheWrite": 72879,
+     "firstTurnCacheRead": 0
+    },
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 12785,
+     "cacheRead": 103664,
+     "cacheWrite": 40739,
+     "firstTurnCacheRead": 0
+    }
+   ]
+  },
+  {
+   "index": 4,
+   "model": "claude-opus-5-5",
+   "structure": "S0",
+   "repetition": 1,
+   "minutes": 23.6,
+   "goalMicros": 793575,
+   "roles": [
+    {
+     "turns": 31,
+     "input": 66,
+     "output": 29124,
+     "cacheRead": 1162587,
+     "cacheWrite": 149444,
+     "firstTurnCacheRead": 0
+    }
+   ]
+  },
+  {
+   "index": 5,
+   "model": "claude-sonnet-5-5",
+   "structure": "S0",
+   "repetition": 1,
+   "minutes": 24.1,
+   "goalMicros": 773214,
+   "roles": [
+    {
+     "turns": 31,
+     "input": 66,
+     "output": 34455,
+     "cacheRead": 2034699,
+     "cacheWrite": 293589,
+     "firstTurnCacheRead": 0
+    }
+   ]
+  },
+  {
+   "index": 6,
+   "model": "claude-haiku-5-5",
+   "structure": "M0",
+   "repetition": 1,
+   "minutes": 34.7,
+   "goalMicros": 332893,
+   "roles": [
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 5529,
+     "cacheRead": 86137,
+     "cacheWrite": 32073,
+     "firstTurnCacheRead": 0
+    },
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 10848,
+     "cacheRead": 70752,
+     "cacheWrite": 39002,
+     "firstTurnCacheRead": 0
+    },
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 7152,
+     "cacheRead": 72251,
+     "cacheWrite": 29650,
+     "firstTurnCacheRead": 0
+    }
+   ]
+  },
+  {
+   "index": 7,
+   "model": "claude-haiku-5-5",
+   "structure": "M0",
+   "repetition": 2,
+   "minutes": 24.4,
+   "goalMicros": 348325,
+   "roles": [
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 6386,
+     "cacheRead": 72079,
+     "cacheWrite": 45625,
+     "firstTurnCacheRead": 0
+    },
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 11220,
+     "cacheRead": 161809,
+     "cacheWrite": 76411,
+     "firstTurnCacheRead": 0
+    },
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 4436,
+     "cacheRead": 102038,
+     "cacheWrite": 42871,
+     "firstTurnCacheRead": 0
+    }
+   ]
+  },
+  {
+   "index": 8,
+   "model": "claude-sonnet-5-5",
+   "structure": "S0",
+   "repetition": 2,
+   "minutes": 12.1,
+   "goalMicros": 350978,
+   "roles": [
+    {
+     "turns": 5,
+     "input": 14,
+     "output": 1235,
+     "cacheRead": 13271,
+     "cacheWrite": 14402,
+     "firstTurnCacheRead": 0
+    }
+   ]
+  },
+  {
+   "index": 9,
+   "model": "claude-opus-5-5",
+   "structure": "S0",
+   "repetition": 2,
+   "minutes": 21.1,
+   "goalMicros": 545162,
+   "roles": [
+    {
+     "turns": 30,
+     "input": 62,
+     "output": 24522,
+     "cacheRead": 1063824,
+     "cacheWrite": 71929,
+     "firstTurnCacheRead": 0
+    }
+   ]
+  },
+  {
+   "index": 10,
+   "model": "claude-opus-5-5",
+   "structure": "M0",
+   "repetition": 2,
+   "minutes": 22.3,
+   "goalMicros": 670201,
+   "roles": [
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 6278,
+     "cacheRead": 80242,
+     "cacheWrite": 52347,
+     "firstTurnCacheRead": 0
+    },
+    {
+     "turns": 4,
+     "input": 12,
+     "output": 1117,
+     "cacheRead": 8047,
+     "cacheWrite": 12732,
+     "firstTurnCacheRead": 0
+    },
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 7585,
+     "cacheRead": 122736,
+     "cacheWrite": 49991,
+     "firstTurnCacheRead": 0
+    }
+   ]
+  },
+  {
+   "index": 11,
+   "model": "claude-sonnet-5-5",
+   "structure": "M0",
+   "repetition": 2,
+   "minutes": 25.9,
+   "goalMicros": 617554,
+   "roles": [
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 5113,
+     "cacheRead": 123027,
+     "cacheWrite": 50499,
+     "firstTurnCacheRead": 0
+    },
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 10827,
+     "cacheRead": 155005,
+     "cacheWrite": 91949,
+     "firstTurnCacheRead": 0
+    },
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 3889,
+     "cacheRead": 85079,
+     "cacheWrite": 48212,
+     "firstTurnCacheRead": 0
+    }
+   ]
+  },
+  {
+   "index": 12,
+   "model": "claude-haiku-5-5",
+   "structure": "S0",
+   "repetition": 2,
+   "minutes": 28.4,
+   "goalMicros": 340498,
+   "roles": [
+    {
+     "turns": 31,
+     "input": 66,
+     "output": 24104,
+     "cacheRead": 1026471,
+     "cacheWrite": 139832,
+     "firstTurnCacheRead": 0
+    }
+   ]
+  },
+  {
+   "index": 13,
+   "model": "claude-haiku-5-5",
+   "structure": "M0",
+   "repetition": 3,
+   "minutes": 30.0,
+   "goalMicros": 339151,
+   "roles": [
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 12834,
+     "cacheRead": 73239,
+     "cacheWrite": 33306,
+     "firstTurnCacheRead": 0
+    },
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 4241,
+     "cacheRead": 61077,
+     "cacheWrite": 28398,
+     "firstTurnCacheRead": 0
+    },
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 7833,
+     "cacheRead": 92373,
+     "cacheWrite": 40470,
+     "firstTurnCacheRead": 0
+    }
+   ]
+  },
+  {
+   "index": 14,
+   "model": "claude-sonnet-5-5",
+   "structure": "S0",
+   "repetition": 3,
+   "minutes": 20.7,
+   "goalMicros": 529031,
+   "roles": [
+    {
+     "turns": 30,
+     "input": 62,
+     "output": 27739,
+     "cacheRead": 1925956,
+     "cacheWrite": 131208,
+     "firstTurnCacheRead": 0
+    }
+   ]
+  },
+  {
+   "index": 15,
+   "model": "claude-opus-5-5",
+   "structure": "M0",
+   "repetition": 3,
+   "minutes": 25.2,
+   "goalMicros": 718348,
+   "roles": [
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 14908,
+     "cacheRead": 101180,
+     "cacheWrite": 45235,
+     "firstTurnCacheRead": 0
+    },
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 4608,
+     "cacheRead": 64046,
+     "cacheWrite": 34251,
+     "firstTurnCacheRead": 0
+    },
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 5490,
+     "cacheRead": 115100,
+     "cacheWrite": 49334,
+     "firstTurnCacheRead": 0
+    }
+   ]
+  },
+  {
+   "index": 16,
+   "model": "claude-opus-5-5",
+   "structure": "S0",
+   "repetition": 3,
+   "minutes": 23.0,
+   "goalMicros": 769730,
+   "roles": [
+    {
+     "turns": 31,
+     "input": 66,
+     "output": 20686,
+     "cacheRead": 986120,
+     "cacheWrite": 146387,
+     "firstTurnCacheRead": 0
+    }
+   ]
+  },
+  {
+   "index": 17,
+   "model": "claude-haiku-5-5",
+   "structure": "S0",
+   "repetition": 3,
+   "minutes": 22.2,
+   "goalMicros": 351865,
+   "roles": [
+    {
+     "turns": 31,
+     "input": 66,
+     "output": 35174,
+     "cacheRead": 1114982,
+     "cacheWrite": 156850,
+     "firstTurnCacheRead": 0
+    }
+   ]
+  },
+  {
+   "index": 18,
+   "model": "claude-sonnet-5-5",
+   "structure": "M0",
+   "repetition": 3,
+   "minutes": 31.0,
+   "goalMicros": 581800,
+   "roles": [
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 10551,
+     "cacheRead": 191619,
+     "cacheWrite": 77044,
+     "firstTurnCacheRead": 0
+    },
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 5724,
+     "cacheRead": 127018,
+     "cacheWrite": 58068,
+     "firstTurnCacheRead": 0
+    },
+    {
+     "turns": 11,
+     "input": 26,
+     "output": 8435,
+     "cacheRead": 77385,
+     "cacheWrite": 33444,
+     "firstTurnCacheRead": 0
+    }
+   ]
+  }
+ ]
+}

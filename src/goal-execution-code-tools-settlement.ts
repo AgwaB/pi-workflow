@@ -3,7 +3,7 @@ import { chmodSync, linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, 
 import { dirname, join } from 'node:path';
 import { goalJson } from './goal-json.js';
 import { syncFileAndDirectory } from './store.js';
-import { goalPaidToolBlob, goalPaidToolRequestId, goalPaidToolSha256, type GoalPaidToolBlob, type GoalPaidToolEvent,
+import { goalPaidToolBlob, goalPaidToolMaxTurns, goalPaidToolRequestId, goalPaidToolSha256, type GoalPaidToolBlob, type GoalPaidToolEvent,
   type GoalPaidToolPosition, type GoalPaidToolScope, type GoalPaidToolUsage } from './goal-paid-tool-evidence.js';
 import type { GoalCodeToolsEvidencePointer, GoalCodeToolsLedgerReceipt } from './goal-code-tools-scoring.js';
 import type { createGoalRequestBudget } from './workflow-goal-workspace-tools.js';
@@ -119,7 +119,7 @@ export function readOfflineCodeToolsPointer(attemptPath: string, scope: GoalPaid
     const a = read<{ schema: string; scopeSha256: string; sealSha256: string | null; final: Final; cleanup: Cleanup[]; receipts: number }>('attempt.json');
     if (a.schema !== 'goal-code-tools-offline-settlement-v1' || a.scopeSha256 !== fingerprint(scope)
       || read<{ scopeSha256: string }>('scope.json').scopeSha256 !== a.scopeSha256 || !a.sealSha256
-      || !/^[a-f0-9]{64}$/.test(a.sealSha256) || !Number.isInteger(a.receipts) || a.receipts < 0 || a.receipts > 34) return null;
+      || !/^[a-f0-9]{64}$/.test(a.sealSha256) || !Number.isInteger(a.receipts) || a.receipts < 0 || a.receipts > goalPaidToolMaxTurns(scope)) return null;
     const receipts: GoalCodeToolsLedgerReceipt[] = [];
     // Non-complete outcomes are never scored; unresolved Root holds are retained for reconciliation.
     if (a.final) for (let i = 1; i <= a.receipts; i++) {

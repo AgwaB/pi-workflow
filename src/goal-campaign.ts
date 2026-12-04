@@ -55,7 +55,8 @@ import { parseCodeToolsManifest, qualifyCodeToolsDefinition, qualifyCodeToolsNat
 import { goalHash, goalWorkflowInput } from "./goal-json.js";
 import { CODE_TOOLS_QUALIFICATION_PINS, isCodeToolsAnthropicModel } from './goal-code-tools-qualification-pins.js';
 import { parseGoalCampaignNativePlan } from "./goal-execution-native-options.js";
-import type { ScienceCodeToolsProtocol, ScienceStructure } from "./goal-execution-science-request-plan.js";
+import { SCIENCE_CODE_TOOLS_WATCHDOG_GRACE_MS, SCIENCE_CODE_TOOLS_B100_STOP_LINE_USD, scienceCodeToolsRequestCeiling,
+	type ScienceCodeToolsProtocol, type ScienceStructure } from "./goal-execution-science-request-plan.js";
 
 export const GOAL_CAMPAIGN_TITLE = "Run this campaign?";
 export const GOAL_CAMPAIGN_STOP_LINE_TITLE = "Stop line";
@@ -462,7 +463,7 @@ export async function readGoalCampaignCodeToolsScoringPlan(planPath: string): Pr
 
 async function readGoalCampaignCodeToolsPlan(path: string, root: string, raw: Record<string, unknown>, historicalScoring = false): Promise<GoalCampaignPlan> {
 	const table = raw.table;
-	if (!verifyScienceCodeToolsShardTableV2(table) || raw.tableSha256 !== table.tableSha256 || table.perRunRequestCeiling > 80
+	if (!verifyScienceCodeToolsShardTableV2(table) || raw.tableSha256 !== table.tableSha256 || table.perRunRequestCeiling > scienceCodeToolsRequestCeiling(table.limits)
 		|| !Array.isArray(raw.shards) || raw.shards.length !== table.shards.length || (raw.parameters !== undefined &&
 			(!isRecord(raw.parameters) || raw.parameters.perRunRequestCeiling !== table.perRunRequestCeiling || (raw.parameters.campaignConcurrency ?? 1) !== 1)))
 		return refuse("code-tools table digest, count or ceilings differ");
@@ -591,6 +592,7 @@ function formatGoalCampaignCodeToolsConsent(plan: GoalCampaignPlan, bindingSha25
 		if (seen.has(key)) continue;
 		seen.add(key);
 		lines.push("", `${s.taskId} / ${s.structure} / ${s.provider}/${s.model} (${s.effort}), deadline ${c.jobTimeoutMs} ms.`,
+			...(v2.limits.toolBudget === 100 ? [`Campaign watchdog: ${c.jobTimeoutMs + SCIENCE_CODE_TOOLS_WATCHDOG_GRACE_MS} ms per shard (includes Goal work and cleanup margin). Neither deadline guarantees all turns can run.`] : []),
 			...codeToolsConsentLines({ ...v2, structure: s.structure as ScienceStructure }, c.host));
 	}
 	lines.push("", live ? `Binding ${bindingSha256.slice(0, 12)}; serial. No campaign/harness retry or restart. An UNKNOWN or unconfirmed cleanup stops the campaign.\nTransport-internal retries are not counted in the SDK stream-call ceiling.`
@@ -644,6 +646,8 @@ export function goalCampaignBinding(plan: GoalCampaignPlan, terms: GoalCampaignT
 		refuse("code-tools campaigns forbid retry, UNKNOWN continuation and partitions");
 	if (plan.codeTools && plan.tableId === 'code-main-07h-01' && terms.stopLineMicros > 60_000_000)
 		refuse('the owner-approved main stop line cannot exceed $60');
+	if (plan.codeTools && plan.tableId === 'code-main-07h-b100-01' && terms.stopLineMicros > SCIENCE_CODE_TOOLS_B100_STOP_LINE_USD * 1e6)
+		refuse(`the B100 main stop line cannot exceed $${SCIENCE_CODE_TOOLS_B100_STOP_LINE_USD}`);
 	const binding: GoalCampaignBinding = { schema: "goal-campaign-binding-v1", tableSha256: plan.tableSha256, shardListSha256: plan.shardListSha256,
 		runs: plan.runs, perRunCeiling: terms.perRunCeiling, stopLineMicros: terms.stopLineMicros, pin: terms.pin,
 		launchFactsSha256: terms.launchFactsSha256, costSha256: plan.cost?.sha256 ?? null,

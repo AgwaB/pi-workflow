@@ -299,11 +299,19 @@ export function compileScienceRequestPlanV1(input: ScienceCompileInput): Science
 export const SCIENCE_CODE_TOOLS_KIND = 'code-tools-v1' as const;
 export const SCIENCE_CODE_TOOLS_REQUEST_CEILING = 80;
 export const SCIENCE_CODE_TOOLS_SLOTS = 30;
+export const SCIENCE_CODE_TOOLS_B100_SLOTS = 100;
+export const SCIENCE_CODE_TOOLS_B100_REQUEST_CEILING = 150;
+export const SCIENCE_CODE_TOOLS_B100_JOB_MS = 4 * 60 * 60 * 1000;
+export const SCIENCE_CODE_TOOLS_WATCHDOG_GRACE_MS = 15 * 60 * 1000;
+export const SCIENCE_CODE_TOOLS_B100_CONTEXT_BYTES = 16 * 1024 * 1024;
+export const SCIENCE_CODE_TOOLS_B100_STOP_LINE_USD = 120;
 export const SCIENCE_CODE_TOOLS_RESULT_RULE = 'code-tools-trial-terminal-v1' as const;
 export const SCIENCE_CODE_TOOLS_RETENTION_RULE = 'goal-paid-tools-v1' as const;
 export const SCIENCE_CODE_TOOLS_DOCKER_CONTRACT = '07h-claude-v1-docker-v1' as const;
 
 export interface ScienceCodeToolsLimits {
+  /** Absent on historical B30 plans, preserving their canonical hashes. */
+  readonly toolBudget?: 100;
   readonly maxInitialContextBytes: number; readonly maxContextBytes: number; readonly maxContextTokens: number;
   readonly maxHandoffBytesPerEdge: number; readonly maxAssistantToolBytes: number; readonly maxToolResultBytes: number;
   readonly framingReserveBytes: number; readonly maxOutputTokens: number; readonly maxRoleOutputBytes: number;
@@ -350,8 +358,22 @@ const CODE_ROLES: Readonly<Record<ScienceStructure, readonly (readonly [string, 
 export function isScienceCodeToolsStructure(value: unknown): value is ScienceStructure {
   return typeof value === 'string' && Object.hasOwn(CODE_ROLES, value);
 }
-export function scienceCodeToolsRoles(structure: ScienceStructure): readonly ScienceCodeToolsRole[] {
-  return CODE_ROLES[structure].map(([role, toolSlots, edges]) => ({ role, toolSlots, maxModelTurns: toolSlots + 1, handoffsFrom: [...edges] }));
+export function scienceCodeToolsSlots(limits: Pick<ScienceCodeToolsLimits, 'toolBudget'>): number {
+  return limits.toolBudget ?? SCIENCE_CODE_TOOLS_SLOTS;
+}
+export function scienceCodeToolsRequestCeiling(limits: Pick<ScienceCodeToolsLimits, 'toolBudget'>): number {
+  return limits.toolBudget === 100 ? SCIENCE_CODE_TOOLS_B100_REQUEST_CEILING : SCIENCE_CODE_TOOLS_REQUEST_CEILING;
+}
+export function scienceCodeToolsRoles(structure: ScienceStructure, limits: Pick<ScienceCodeToolsLimits, 'toolBudget'> = {}): readonly ScienceCodeToolsRole[] {
+  const budget = scienceCodeToolsSlots(limits);
+  const roles = CODE_ROLES[structure];
+  // Largest-remainder apportionment of the existing role weights; ties go to earlier frames.
+  const weights = roles.map(([, weight]) => weight * budget);
+  const slots = weights.map(w => Math.floor(w / SCIENCE_CODE_TOOLS_SLOTS));
+  const byRemainder = slots.map((_, i) => i).sort((a, b) => weights[b]! % SCIENCE_CODE_TOOLS_SLOTS - weights[a]! % SCIENCE_CODE_TOOLS_SLOTS || a - b);
+  const extra = budget - slots.reduce((a, b) => a + b, 0);
+  for (const i of byRemainder.slice(0, extra)) slots[i] = slots[i]! + 1;
+  return roles.map(([role, , edges], i) => ({ role, toolSlots: slots[i]!, maxModelTurns: slots[i]! + 1, handoffsFrom: [...edges] }));
 }
 
 const codeId = (v: unknown): v is string => typeof v === 'string' && /^[a-z0-9][a-z0-9.-]{0,63}$/.test(v);
@@ -377,7 +399,7 @@ export function isScienceCodeToolsTask(v: unknown): v is ScienceCodeToolsTask {
 export const SCIENCE_CODE_TOOLS_INLINE_RESULT_BYTES = 145 * 1024;
 export const SCIENCE_CODE_TOOLS_CONTEXT_BYTES = 6 * 1024 * 1024;
 export const SCIENCE_CODE_TOOLS_SONNET_WINDOW = 1_000_000;
-const CODE_LIMIT_CAPS: Readonly<Record<keyof ScienceCodeToolsLimits, number>> = {
+const CODE_LIMIT_CAPS: Readonly<Record<Exclude<keyof ScienceCodeToolsLimits, 'toolBudget'>, number>> = {
   maxInitialContextBytes: 512 * 1024, maxContextBytes: SCIENCE_CODE_TOOLS_CONTEXT_BYTES, maxContextTokens: SCIENCE_CODE_TOOLS_SONNET_WINDOW,
   maxHandoffBytesPerEdge: 512 * 1024, maxAssistantToolBytes: 512 * 1024, maxToolResultBytes: SCIENCE_CODE_TOOLS_INLINE_RESULT_BYTES,
   framingReserveBytes: 512 * 1024, maxOutputTokens: 131_072, maxRoleOutputBytes: 512 * 1024,
@@ -385,8 +407,12 @@ const CODE_LIMIT_CAPS: Readonly<Record<keyof ScienceCodeToolsLimits, number>> = 
 export function isScienceCodeToolsProtocol(v: unknown): v is ScienceCodeToolsProtocol {
   const p = v as ScienceCodeToolsProtocol | undefined;
   return p?.kind === SCIENCE_CODE_TOOLS_KIND && p.resultRule === SCIENCE_CODE_TOOLS_RESULT_RULE
-    && p.retentionRule === SCIENCE_CODE_TOOLS_RETENTION_RULE && exactKeys(p.limits, Object.keys(CODE_LIMIT_CAPS))
-    && (Object.keys(CODE_LIMIT_CAPS) as (keyof ScienceCodeToolsLimits)[]).every(k => isCount(p.limits[k], 1) && p.limits[k] <= CODE_LIMIT_CAPS[k])
+    && p.retentionRule === SCIENCE_CODE_TOOLS_RETENTION_RULE
+    && exactKeys(p.limits, [...Object.keys(CODE_LIMIT_CAPS), ...(p.limits?.toolBudget === 100 ? ['toolBudget'] : [])])
+    && (Object.keys(CODE_LIMIT_CAPS) as (keyof typeof CODE_LIMIT_CAPS)[]).every(k => isCount(p.limits[k], 1)
+      && p.limits[k] <= (k === 'maxContextBytes' && p.limits.toolBudget === 100 ? SCIENCE_CODE_TOOLS_B100_CONTEXT_BYTES : CODE_LIMIT_CAPS[k]))
+    && (p.limits.toolBudget !== 100 || (p.limits.maxToolResultBytes === SCIENCE_CODE_TOOLS_INLINE_RESULT_BYTES
+      && p.limits.maxContextTokens + p.limits.maxOutputTokens <= SCIENCE_CODE_TOOLS_SONNET_WINDOW))
     && (p.limits.maxToolResultBytes === SCIENCE_CODE_TOOLS_INLINE_RESULT_BYTES
       || (p.limits.maxToolResultBytes <= 100_000 && p.limits.maxContextBytes <= 512 * 1024 && p.limits.maxContextTokens <= 512 * 1024));
 }
@@ -407,17 +433,17 @@ export function compileScienceCodeToolsPlanV2(input: ScienceCodeToolsCompileInpu
   if (!isScienceCodeToolsTask(input.task) || !isScienceCodeToolsProfile(input.profile) || !isScienceCodeToolsStructure(input.structure))
     return refuse('trial', 'one code task, profile and known structure required');
   if (input.shard !== undefined && !isScienceShardBinding(input.shard)) return refuse('shard', 'invalid shard binding');
-  const roles = scienceCodeToolsRoles(input.structure);
+  const roles = scienceCodeToolsRoles(input.structure, input.limits);
   const toolSlots = roles.reduce((sum, role) => sum + role.toolSlots, 0);
   const turns = roles.reduce((sum, role) => sum + role.maxModelTurns, 0);
-  if (toolSlots !== SCIENCE_CODE_TOOLS_SLOTS || turns !== toolSlots + roles.length) return refuse('allocation', 'invalid B30 allocation');
+  if (toolSlots !== scienceCodeToolsSlots(input.limits) || turns !== toolSlots + roles.length) return refuse('allocation', 'invalid code-tools allocation');
   const b = input.budget;
   if (b?.requestsUsed === 'UNKNOWN' || b?.generationsUsed === 'UNKNOWN') return refuse('budget-unknown', 'settled accounting required');
   if (!b || !isCount(b.requestLimit, 1) || !isCount(b.requestsUsed) || !isCount(b.goalHeadroomRequests)
     || !isCount(b.generationLimit, 1) || !isCount(b.generationsUsed) || !isCount(b.plannedGenerations, 1)) return refuse('budget', 'invalid budget numbers');
   const required = b.requestsUsed + turns + b.goalHeadroomRequests, generations = b.generationsUsed + b.plannedGenerations;
   if (!isCount(required) || !isCount(generations)) return refuse('overflow', 'budget arithmetic overflow');
-  const limit = Math.min(b.requestLimit, SCIENCE_CODE_TOOLS_REQUEST_CEILING);
+  const limit = Math.min(b.requestLimit, scienceCodeToolsRequestCeiling(input.limits));
   if (required > limit) return refuse('requests-exceed', 'used + maximum model turns + orchestration headroom exceeds limit', required, limit);
   if (generations > b.generationLimit) return refuse('generations-exceed', 'generation limit exceeded', generations, b.generationLimit);
   const task = { ...input.task }, limits = { ...input.limits };
