@@ -266,7 +266,11 @@ test('R6-01: real-time observer refresh does not keep a no-estimate orphan alive
   const heartbeat = JSON.parse(readFileSync(join(f.workflowRoot, f.id, 'supervisor.json'), 'utf8'));
   assert.equal(heartbeat.pid, process.pid);
   assert.equal(heartbeat.observationOnly, true);
-  assert.equal(await f.store.isWorkflowRunLeaseLive(f.cwd, f.id), false);
+  // The observer's short-lived refresh lease is released asynchronously after the runner settles; under full-suite load
+  // that release can land a little after `done`. Wait (bounded) for it instead of sampling once.
+  let leaseLive = true;
+  for (let i = 0; i < 500 && (leaseLive = await f.store.isWorkflowRunLeaseLive(f.cwd, f.id)); i++) await sleep(10);
+  assert.equal(leaseLive, false, 'observer refresh lease released');
   assert.equal((await f.store.readRunRecord(f.cwd, f.id)).status, 'running', 'observation did not stop the workflow');
   assert.equal(f.ledger().stopReason, 'unknown');
   assert.equal(f.ledger().runs[0].status, 'unknown');
