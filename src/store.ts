@@ -1592,6 +1592,7 @@ export async function withRunLease<T>(
 	runId: string,
 	action: (abortSignal: AbortSignal) => Promise<T>,
 	afterRelease?: RunLeaseReleasedObserver,
+	purpose: "supervisor" | "observation" = "supervisor",
 ): Promise<T | undefined> {
 	assertSafeRunId(runId);
 	const dir = workflowRunDir(cwd, runId);
@@ -1615,16 +1616,10 @@ export async function withRunLease<T>(
 		// Progress fields written by a previous lease owner are carried forward so
 		// short-lived lease holders (for example status refreshers in another
 		// process) never erase the run's last known task-progress signal.
-		const carriedProgress = await readJson<WorkflowSupervisorRecord>(
-			supervisorFile,
-		)
-			.then(
-				(record): RunProgressSnapshot => ({
-					lastTaskTransitionAt: record?.lastTaskTransitionAt,
-					taskStatusCounts: record?.taskStatusCounts,
-				}),
-			)
-			.catch((): RunProgressSnapshot => ({}));
+		const previousHeartbeat = await readJson<WorkflowSupervisorRecord>(supervisorFile).catch(() => undefined);
+		const lastSupervisorHeartbeat = previousHeartbeat?.observationOnly
+			? previousHeartbeat.lastSupervisorHeartbeat
+			: previousHeartbeat && { pid: previousHeartbeat.pid, updatedAt: previousHeartbeat.updatedAt };
 		let heartbeatCount = 0;
 		const heartbeat = async (): Promise<void> => {
 			const initial = heartbeatCount === 0;
@@ -1647,9 +1642,9 @@ export async function withRunLease<T>(
 			});
 			const progress = runProgressSnapshot(cwd, runId);
 			const lastTaskTransitionAt =
-				progress?.lastTaskTransitionAt ?? carriedProgress.lastTaskTransitionAt;
+				progress?.lastTaskTransitionAt ?? previousHeartbeat?.lastTaskTransitionAt;
 			const taskStatusCounts =
-				progress?.taskStatusCounts ?? carriedProgress.taskStatusCounts;
+				progress?.taskStatusCounts ?? previousHeartbeat?.taskStatusCounts;
 			await assertLockOwner(lockFile, ownerId);
 			await writeJsonAtomic(
 				supervisorFile,
@@ -1659,6 +1654,7 @@ export async function withRunLease<T>(
 					pid: process.pid,
 					updatedAt: timestamp,
 					lockFile: toProjectPath(cwd, lockFile),
+					...(purpose === "observation" ? { observationOnly: true, lastSupervisorHeartbeat } : {}),
 					...(lastTaskTransitionAt ? { lastTaskTransitionAt } : {}),
 					...(taskStatusCounts ? { taskStatusCounts } : {}),
 				},
@@ -4178,9 +4174,16 @@ export async function isWorkflowRunLeaseLive(
 					pid?: unknown;
 					updatedAt?: unknown;
 					heartbeatAt?: unknown;
+					observationOnly?: unknown;
+					lastSupervisorHeartbeat?: { pid?: unknown; updatedAt?: unknown };
 				};
-				const heartbeatAt = record.heartbeatAt ?? record.updatedAt;
-				const pid = typeof record.pid === "number" ? record.pid : undefined;
+				// An observer has a real lease while polling, but its released lease
+				// cannot keep the run alive. Preserve the last actual supervisor signal.
+				const previous = record.observationOnly === true ? record.lastSupervisorHeartbeat : undefined;
+				if (record.observationOnly === true && previous === undefined) continue;
+				const heartbeatAt = previous ? previous.updatedAt : record.heartbeatAt ?? record.updatedAt;
+				const pidValue = previous ? previous.pid : record.pid;
+				const pid = typeof pidValue === "number" ? pidValue : undefined;
 				const timestamp =
 					typeof heartbeatAt === "string" ? Date.parse(heartbeatAt) : NaN;
 				if (!Number.isFinite(timestamp) || pid === undefined) return true;

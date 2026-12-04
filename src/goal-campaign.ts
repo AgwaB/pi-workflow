@@ -33,7 +33,7 @@ import { assertCodeToolsOwnerApproval, registerCodeToolsCampaignConfirm, type Co
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { compileScienceCodeToolsShardPlanV2, verifyScienceCodeToolsShardTableV2, verifyScienceShardTable, type ScienceShardTable } from "./goal-execution-science-shard-table.js";
 import { GOAL_CONSENT_CANCEL, GOAL_CONSENT_CHANGE, GOAL_CONSENT_RUN, formatCostCap, wrapGoalConsentText } from "./goal-consent-summary.js";
-import { acquireGoalCampaignMutationLease, acquireRunFileLease, isWorkflowRunLaunchMetadata, isWorkflowRunLeaseLive, readRunRecord, syncFileAndDirectory, workflowRunDir, writeJsonAtomicDurable, writeJsonExclusive } from "./store.js";
+import { acquireGoalCampaignMutationLease, acquireRunFileLease, isWorkflowRunLaunchMetadata, isWorkflowRunLeaseLive, readRunRecord, readWorkflowLaunchCommandArtifact, syncFileAndDirectory, workflowRunDir, writeJsonAtomicDurable, writeJsonExclusive } from "./store.js";
 import { goalInvocationRequest } from "./goal-workflow-generated-template.js";
 import { goalAdmissionPreviewRunId } from "./goal-admission-preview-identity.js";
 import { goalRunHasNonKILineage, interruptedGoalSetupOnly } from "./goal-campaign-interrupted-proof.js";
@@ -1276,7 +1276,7 @@ export async function assertNotGoalCampaignShard(cwd: string, runId: string): Pr
 	}
 	const needsRun = !owners.size && (campaignDirs.length > 0 || damagedInventory);
 	const run = needsRun ? await readRunRecord(cwd, runId).catch(() => undefined) : undefined;
-	// Compare the recorded digest, not the contents of the explicit-only command artifact.
+	// Legacy shard ownership is matched by digest and takes precedence over an ordinary launch.
 	const launch = run?.launch;
 	const legacyDigest = launch?.command?.state === "captured" ? launch.command.sha256 : undefined;
 	for (const dirent of campaignDirs) {
@@ -1312,12 +1312,16 @@ export async function assertNotGoalCampaignShard(cwd: string, runId: string): Pr
 		}
 	}
 	if (!owners.size) {
-		// Only positive ordinary launch/lineage evidence can ignore unrelated damage. A slash
-		// run's source alone is ambiguous; the Goal setup command has a distinct fixed digest.
-		const ordinaryLaunch = run?.schemaVersion === 1 && isWorkflowRunLaunchMetadata(launch) &&
-			(launch.source.kind !== "slash-command" || launch.source.action !== "run" || legacyDigest === sha("/workflow goal"));
-		if ((needsRun && !run) || damagedLegacy || (damagedInventory && !ordinaryLaunch && !await goalRunHasNonKILineage(cwd, runId)))
-			return refuse("campaign records are unreadable; cannot rule out campaign ownership");
+		if ((needsRun && !run) || damagedLegacy) return refuse("campaign records are unreadable; cannot rule out campaign ownership");
+		if (damagedInventory) {
+			// Distinguish ordinary slash runs from campaign launches only after artifact verification.
+			// Saved Goals historically captured `/workflow run …`; only the kind is used here.
+			const ordinaryLaunch = run?.schemaVersion === 1 && isWorkflowRunLaunchMetadata(launch) &&
+				(launch.source.kind !== "slash-command" || launch.source.action !== "run" || legacyDigest === sha("/workflow goal") ||
+					/^\/workflow\s+(?:goal\s+)?run\s+\S/u.test(await readWorkflowLaunchCommandArtifact(cwd, run).catch(() => "")));
+			if (!ordinaryLaunch && !await goalRunHasNonKILineage(cwd, runId))
+				return refuse("campaign records are unreadable; cannot rule out campaign ownership");
+		}
 		return;
 	}
 	// A carried paused run may not yet have its own journal entry in the successor. Follow

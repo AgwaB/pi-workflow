@@ -54,12 +54,12 @@
 
 - `npm run check:scripts`, `check:release-workflow`, `check:public-surface`, `typecheck`, `build`, `test:build`를 지정한 순서로 실행해 모두 통과했다.
 - 07h 읽기 전용 fixture를 사용한 `CANCEL-DRIFT`, `A9R-01`, `A9R-02` 오프라인 회귀 3개가 모두 통과했다. 과거 리뷰 JSON 9개가 홈 마스킹 외에는 `d6444c7` 이전 바이트와 일치함을 확인했다.
-- `node --test --test-concurrency=2 test/unit/*.test.mjs`는 `TMPDIR=/private/tmp`, umask `0022`, 지정된 A9R/KI 이전 빌드 및 07h fixture를 사용했다. **SDK 설정 없음: 4,737 통과 / 2 실패 / 130 skip**(CT 의존 121개). **SDK 설정 있음: 4,858 통과 / 2 실패 / 9 skip.** CT 의존 테스트 121개는 모두 실행되어 통과했다. 마지막 skip 보완 후에도 설정을 복원하여 해당 native boundary 파일 6개 모두 통과를 확인했다. 두 전체 실행의 실패는 `node_modules` SDK symlink 환경의 기존 HX F2 및 HZ 검사뿐이다. 임시 이동했던 SDK 설정은 원위치에 복원했다.
+- `node --test --test-concurrency=2 test/unit/*.test.mjs`는 `TMPDIR=/private/tmp`, umask `0022`, 지정된 A9R/KI 이전 빌드 및 07h fixture를 사용했다. **SDK 설정 없음: 4,737 통과 / 2 실패 / 130 skip**(CT 의존 121개). **SDK 설정 있음: 4,858 통과 / 2 실패 / 9 skip.** CT 의존 테스트 121개는 모두 실행되어 통과했다. 마지막 skip 보완 후에도 설정을 복원하여 해당 native boundary 파일 6개 모두 통과를 확인했다. 두 전체 실행의 실패는 기존 HX F2 및 HZ 검사뿐이다. 이후 [post-merge 재현](POSTMERGE-FIXES-20261204.md)에서 작업 트리가 아닌 임시 디렉터리 상위의 `node_modules` symlink가 원인임을 확인해 fixture를 교정했다. 임시 이동했던 SDK 설정은 원위치에 복원했다.
 - `npm run e2e`: **12 통과 / 0 실패**. E2E의 금지된 외부 작업 이벤트는 0이었다.
 
 ## 남은 위험과 미해결
 
-- [엔진 TODO](../lf-review/ENGINE-TODO-OPEN.md): R5-02/R6-02(손상된 별개 캠페인 기록이 저장 정의 기반 일반 Goal resume을 차단하는 경우), R6-01(비용 추정 없는 실제 orphan에서 observer heartbeat에 의한 대기; cancel 경로는 남음).
+- [엔진 TODO](../lf-review/ENGINE-TODO-OPEN.md)의 R5-02/R6-02와 R6-01은 [post-merge fixes](POSTMERGE-FIXES-20261204.md)에서 해소했다.
 - [Pilot disposition](../review/pilot-gate-r1-DISPOSITION.md) / [Main-prep disposition](../review/mainprep-r3-DISPOSITION.md): S1/S2/S3/S5/CANCEL-DRIFT/CONSENT에 대응하는 코드·offline 회귀는 유지했다. S4(transport 내부 재전송은 stream-call 한도와 별도), S6/CTX(서명 thinking/context 및 중단), COST(가정치이며 stop line은 다음 shard에만 적용), 구형 custody 포맷 재채점 불가 및 과거 pilot 승인 범위를 그대로 남긴다. 현재 문서는 새 유료 실행 또는 승인을 부여하지 않는다.
 - 패키지의 기본 표면은 main처럼 승인/qualification 문서를 포함하지 않는다. v2 live 확인은 신뢰된 checkout과 해당 환경의 qualification 필요 조건을 만족하지 못하면 차단된다. 실제 호스트, Docker 및 provider qualification은 이번 통합에서 재실행하지 않았다.
 
@@ -70,8 +70,8 @@ Review r2 (fix-scoped, read-only sol high ultrafast, $0.09) — BLOCKED. A9R-01,
 - **A9R2-01** (major spend-risk), introduced by the r1 fix: `checkObservedLiveRun` swallowed v2 read failures for every run. A live run with no watchdog state could therefore be settled UNKNOWN on the next failed observation and drop out of cancellation.
   - **Parent fix:** only a run whose watchdog already holds the stop-intent (`v2DeadlineStops`) may ride over a read failure. Otherwise the failure propagates as in r1: the runner stops with the row open and the ID cancellable.
   - A source regression test is in `goal-code-tools-live.test.mjs`.
-- **A9R2-02** (minor halt-only) is open. A stop-intent written just after a natural completion can keep settlement waiting. The cancel path remains.
-- **A9R2-03** (minor) is open. Some CT-independent assertions in HB-3, EN-F5 and the FileAuth argument checks are skipped when the local CT SDK config is absent. They run when it is present.
+- **A9R2-02** (minor halt-only), resolved [post-merge](POSTMERGE-FIXES-20261204.md). The engine acknowledges a late stop-intent on a settled terminal run under its lease, without taking over active cleanup.
+- **A9R2-03** (minor), resolved [post-merge](POSTMERGE-FIXES-20261204.md). HB-3, synthetic EN-F5, and the FileAuth argument checks now run without the local CT SDK config.
 
 Owner direction: keep review rounds to a minimum, so no further round followed this one-line restoring fix.
 
@@ -84,4 +84,4 @@ Parent verification:
 | full unit at 029864e, without config | 4869 / 4725 pass / 2 fail / 142 skip |
 | full unit at 029864e, with config | 4869 / 4846 pass / 2 fail / 21 skip |
 
-The 2 failures in both full runs are the known HX F2 and HZ checks (SDK symlink in this worktree).
+The 2 failures in both historical full runs are the HX F2 and HZ checks, now addressed by isolating the fixtures from ambient temporary-directory package resolution.

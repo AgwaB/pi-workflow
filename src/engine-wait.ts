@@ -20,13 +20,14 @@ export const POLL_INTERVAL_MS = 1_000;
 export async function refreshRun(
 	cwd: string,
 	runIdOrPrefix: string,
+	purpose: "supervisor" | "observation" = "observation",
 ): Promise<WorkflowRunRecord> {
 	const current = await readRunRecord(cwd, runIdOrPrefix);
 	assertNotProtectedGoalEngineRun(current);
 	const refreshed = await withRunLease(cwd, current.runId, async () => {
 		const run = await readRunRecord(cwd, current.runId);
 		return resolveWorkflowBackend(run).refreshRun(cwd, run);
-	});
+	}, undefined, purpose);
 	if (refreshed) return refreshed;
 	return current;
 }

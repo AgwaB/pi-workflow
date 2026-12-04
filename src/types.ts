@@ -1492,7 +1492,7 @@ export interface TaskSummary {
 /**
  * Shape of `.pi/workflows/<runId>/supervisor.json` written by the run-lease
  * heartbeat. `lastTaskTransitionAt`/`taskStatusCounts` are progress signals:
- * `updatedAt` proves the supervisor process is alive, while
+ * `updatedAt` proves the lease owner's process is alive, while
  * `lastTaskTransitionAt` proves the run is actually making task progress.
  */
 export interface WorkflowSupervisorRecord {
@@ -1501,6 +1501,8 @@ export interface WorkflowSupervisorRecord {
 	pid?: number;
 	updatedAt?: string;
 	lockFile?: string;
+	observationOnly?: true;
+	lastSupervisorHeartbeat?: { pid?: number; updatedAt?: string };
 	lastTaskTransitionAt?: string;
 	taskStatusCounts?: TaskSummary;
 }

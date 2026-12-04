@@ -450,7 +450,8 @@ export { buildRunSourceContext } from "./workflow-source-context-runtime.js";
 export { evaluateLoopUntilCondition } from "./loop-runtime.js";
 export type { DynamicWorkflowUi } from "./dynamic-controller-policy.js";
 export async function refreshRun(cwd: string, runIdOrPrefix: string,
-	goalChildAdmission?: PreparedWorkflowGoalChildAdmission, onPublicationPending?: () => void): Promise<WorkflowRunRecord> {
+	goalChildAdmission?: PreparedWorkflowGoalChildAdmission, onPublicationPending?: () => void,
+	purpose: "supervisor" | "observation" = "observation"): Promise<WorkflowRunRecord> {
 	const current = await readRunRecord(cwd, runIdOrPrefix);
 	if (current.goalChild) {
 		if (!goalChildAdmission) throw new Error("Goal child cold/plain refresh has no original live admission");
@@ -461,12 +462,12 @@ export async function refreshRun(cwd: string, runIdOrPrefix: string,
 			}));
 		});
 		if (observed.run.runId !== current.runId) throw new Error("Goal child refresh original reservation changed");
-		const refreshed = await refreshOriginalRun(cwd, current.runId);
+		const refreshed = await refreshOriginalRun(cwd, current.runId, purpose);
 		const settled = await observeWorkflowGoalChildCurrent(goalChildAdmission);
 		if (settled.run.runId !== refreshed.runId) throw new Error("Goal child refresh original reservation changed");
 		return settled.run;
 	}
-	return refreshOriginalRun(cwd, runIdOrPrefix);
+	return refreshOriginalRun(cwd, runIdOrPrefix, purpose);
 }
 export {
 	detectRunStall,
@@ -2556,6 +2557,28 @@ async function clearTerminalWorkflowStopIntentIfPresent(
 	return true;
 }
 
+/** An observer can acknowledge a late stop on an already settled run, but
+ * must never take over active cleanup from the original host. */
+export async function reconcileTerminalWorkflowStopIntent(cwd: string, runId: string): Promise<boolean> {
+	const settled = (run: WorkflowRunRecord) => isTerminalWorkflowStatus(run.status) &&
+		run.tasks.every(task => isTerminalTaskStatus(task.status));
+	return await withRunLease(cwd, runId, async () => {
+		const run = await readRunRecord(cwd, runId);
+		if (run.runId !== runId || !settled(run)) return false;
+		assertNotProtectedGoalEngineRun(run);
+		if (!(await readWorkflowStopIntent(cwd, runId))) return true;
+		const descendants = await listDescendantRunRecords(cwd, runId);
+		for (const childId of new Set([...descendants.map(({ run }) => run.runId),
+			...await listRegisteredDynamicChildRunIds(cwd, runId)])) {
+			const child = await readJson<WorkflowRunRecord>(workflowRunPath(cwd, childId));
+			if (child?.runId !== childId || !settled(child) || await readWorkflowStopIntent(cwd, childId)) return false;
+		}
+		await clearTerminalWorkflowStopIntentIfPresent(cwd, run);
+		settleWorkflowGoalHostStopFence(cwd, run);
+		return true;
+	}, undefined, "observation") ?? false;
+}
+
 async function cascadeWorkflowStopToDescendants(
 	cwd: string,
 	parentRunId: string,
@@ -4346,7 +4369,7 @@ export function watchRun(
 			dynamicControllerTestHooks.onSchedulerObservation?.(Object.freeze({
 				cwd, runId, phase: "watch-refresh", admissionPresent: options.goalChildAdmission !== undefined,
 			}));
-			const refreshed = await refreshRun(cwd, runId, options.goalChildAdmission);
+			const refreshed = await refreshRun(cwd, runId, options.goalChildAdmission, undefined, "supervisor");
 			const afterMtime = await readRunMtimeMs(cwd, runId);
 			const currentMtime = afterMtime ?? beforeMtime;
 

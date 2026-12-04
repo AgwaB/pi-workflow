@@ -471,12 +471,19 @@ test('R5-02: damaged unrelated campaigns do not veto a known ordinary launch or 
     requestKind: 'named-workflow', routingMode: 'off', profile: { kind: 'base' },
     task: { characters: task.length, lines: 1 }, command: { state: 'captured', text: '/workflow goal' } };
   const ordinary = await runWorkflowSpec(f.spec, f.cwd, { task, launch, goalPolicyHost: standalone });
+  const savedLaunch = { ...launch, command: { state: 'captured', text: `/workflow run ./saved.json "${task}"` } };
+  const saved = await runWorkflowSpec(f.spec, f.cwd, { task, launch: savedLaunch, goalPolicyHost: standalone });
+  const altered = await runWorkflowSpec(f.spec, f.cwd, { task, launch: savedLaunch, goalPolicyHost: standalone });
   const ambiguous = await runWorkflowSpec(f.spec, f.cwd, { task, goalPolicyHost: standalone });
-  assert.equal(ordinary.status, 'interrupted'); assert.equal(ambiguous.status, 'interrupted');
+  for (const run of [ordinary, saved, altered, ambiguous]) assert.equal(run.status, 'interrupted');
+  const { workflowRunDir } = await import('../../.tmp/unit/store.js');
+  writeFileSync(join(workflowRunDir(f.cwd, altered.runId), 'launch-command.txt'), savedLaunch.command.text.replace('saved', 'other'));
 
   const badRuns = join(f.store.dir, '..', 'campaign-aaa-000000000000', 'runs');
   mkdirSync(badRuns, { recursive: true });
-  writeFileSync(join(badRuns, '1.consent.json'), '{');
+  writeFileSync(join(badRuns, '1.consent.json'), '{}');
+  await assertNotGoalCampaignShard(f.cwd, saved.runId);
+  await assert.rejects(assertNotGoalCampaignShard(f.cwd, altered.runId), /cannot rule out campaign ownership/);
   const journal = join(f.cwd, '.pi', 'workflow-campaign-journal', `table-${f.store.consent.binding.tableSha256}`, 'entries');
   // Remove journal ID evidence so the exact run consent must beat the earlier damaged consent.
   writeFileSync(join(journal, readdirSync(journal).sort()[0]), '{');
@@ -494,5 +501,6 @@ test('R5-02: damaged unrelated campaigns do not veto a known ordinary launch or 
   await assert.rejects(resumeRun(f.cwd, f.id, { goalPolicyHost: f.host }), /cannot rule out campaign ownership/);
   await assert.rejects(resumeRun(f.cwd, ambiguous.runId, { goalPolicyHost: standalone }), /cannot rule out campaign ownership/);
   await assert.rejects(resumeRun(f.cwd, ordinary.runId, { goalPolicyHost: standalone }), /offline fixture stops before model dispatch/);
-  assert.deepEqual(scheduled, [ordinary.runId]);
+  await assert.rejects(resumeRun(f.cwd, saved.runId, { goalPolicyHost: standalone }), /offline fixture stops before model dispatch/);
+  assert.deepEqual(scheduled, [ordinary.runId, saved.runId]);
 });

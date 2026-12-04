@@ -10,7 +10,6 @@ import { setImmediate as immediate, setTimeout as delay } from "node:timers/prom
 import { assertMemoryStartupEnvironment } from "./qualify-goal-sdk-memory-startup.mjs";
 
 const ROOT = "/private/tmp/goal-engine-memory-qualification-2ljy79_a/auth-file-component-fparxdp8";
-const CANDIDATE = requireInitialSdkFixture("fileAuthCandidate");
 const KEY = "NONSECRET_OWNED_FILE_COMPONENT_ONLY";
 export function parseFileAuthCase(args) {
   assert.ok(args.length === 2 && args[0] === "--case" && ["stored", "lock-cancel", "shared-cancel", "source-fence"].includes(args[1]),
@@ -32,6 +31,7 @@ export async function qualifySdkFileAuth(args) {
   const testCase = parseFileAuthCase(args);
   if (process.platform === "darwin") delete process.env.__CF_USER_TEXT_ENCODING;
   assertMemoryStartupEnvironment(process.env);
+  const candidate = requireInitialSdkFixture("fileAuthCandidate");
   const parent = await lstat(ROOT);
   assert.ok(parent.isDirectory() && !parent.isSymbolicLink() && (parent.mode & 0o7777) === 0o700 && parent.uid === process.getuid());
   assert.equal(await realpath(ROOT), ROOT);
@@ -47,8 +47,8 @@ export async function qualifySdkFileAuth(args) {
   const controllers = [];
   const observed = promise => promise.then(value => ({ value }), error => ({ error }));
   try {
-    const { guardCounts } = await import(pathToFileURL(join(CANDIDATE, "test/guard.mjs")).href);
-    const { installSdkCandidateLoader } = await import(pathToFileURL(join(CANDIDATE, "loader.mjs")).href);
+    const { guardCounts } = await import(pathToFileURL(join(candidate, "test/guard.mjs")).href);
+    const { installSdkCandidateLoader } = await import(pathToFileURL(join(candidate, "loader.mjs")).href);
     loader = installSdkCandidateLoader();
     const storage = await import(loader.authStorageURL);
     const { ModelRuntime } = await import(loader.runtimeURL);

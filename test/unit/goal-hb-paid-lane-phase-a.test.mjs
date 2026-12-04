@@ -130,7 +130,7 @@ initialSdkTest("HB-2 profileHash commits the lane view hash; a different lane vi
   const s = seal(a.profileHash);
   assert.throws(() => build(s, b.profile), /PAID_VIEW_PROFILE_DRIFT/, "another lane profile is refused in phase B (PAID_FRAME_OUTSIDE_CONSENT)");
 });
-initialSdkTest("HB-3 phase B consumes exactly the approved lane view hash (open with it; any other hash refuses)", async t => {
+test("HB-3 phase B consumes exactly the approved lane view hash (open with it; any other hash refuses)", async t => {
   const ext = extension(t); const { view, profile } = laneProfile(ext);
   const paid = lane.openGoalPaidLane({ bindings: [ext.binding], ceiling: 15, view, approval: { viewHash: profile.lane.viewHash } });
   const out = await lane.goalPaidLaneFrameExecutor(paid, "haiku-low")({ id: "f0", bindingId: "haiku-low", context: { messages: [] }, deadline: performance.now() + 5000 });
