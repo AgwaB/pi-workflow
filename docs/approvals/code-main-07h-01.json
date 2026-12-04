@@ -1,0 +1,23 @@
+{
+ "schema": "code-tools-campaign-approval-v1",
+ "tableId": "code-main-07h-01",
+ "workspace": "/Users/toby/goal-code-main-01",
+ "tableSha256": "d97409396e995abb07dc22c0f14114e199c90c910a149c0e901396e1bb0fa17b",
+ "shardListSha256": "b15a9025f0112019a4a1410763af43fe1d1f0e5a6208aad9f3e8ff34f5d787e9",
+ "structures": [
+  "S0",
+  "M0"
+ ],
+ "models": [
+  "claude-opus-5-5",
+  "claude-sonnet-5-5",
+  "claude-haiku-5-5"
+ ],
+ "efforts": [
+  "high"
+ ],
+ "repetitions": 3,
+ "runs": 18,
+ "perRunCeiling": 80,
+ "approvedBy": "owner 2026-12-03 (A안 18회, 예상 $30~50, 중지선 $60)"
+}

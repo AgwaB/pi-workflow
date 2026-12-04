@@ -1,0 +1,170 @@
+{
+  "schema": "code-tools-binding-qualification-v1",
+  "status": "qualified",
+  "model": "claude-haiku-5-5",
+  "effort": "low",
+  "maxOutputTokens": 256,
+  "counting": {
+    "ceiling": 3,
+    "level": "stream-call",
+    "note": "Counted once per SDK stream call; provider-internal retries are not visible at this level.",
+    "extensionInternal": "401 rotation retry and relay fallback are extension-internal; the stream-call ceiling is not a physical-send ceiling.",
+    "sentCount": "Observed outbound attempts (diagnostics channel events), not a physical send count or provider billing receipt."
+  },
+  "qualified": true,
+  "stage": "complete",
+  "streamCalls": 3,
+  "turns": [
+    {
+      "turn": 1,
+      "countingLevel": "stream-call",
+      "wire": {
+        "frame": 1,
+        "status": "completed",
+        "usage": {
+          "input": 471,
+          "output": 92,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "tokens": 563
+        },
+        "stopReason": "toolUse",
+        "countingLevel": "stream-call",
+        "countingNote": "Counted once per SDK stream call; provider-internal retries are not visible at this level.",
+        "provenanceKind": "pinned-extension",
+        "provenance": {
+          "name": "@cortexkit/pi-anthropic-auth",
+          "version": "2.6.0",
+          "identityHash": "89e3b46dea3effc0869555221bcb8029f24a6137aa468aa7ff9d9a5a63165ed1",
+          "providerId": "anthropic",
+          "api": "cortexkit-anthropic-messages"
+        },
+        "dtoHash": "ea535f06775c11f821a32631f9c632920b7ed33e12fff5a5682fb7bec08d32d6"
+      },
+      "sentCount": 8,
+      "channels": [
+        "net.client.socket",
+        "undici:request:create"
+      ],
+      "disposition": "known",
+      "payload": {
+        "captured": 3,
+        "pairedResults": 0,
+        "toolsDeclared": true
+      },
+      "response": {
+        "stopReason": "toolUse",
+        "blocks": 2,
+        "thinking": 1,
+        "signed": 1,
+        "redacted": 0,
+        "toolCalls": 1
+      },
+      "docker": {
+        "command": "echo probe-one",
+        "exitCode": 0,
+        "stdout": "probe-one\n"
+      }
+    },
+    {
+      "turn": 2,
+      "countingLevel": "stream-call",
+      "wire": {
+        "frame": 2,
+        "status": "completed",
+        "usage": {
+          "input": 2,
+          "output": 58,
+          "cacheRead": 0,
+          "cacheWrite": 591,
+          "tokens": 651
+        },
+        "stopReason": "toolUse",
+        "countingLevel": "stream-call",
+        "countingNote": "Counted once per SDK stream call; provider-internal retries are not visible at this level.",
+        "provenanceKind": "pinned-extension",
+        "provenance": {
+          "name": "@cortexkit/pi-anthropic-auth",
+          "version": "2.6.0",
+          "identityHash": "89e3b46dea3effc0869555221bcb8029f24a6137aa468aa7ff9d9a5a63165ed1",
+          "providerId": "anthropic",
+          "api": "cortexkit-anthropic-messages"
+        },
+        "dtoHash": "ea535f06775c11f821a32631f9c632920b7ed33e12fff5a5682fb7bec08d32d6"
+      },
+      "sentCount": 9,
+      "channels": [
+        "net.client.socket",
+        "undici:request:create"
+      ],
+      "disposition": "known",
+      "payload": {
+        "captured": 3,
+        "pairedResults": 1,
+        "toolsDeclared": true
+      },
+      "response": {
+        "stopReason": "toolUse",
+        "blocks": 1,
+        "thinking": 0,
+        "signed": 0,
+        "redacted": 0,
+        "toolCalls": 1
+      },
+      "docker": {
+        "command": "python -c 'print(1)'",
+        "exitCode": 0,
+        "stdout": "1\n"
+      }
+    },
+    {
+      "turn": 3,
+      "countingLevel": "stream-call",
+      "wire": {
+        "frame": 3,
+        "status": "completed",
+        "usage": {
+          "input": 261,
+          "output": 7,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "tokens": 268
+        },
+        "stopReason": "stop",
+        "countingLevel": "stream-call",
+        "countingNote": "Counted once per SDK stream call; provider-internal retries are not visible at this level.",
+        "provenanceKind": "pinned-extension",
+        "provenance": {
+          "name": "@cortexkit/pi-anthropic-auth",
+          "version": "2.6.0",
+          "identityHash": "89e3b46dea3effc0869555221bcb8029f24a6137aa468aa7ff9d9a5a63165ed1",
+          "providerId": "anthropic",
+          "api": "cortexkit-anthropic-messages"
+        },
+        "dtoHash": "ea535f06775c11f821a32631f9c632920b7ed33e12fff5a5682fb7bec08d32d6"
+      },
+      "sentCount": 8,
+      "channels": [
+        "net.client.socket",
+        "undici:request:create"
+      ],
+      "disposition": "known",
+      "payload": {
+        "captured": 3,
+        "pairedResults": 2,
+        "toolsDeclared": false
+      },
+      "response": {
+        "stopReason": "stop",
+        "blocks": 1,
+        "thinking": 0,
+        "signed": 0,
+        "redacted": 0,
+        "toolCalls": 0
+      }
+    }
+  ],
+  "platform": "linux/arm64",
+  "cleanup": "confirmed",
+  "campaignAdmission": false
+}

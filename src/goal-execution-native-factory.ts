@@ -29,11 +29,20 @@ import { captureWorkflowGoalSdkModel, describeWorkflowGoalSdkModel, workflowGoal
 import { goalPaidLaneApprovalView, goalPaidLaneBindingKind, goalPaidLaneFrameExecutor, goalPaidLaneRootFrameGuard, observeGoalExtensionProvider, openGoalPaidLane,
   goalPaidExtensionLaneProfile, goalPaidExtensionLaneProfileHash, isGoalPaidExtensionLaneProfile,
   type GoalPaidLaneBinding, type GoalPaidLanePublication } from "./goal-execution-extension-paid-lane.js";
-import type { ScienceRequestPlan, ScienceRefusal } from "./goal-execution-science-request-plan.js";
+import { codeToolsPlanBudgetCurrent, codeToolsPlanFromRelease, qualifyCodeToolsDefinition } from "./goal-execution-code-tools-host.js";
+import { CODE_TOOLS_LIVE_DOCKER, assertCodeToolsLaneProfileQualified, assertCodeToolsObservationQualified,
+  runWorkflowGoalCodeToolsLive } from "./goal-execution-code-tools-live.js";
+import { assertCodeToolsLiveSpec, codeToolsPrice, isCodeToolsLiveSpec } from "./goal-execution-code-tools-contract.js";
+import { assertGoalExecutionCaptureCurrent } from "./goal-execution-capture.js";
+import type { GoalExecutionCodeToolsRequestPlanDeclaration } from "./goal-execution-policy.js";
+import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import type { ScienceCodeToolsPlan, ScienceRequestPlan, ScienceRefusal } from "./goal-execution-science-request-plan.js";
 import { goalPaidUnknownEvidenceOf, recordGoalPaidUnknownEvidence } from "./goal-paid-unknown-evidence.js";
 import { goalPaidAnswerTextOf, recordGoalPaidAnswerTexts } from "./goal-paid-answer-text.js";
 import { assertWorkflowGoalHostLifetimeCurrent, assertWorkflowGoalHostPostProducerGenerationCurrent,
-  settleWorkflowGoalHostPostProducerGeneration, workflowGoalHostExecutionContext,
+  settleWorkflowGoalHostPostProducerGeneration, workflowGoalHostExecutionContext, workflowGoalHostCodeToolsCampaignAuthority,
   workflowGoalHostExecutionBudgetSnapshot, workflowGoalHostRequestBudget, workflowGoalHostLifetimeSignal, readWorkflowGoalExecutionPlan, captureWorkflowGoalExecutionInputs,
   revokeWorkflowGoalHostLifetime, prepareWorkflowGoalHostPostProducerVerifierPhase,
   workflowGoalHostPostProducerPublication, workflowGoalHostPostProducerVerifierSources,
@@ -240,6 +249,22 @@ function paidViewQualification(context: ReturnType<typeof workflowGoalHostExecut
   if (typeof imageId !== "string" || !/^sha256:[a-f0-9]{64}$/.test(imageId)) fail("PAID_VIEW_IMAGE_UNQUALIFIED");
   const bundleHash = sealed.commitment.manifestSha256;
   if (typeof bundleHash !== "string" || !/^[a-f0-9]{64}$/.test(bundleHash) || sealed.expectedManifestSha256 !== bundleHash) fail("PAID_VIEW_BUNDLE_DRIFT");
+  if (sealed.commitment.codeToolsPlan || (context.execution.requestPlan && "kind" in context.execution.requestPlan)) {
+    const committed = sealed.commitment.codeToolsPlan;
+    if (!committed || committed.definitionHash !== context.definitionHash || committed.imageId !== imageId) fail("PAID_CODE_TOOLS_VIEW_DRIFT");
+    const plan = codeToolsPlanFromRelease(capture, { operationId: sealed.commitment.operationId, snapshotHash: snapshot.snapshotHash, planHash: committed.hash });
+    const spec = qualifyCodeToolsDefinition(context.execution, plan, context.requestCap);
+    if (goalJson(spec) !== goalJson(committed.spec) || plan.totals.maxModelTurns > maximumRequests) fail("PAID_CODE_TOOLS_VIEW_DRIFT");
+    // Only the ONE qualified pinned-extension binding (exact qualification identity) under a lane profile.
+    if (!isCodeToolsLiveSpec(spec) || !isGoalPaidExtensionLaneProfile(profile)) return fail("PAID_CODE_TOOLS_NO_QUALIFIED_INSTALLED_BINDING");
+    assertCodeToolsLaneProfileQualified(profile, plan);
+    const price = codeToolsPrice(plan, plan.structure, spec);
+    return Object.freeze({ imageId, bundleHash, profiles: [], caps: { trials: 1, requests: plan.totals.maxModelTurns, tokens: 0,
+      tools: plan.totals.toolSlots, concurrency: 1, remainingGoalRequests, outputBytes: context.execution.limits.outputBytes },
+      cost: { kind: "estimated-risk" as const, estimatedMaximumMicros: price.trialWorstMicros, qualification: PAID_COST_QUALIFICATION,
+        basis: `estimate: ${plan.totals.maxModelTurns} model turns x (${plan.limits.maxContextTokens} input tokens x ${price.inputNanoUsd} + ` +
+          `${plan.limits.maxOutputTokens} output tokens x ${price.outputNanoUsd}) nano-USD` } });
+  }
   const committed = sealed.commitment.requestPlan;
   if (!committed || sealed.requestPlan === undefined || sealedPlanDigest(sealed.requestPlan) !== committed.hash) fail("PAID_VIEW_PLAN_DRIFT");
   const plan = sealed.requestPlan as ScienceRequestPlan;
@@ -302,7 +327,7 @@ function paidViewQualification(context: ReturnType<typeof workflowGoalHostExecut
 function paidSourceControl(entry: PaidGeneration): unknown {
   const result = (entry.summary as unknown as { result?: { output?: unknown; kind?: unknown; schema?: unknown } } | undefined)?.result;
   // HI: controller.result() returns the settled driver OUTPUT itself (goal-paid-summary-v1), not {kind, output}.
-  const direct = result?.schema === "goal-paid-summary-v1";
+  const direct = result?.schema === "goal-paid-summary-v1" || result?.schema === "goal-paid-code-tools-summary-v1";
   return Object.freeze({ schema: "goal-paid-sources-v1", operationId: entry.operationId,
     phase: entry.status?.phase ?? null, outcome: direct ? "known" : result?.kind ?? null, summary: direct ? result : result?.output ?? null,
     ...(entry.lanePublication ? { extensionLane: entry.lanePublication } : {}) });
@@ -345,11 +370,15 @@ const PAID_PROFILE_ID = "paid-native-v3";
  * paid release record. Absent plan, digest drift, a foreign/other-capture plan or
  * a snapshot/release mismatch is a whole-plan refusal (no frame, no reservation). */
 function paidRequestPlan(capture: CapturedExecutionInputs,
-  release: Readonly<{ snapshotHash: string; planHash: string | null }>): ScienceRequestPlan | ScienceRefusal {
+  release: Readonly<{ operationId?: string; snapshotHash: string; planHash: string | null }>): ScienceRequestPlan | ScienceCodeToolsPlan | ScienceRefusal {
   const refuse = (code: string, detail: string) => Object.freeze({ ok: false as const, code, detail });
   let sealed: ReturnType<typeof goalExecutionDockerInputs>, snapshotHash: string;
   try { sealed = goalExecutionDockerInputs(capture); snapshotHash = goalExecutionCapturedSnapshot(capture).snapshotHash; }
   catch { return refuse("plan-source-unbound", "no original sealed capture"); }
+  if (sealed.commitment.codeToolsPlan) {
+    try { return codeToolsPlanFromRelease(capture, { ...release, operationId: release.operationId ?? "" }); }
+    catch { return refuse("code-tools-release-mismatch", "v2 plan is not bound to this release"); }
+  }
   const committed = sealed.commitment.requestPlan;
   if (!committed || sealed.requestPlan === undefined) return refuse("plan-source-unbound", "no request plan sealed in the consented capture");
   if (snapshotHash !== release.snapshotHash) return refuse("plan-snapshot-mismatch", "capture is not the released snapshot");
@@ -383,7 +412,8 @@ function paidPlanBinding(plan: ScienceRequestPlan | ScienceRefusal,
 /** EM-F2: the sealed plan carries no volatile used count; immediately before
  * frame 0 the CURRENT settled count must still leave the whole plan + headroom
  * inside the sealed limit (and the current limit). */
-function paidPlanBudgetCurrent(plan: ScienceRequestPlan, used: number, limit: number): void {
+function paidPlanBudgetCurrent(plan: ScienceRequestPlan | ScienceCodeToolsPlan, used: number, limit: number): void {
+  if (plan.schema === "science-request-plan-v2") return codeToolsPlanBudgetCurrent(plan, used, limit);
   if (!Number.isSafeInteger(used) || used < 0 || !Number.isSafeInteger(limit)) fail("PAID_PLAN_BUDGET_UNKNOWN");
   const check = plan.budgetCheck;
   if (limit !== check.limit || used + check.planned + check.headroom > Math.min(limit, check.limit)) fail("PAID_PLAN_BUDGET_EXCEEDED");
@@ -583,6 +613,13 @@ function paidExtensionPhaseA(lifetime: PreparedWorkflowGoalHostLifetime, inputs:
   return goalPaidExtensionLaneProfile({ ...data, view, bindings: [{ id: r.binding.id, model: r.description.model as never,
     options: r.description.options as never, authSourceHash: r.description.authSourceHash, observation: r.observation }] });
 }
+/** Code-tools v2: the single native model input must resolve to the pinned-extension binding whose DESCRIBE-ONLY
+ * provenance and model equal the parent qualification exactly, with the sealed effort and maxTokens. */
+function paidCodeToolsLaneQualified(lifetime: PreparedWorkflowGoalHostLifetime, inputs: readonly GoalSdkHostModelInput[],
+  decl: GoalExecutionCodeToolsRequestPlanDeclaration): void {
+  if (!isCodeToolsLiveSpec(decl.host) || inputs.length !== 1) fail("PAID_CODE_TOOLS_NO_QUALIFIED_INSTALLED_BINDING");
+  assertCodeToolsObservationQualified(paidExtensionLaneBinding(lifetime, inputs[0]!)?.observation, decl);
+}
 /** HA/HB phase B: stock profile V3 -> undefined (stock unchanged; a pinned-extension binding under a stock
  * profile was never consented -> refuse). Lane profile -> recompute the lane view from the CURRENT host
  * binding, require it to equal the sealed profile's lane view, open the lane with exactly that hash. */
@@ -624,6 +661,11 @@ function reserveWorkflowGoalPaidNativeFactory(lifetime: PreparedWorkflowGoalHost
       !context.allowedEffects.includes("request-benchmark")) fail("PAID_ORIGINAL_ADMISSION_REQUIRED");
   if (context.requestCap === undefined || context.requestCap > PAID_ROOT_REQUEST_LEDGER ||
       context.execution.limits.campaignRequests > PAID_ROOT_REQUEST_LEDGER) fail("PAID_ROOT_LEDGER_CEILING");
+  // No phase-A observation or Goal work for a real v2 request in this release.
+  // Code-tools v2: only the ONE qualified live binding (parent qualification identity); fixture/other bindings stay refused.
+  const codeToolsDecl = context.execution.requestPlan && "kind" in context.execution.requestPlan
+    ? context.execution.requestPlan as GoalExecutionCodeToolsRequestPlanDeclaration : undefined;
+  if (codeToolsDecl && !isCodeToolsLiveSpec(codeToolsDecl.host)) fail("PAID_CODE_TOOLS_NO_QUALIFIED_INSTALLED_BINDING");
   let release: PaidRelease | undefined, phaseBUsed = false, ports: WorkflowGoalPaidFixedPorts | undefined;
   const generations = new Map<number, PaidGeneration>();
   let closing: Promise<void> | undefined, retired = false;
@@ -680,9 +722,13 @@ function reserveWorkflowGoalPaidNativeFactory(lifetime: PreparedWorkflowGoalHost
         // HF: nothing consumed from the whole-Goal Root ledger since staging.
         paidRequestsUnchangedSinceView(entry.requestLedger, workflowGoalHostRequestBudget(lifetime).ceilingSnapshot().used);
         assertGoalExecutionCaptureBinding(capture, lifetime, 0, entry.operationId);
+        const snapshotHash = goalExecutionCapturedSnapshotHash(goalExecutionCapturedSnapshot(capture));
+        const codeToolsPlan = goalExecutionDockerInputs(capture).commitment.codeToolsPlan;
+        if (codeToolsDecl) workflowGoalHostCodeToolsCampaignAuthority(lifetime);
         const next: PaidRelease = Object.freeze({ operationId: request.operationId, requestFingerprint: request.requestFingerprint,
-          snapshotHash: goalExecutionCapturedSnapshotHash(goalExecutionCapturedSnapshot(capture)),
-          planHash: goalExecutionDockerInputs(capture).commitment.requestPlan?.hash ?? null });
+          snapshotHash,
+          planHash: goalExecutionDockerInputs(capture).commitment.requestPlan?.hash ?? null,
+          ...(codeToolsPlan ? { planHash: codeToolsPlan.hash } : {}) });
         if (phaseBUsed || (release !== undefined && goalJson(release) !== goalJson(next))) fail("PAID_RELEASE_REPLACED");
         release = next;
       },
@@ -710,6 +756,47 @@ function reserveWorkflowGoalPaidNativeFactory(lifetime: PreparedWorkflowGoalHost
           await workflowGoalHostExecutionBudgetSnapshot(lifetime)); live();
         paidRequestsUnchangedSinceView(entry.requestLedger, ledger.used);
         if (ledger.maximumRequests !== maximumRequests) fail("PAID_GOAL_REQUESTS_CONSUMED_AFTER_VIEW");
+        // Released v2 never enters the v1 ports/frame path, even if qualification fails.
+        if (goalExecutionDockerInputs(capture).commitment.codeToolsPlan || (context.execution.requestPlan && "kind" in context.execution.requestPlan)) {
+          const plan = paidRequestPlan(capture, released);
+          if (!plan.ok || plan.schema !== "science-request-plan-v2") return fail("PAID_CODE_TOOLS_RELEASE_DRIFT");
+          paidPlanBudgetCurrent(plan, ledger.used, Math.min(context.requestCap!, context.execution.limits.campaignRequests));
+          paidViewQualification(context, workflowGoalHostExecutionContext(lifetime), capture, nativePlan, profile, maximumRequests, ledger.remaining);
+          if (!codeToolsDecl) return fail("PAID_CODE_TOOLS_RELEASE_DRIFT");
+          const spec = qualifyCodeToolsDefinition(context.execution, plan, context.requestCap);
+          assertCodeToolsLiveSpec(spec);
+          const campaignAuthority = workflowGoalHostCodeToolsCampaignAuthority(lifetime);
+          // Describe-only re-check: the CURRENT pinned provenance is still the qualified identity.
+          paidCodeToolsLaneQualified(lifetime, nativePlan.modelInputs as readonly GoalSdkHostModelInput[], codeToolsDecl); live();
+          const sealedBindings = (profile as { bindings?: readonly PaidSealedBinding[] }).bindings ?? [];
+          if (sealedBindings.length !== 1) fail("PAID_SINGLE_BINDING_REQUIRED");
+          const bindingId = sealedBindings[0]!.id;
+          const extension = paidExtensionLaneFor(lifetime, sealedBindings[0], maximumRequests, profile); live();
+          if (!extension) return fail("PAID_CODE_TOOLS_STOCK_BINDING_REFUSED");
+          const custodyRoot = join(dirname(workflowGoalNativeRunPaths(lifetime, operationId).captureRoot), `goal-code-tools-${operationId}`);
+          let summary: Awaited<ReturnType<typeof runWorkflowGoalCodeToolsLive>>;
+          try {
+            summary = await runWorkflowGoalCodeToolsLive({ plan, spec, capture, definition: context.execution, definitionHash: context.definitionHash,
+              approvedInputs: campaignAuthority.inputs,
+              operationId, runId: context.rootRunId, generation: entry.generation, custodyRoot, rootBudget: workflowGoalHostRequestBudget(lifetime),
+              viewedUsed: ledger.used, deadline: entered + context.execution.limits.jobTimeoutMs - 1_000,
+              signal: AbortSignal.any([signal, workflowGoalHostLifetimeSignal(lifetime)]),
+              async mayStart() { live(); signal.throwIfAborted(); queue.assertMayStartRequest(); await assertGoalExecutionCaptureCurrent(capture); live(); },
+              cleanupUnconfirmed: () => campaignAuthority.markCleanupUnconfirmed(),
+              lane: request => extension.lane.frame({ id: request.id, bindingId, context: request.context, signal: request.signal, onPayload: body => { live(); return request.onPayload(body); } }) as never,
+              docker: { dockerPath: realpathSync(CODE_TOOLS_LIVE_DOCKER), endpoint: `unix://${join(homedir(), ".docker/run/docker.sock")}` } });
+          } catch (error) {
+            // A refusal before the frame loop (custody, staging, Docker support, Root drift) sent nothing: a known,
+            // zero-request stop, never UNKNOWN. Anything after a stream call is the runner's own sealed summary.
+            entry.lanePublication = extension.lane.publish();
+            if (entry.lanePublication.ledger.used !== 0) throw error;
+            return { kind: "known", output: Object.freeze({ schema: "goal-paid-code-tools-summary-v1", status: "stopped",
+              cause: /\bGOAL_[A-Z0-9_]{2,80}\b/.exec(String((error as Error)?.message ?? ""))?.[0] ?? "UNCLASSIFIED", planSha256: plan.planSha256,
+              requests: 0, settled: 0, unknown: 0, toolSlots: 0, knownMicros: 0, heldMicros: 0, cleanupUnconfirmed: false, final: null }) as unknown as GoalExecutionData };
+          }
+          entry.lanePublication = extension.lane.publish();
+          return summary.status === "unknown" ? { kind: "unknown" } : { kind: "known", output: summary as unknown as GoalExecutionData };
+        }
         try { paidViewQualification(context, workflowGoalHostExecutionContext(lifetime), capture, nativePlan, profile, maximumRequests, ledger.remaining); }
         catch (error) { fail(`PAID_FRAME_OUTSIDE_CONSENT:${String((error as Error)?.message ?? error).replace(/^.*GOAL_NATIVE_FACTORY_/, "").slice(0, 80)}`); }
         signal.throwIfAborted();
@@ -728,6 +815,7 @@ function reserveWorkflowGoalPaidNativeFactory(lifetime: PreparedWorkflowGoalHost
           // EM-F8/F1/F2: plan source, plan<->binding identity and current budget are
           // checked BEFORE the wire/observation/credential path is opened.
           const plan = paidRequestPlan(capture, released);
+          if (plan.ok && plan.schema === "science-request-plan-v2") return fail("PAID_CODE_TOOLS_WRONG_DISPATCH");
           let bindingId: string;
           try {
             bindingId = paidPlanBinding(plan, (profile as { bindings?: Parameters<typeof paidPlanBinding>[1] }).bindings,
@@ -851,6 +939,10 @@ function reserveWorkflowGoalPaidNativeFactory(lifetime: PreparedWorkflowGoalHost
           // commits the lane approval view; stock -> original observation + profile V3 (unchanged).
           const laneProfile = paidExtensionPhaseA(lifetime, nativePlan.modelInputs as readonly GoalSdkHostModelInput[],
             { baseProfileHash, scheduleHash, maximumRequests }); live();
+          if (codeToolsDecl) {
+            if (!laneProfile) fail("PAID_CODE_TOOLS_STOCK_BINDING_REFUSED");
+            paidCodeToolsLaneQualified(lifetime, nativePlan.modelInputs as readonly GoalSdkHostModelInput[], codeToolsDecl); live();
+          }
           const { profile, profileHash } = laneProfile ?? await (async () => {
             const observation = await observeWorkflowGoalNativeSdk(lifetime); live();
             return prepareWorkflowGoalNativeSdkProfileV3(lifetime, observation, {

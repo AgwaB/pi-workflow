@@ -52,14 +52,17 @@ import { parseGoalNativeScoreDataText } from "./goal-execution-native-score.js";
 import { parseGoalNativeOutputPublication, prepareGoalNativePublicationOutputs } from "./goal-execution-publication.js";
 import { arr, digest, goalHash, id, obj, parse, str } from "./goal-json.js";
 import { captureGoalExecutionInputs, type CapturedExecutionInputs } from "./goal-execution-capture.js";
-import { compileScienceRequestPlanV1, type ScienceRequestPlan, type ScienceRefusal, type ScienceStructure } from "./goal-execution-science-request-plan.js";
+import { offlineCodeToolsProfileHash, parseCodeToolsManifest, qualifyCodeToolsDefinition, sealWorkflowGoalCodeToolsPlan } from "./goal-execution-code-tools-host.js";
+import { isCodeToolsLiveSpec } from "./goal-execution-code-tools-contract.js";
+import { assertCodeToolsCampaignAuthority, assertCodeToolsInputPin } from "./goal-code-tools-campaign-authority.js";
+import { compileScienceRequestPlanV1, type ScienceCodeToolsPlan, type ScienceRequestPlan, type ScienceRefusal, type ScienceStructure } from "./goal-execution-science-request-plan.js";
 import type { GoalExecutionRequestPlanDeclaration } from "./goal-execution-policy.js";
 import { createTaskRunRecord, deriveRunStatus, fromProjectPath, queueRunLeaseAfterRelease, readCompiledWorkflow, readJson, readRunRecord, readWorkflowStopIntent, taskDir, toProjectPath, workflowRunDir, type RunLeaseAfterReleaseWait } from "./store.js";
 import { hashDynamicRequest, readDynamicEvents } from "./dynamic-events.js";
 import { createWorkflowStopSignal, throwIfWorkflowStopRequested } from "./workflow-stop.js";
 import { workflowTaskAttemptIdentity, workflowTaskSessionId } from "./launch-session.js";
 import { attemptEndedOnItsOwnWhileStopping, attemptObservedFailing } from "./observed-attempt-ends.js";
-import { goalWorkspacePathCheck, goalReadablePaths, type GoalReferenceManifest,
+import { goalWorkspacePathCheck, goalReadablePaths, goalFileContentIdentity, type GoalReferenceManifest,
   type GoalWorkspacePath } from "./goal-workspace.js";
 import { buildForeachGeneratedTasks, nextTaskRecordIndex } from "./engine-run-graph.js";
 import type { WorkflowRunRecord, WorkflowTaskRunRecord } from "./types.js";
@@ -4855,8 +4858,19 @@ function executionRouteQualifies(input: PolicyPreparation, scope: PolicyScopeSna
   try {
     const authority = definition.goal.authority, execution = authority.execution;
     if (!execution || !scope || !policyScopeUnchanged(input, scope)) return false;
+    // An offline fixture qualification is NOT production (including Goal-work) authority. Only the ONE
+    // parent-qualified live binding (exact qualification identity in the sealed host spec) reaches the paid
+    // consent; the private factory re-checks the live pinned provenance before any effect.
+    if (execution.requestPlan && "kind" in execution.requestPlan) {
+      if (!isCodeToolsLiveSpec(execution.requestPlan.host)) return false;
+      assertCodeToolsCampaignAuthority(host.confirm, goalHash(definition), input.cwd);
+    }
     if (derivedGoalInputs.get(input) || scope.ancestryRootRunId !== scope.parentRunId) return false;
-    if (scope.recovery !== undefined || authority.referencePaths?.length) return false;
+    // P2: read-only references stay refused for every execution route EXCEPT the qualified live code-tools (v2) spec, whose
+    // candidate tree must be R: the writable scope is observed byte-for-byte and bounded by the Goal JSON limit. The host
+    // capture already takes exact W/R inputs (captureExecutionInputs), and the v2 runner re-verifies every candidate digest.
+    const codeToolsLive = !!execution.requestPlan && "kind" in execution.requestPlan;
+    if (scope.recovery !== undefined || (authority.referencePaths?.length && !codeToolsLive)) return false;
     if (!broker.workflowGoalInitialSdkPortAvailable(host)) return false;
     const supplier = broker.describeWorkflowGoalInitialSdkSupplier(host);
     if (supplier.status !== "dormant" || supplier.supplier !== nativeSupplier ||
@@ -4909,8 +4923,19 @@ async function observeGoalScopeBeforeConsent(cwd: string, definition: GoalWorkfl
     const request = { originRoot: cwd, repository,
       scope: [...authority.allowedPaths].sort(), referencePaths: [...(authority.referencePaths ?? [])].sort(),
       protectedPaths: [...authority.protectedPaths].sort(), controlRoots };
-    await observeGoalWorkspaceOrigin(request);
-    return await observeGoalWorkspaceReferences(request);
+    const origin = await observeGoalWorkspaceOrigin(request);
+    const references = await observeGoalWorkspaceReferences(request);
+    if (authority.execution?.requestPlan && 'kind' in authority.execution.requestPlan) {
+      const bound = route && qualifiedExecutionRoutes.get(route);
+      if (!bound) throw new Error('GOAL_CODE_TOOLS_CAMPAIGN_AUTHORITY_REQUIRED');
+      const { inputs } = assertCodeToolsCampaignAuthority(bound.confirm, goalHash(definition), cwd);
+      for (const pin of [inputs.nativePlan, inputs.oracle, ...inputs.oracleData]) {
+        const observed = origin.files.find(file => file.path === pin.path);
+        const digest = observed ? goalFileContentIdentity(observed.worktree)?.sha256 : references?.files.find(file => file.path === pin.path)?.sha256;
+        if (digest !== pin.sha256) throw new Error('GOAL_CODE_TOOLS_APPROVED_INPUT_DRIFT');
+      }
+    }
+    return references;
   } catch (error) {
     throw new Error(`Goal scope cannot be observed before consent: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -7729,6 +7754,8 @@ export function assertPreparedWorkflowGoalPolicyCurrent(input: PolicyPreparation
     throw new Error("Goal policy prepared admission is unavailable or mismatched");
   if (!captured.engine) throw new Error("Goal policy ordinary engine admission is unavailable");
   input.host.runtime.assertWorkflowEngineSession(captured.engine.session);
+  const definition = captured.engine.preview.definition, decl = definition.goal.authority.execution?.requestPlan;
+  if (decl && 'kind' in decl) assertCodeToolsCampaignAuthority(captured.host.confirm, goalHash(definition), input.cwd, input.ancestryRootRunId);
 }
 
 const hostLifetimeBrand: unique symbol = Symbol("workflow.goalHostLifetime");
@@ -7958,6 +7985,8 @@ export function assertWorkflowGoalHostLifetimeCurrent(handle: PreparedWorkflowGo
         workflowGoalProfileConfiguration(state.prepared) !== state.configuration)
       throw new Error("Goal original host admission/profile changed");
     state.preparation.runtime.assertWorkflowEngineSession(state.engine.session);
+    const definition = state.engine.preview.definition, decl = definition.goal.authority.execution?.requestPlan;
+    if (decl && 'kind' in decl) assertCodeToolsCampaignAuthority(state.preparation.host.confirm, goalHash(definition), state.binding.cwd, state.owner.rootRunId);
     assertWorkflowGoalProfileConfigurationCurrent(state.prepared, state.configuration, state.binding.policy);
     state.controller.signal.throwIfAborted();
   } catch (error) { void revokeGoalHostLifetime(state); throw error; }
@@ -8544,6 +8573,13 @@ export function prepareWorkflowGoalHostPostProducerVerifierPhase(lifetime: Prepa
 /** Host data projection only, not execution/paid permission. The native factory
  * must separately prove producer/request drain before staging work and obtain
  * the Goal consent envelope (re-checked at paid driver entry) before credentials or physical dispatch. */
+export function workflowGoalHostCodeToolsCampaignAuthority(handle: PreparedWorkflowGoalHostLifetime) {
+  assertWorkflowGoalHostLifetimeCurrent(handle);
+  const state = originalGoalHostLifetime(handle);
+  return assertCodeToolsCampaignAuthority(state.preparation.host.confirm,
+    goalHash(state.engine.preview.definition), state.binding.cwd, state.owner.rootRunId);
+}
+
 export function workflowGoalHostExecutionContext(handle: PreparedWorkflowGoalHostLifetime) {
   assertWorkflowGoalHostLifetimeCurrent(handle);
   const state = originalGoalHostLifetime(handle), definition = state.engine.preview.definition;
@@ -8598,6 +8634,8 @@ export async function readWorkflowGoalExecutionPlan(handle: PreparedWorkflowGoal
   const observed = await workspace.captureExecutionInputs([context.execution.planPath], candidateHash,
     context.execution.limits.inputBytes);
   assertWorkflowGoalHostLifetimeCurrent(handle);
+  if (context.execution.requestPlan && 'kind' in context.execution.requestPlan)
+    assertCodeToolsInputPin(workflowGoalHostCodeToolsCampaignAuthority(handle).inputs.nativePlan, context.execution.planPath, observed.files[0].bytes);
   return Object.freeze({ candidateHash, bytes: observed.files[0].bytes });
 }
 
@@ -8625,22 +8663,35 @@ export async function captureWorkflowGoalExecutionInputs(handle: PreparedWorkflo
   // EK: the paid request plan is compiled HERE, at sealing, only from the
   // consented definition's declaration (definitionHash) over these captured
   // bytes, and sealed into the private capture (its digest joins snapshotHash).
-  let requestPlan: ScienceRequestPlan | ScienceRefusal | undefined;
-  if (context.execution.requestPlan) {
+  let requestPlan: ScienceRequestPlan | ScienceCodeToolsPlan | ScienceRefusal | undefined;
+  let codeToolsHost: Parameters<typeof captureGoalExecutionInputs>[0]["codeToolsHost"];
+  const declared = context.execution.requestPlan;
+  if (declared) {
     let budget: Awaited<ReturnType<typeof workflowGoalHostExecutionBudgetSnapshot>> | undefined;
     try { budget = await workflowGoalHostExecutionBudgetSnapshot(handle); } catch { budget = undefined; } // UNKNOWN, never zero.
     assertWorkflowGoalHostLifetimeCurrent(handle);
     // EN-F7: the paid operation stages at the CURRENT (0-based) post-producer
     // generation, so generations already used = that generation number; absent = UNKNOWN.
     const generations = [...state.postProducerGenerations.keys()];
-    requestPlan = sealWorkflowGoalRequestPlan(context.execution.requestPlan, observed.files,
+    requestPlan = sealWorkflowGoalRequestPlan(declared, observed.files,
       budget && { cap: Math.min(budget.cap, context.execution.limits.campaignRequests), used: budget.used,
         ...(generations.length ? { generationsUsed: Math.max(...generations) } : {}) });
+    if ("kind" in declared) {
+      if (!requestPlan.ok) throw new Error(`GOAL_CODE_TOOLS_PLAN_REFUSED:${requestPlan.code}`);
+      if (requestPlan.schema !== "science-request-plan-v2") throw new Error("GOAL_CODE_TOOLS_CAPTURE_SCHEMA");
+      const spec = qualifyCodeToolsDefinition(context.execution, requestPlan, context.requestCap);
+      // Fixture: the synthetic profile identity. Live: the lane profile hash, bound by the paid factory (phase A/B).
+      if (!isCodeToolsLiveSpec(spec) && captured.profileHash !== offlineCodeToolsProfileHash(requestPlan, spec)) throw new Error("GOAL_CODE_TOOLS_PROFILE_DRIFT");
+      const manifestBytes = observed.files.find(file => file.path === spec.manifestPath)?.bytes;
+      if (!manifestBytes) throw new Error("GOAL_CODE_TOOLS_MANIFEST_MISSING");
+      parseCodeToolsManifest(manifestBytes, requestPlan.task.candidateManifestSha256);
+      codeToolsHost = { definitionHash: context.definitionHash, imageId: context.execution.imageId, spec };
+    }
   }
   return captureGoalExecutionInputs({ root: captured.root, owner: handle, ownerId: context.rootRunId,
     epoch: 0, operationId: captured.operationId, expectedCandidateHash: observed.candidateHash,
     profileHash: captured.profileHash, writePaths, readPaths, files: observed.files,
-    ...(requestPlan ? { requestPlan } : {}),
+    ...(requestPlan ? { requestPlan } : {}), ...(codeToolsHost ? { codeToolsHost } : {}),
     maxBytes: context.execution.limits.inputBytes,
     async assertSourceCurrent(owner, epoch) {
       if (owner !== handle || epoch !== 0) throw new Error("Goal original execution capture owner changed");
@@ -8657,7 +8708,8 @@ export async function captureWorkflowGoalExecutionInputs(handle: PreparedWorkflo
  * Goal request ledger supplies requestsUsed; the current settled generation
  * number supplies generationsUsed (EN-F7; absent = UNKNOWN, never 0). */
 function sealWorkflowGoalRequestPlan(declared: GoalExecutionRequestPlanDeclaration,
-  files: readonly { path: string; bytes: Uint8Array }[], budget: { cap: number; used: number; generationsUsed?: number } | undefined): ScienceRequestPlan | ScienceRefusal {
+  files: readonly { path: string; bytes: Uint8Array }[], budget: { cap: number; used: number; generationsUsed?: number } | undefined): ScienceRequestPlan | ScienceCodeToolsPlan | ScienceRefusal {
+  if ("kind" in declared) return sealWorkflowGoalCodeToolsPlan(declared, files, budget);
   const sources = [];
   for (const source of declared.sources) {
     const file = files.find(entry => entry.path === source.path);
@@ -9305,6 +9357,8 @@ async function prepareWorkflowGoalPolicyRouted(input: PolicyPreparation, routeCe
     await recheck();
     // F5: synchronous post check; no await until preparedPolicies.set.
     assertWorkflowGoalExecutionAdmissionQualifiedNow(definition, () => executionQualifiedNow("post"), retireExecutionRoute);
+    const v2 = definition.goal.authority.execution?.requestPlan;
+    if (v2 && 'kind' in v2) assertCodeToolsCampaignAuthority(boundConfirm, goalHash(definition), input.cwd, input.ancestryRootRunId);
     const prepared = Object.freeze({ [policyAdmissionBrand]: true as const });
     preparedPolicies.set(prepared, { host: initialHost, runtime: initialHost.runtime, binding: policyPreparationBinding(input),
       engine: { session, preview, agents, workerAgent, recheckSources: async () => {
@@ -10451,13 +10505,17 @@ export async function executeWorkflowEngineGoalPolicy(input: PolicyPreparation &
       const control = matching.length === 1 ? matching[0].control as { schema?: unknown; candidate?: unknown } | undefined : undefined;
       if (control?.schema !== "goal-candidate-evidence-v1" || control.candidate === undefined)
         throw new Error("Goal command verifier subject candidate unavailable");
-      const engine = preparedPolicies.get(prepared)?.engine;
-      if (!engine?.workspace) throw new Error("Goal command verifier requires the original candidate workspace");
+      const state = preparedPolicies.get(prepared), engine = state?.engine;
+      if (!state || !engine?.workspace) throw new Error("Goal command verifier requires the original candidate workspace");
       const workspace = await engine.workspace;
+      const decl = definition.goal.authority.execution?.requestPlan;
+      const approvedInputs = decl && 'kind' in decl
+        ? assertCodeToolsCampaignAuthority(state.host.confirm, goalHash(definition), input.cwd, input.ancestryRootRunId ?? input.parentRunId).inputs
+        : undefined;
       await input.assertCurrent(); assertPreparedWorkflowGoalPolicyCurrent(input, prepared);
       const verification = await runGoalCommandVerifier({ originRoot: input.cwd, workspace,
         config: criterion.verifier.config as unknown as GoalCommandVerifierConfig, signal: input.stopSignal,
-        expectedCandidateHash: goalHash(control.candidate) });
+        expectedCandidateHash: goalHash(control.candidate), ...(approvedInputs ? { approvedInputs } : {}) });
       await input.assertCurrent(); assertPreparedWorkflowGoalPolicyCurrent(input, prepared);
       commandResults.set(criterion.id, { verdict: goalCommandVerdict(verification), reason: null, verification });
     } catch (error) {

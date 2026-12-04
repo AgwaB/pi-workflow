@@ -6,7 +6,11 @@
 // pre-registered format-failure disposition. Nothing is clamped, sampled, re-run or substituted.
 import { createHash } from 'node:crypto';
 import { SCIENCE_MINIMUM_ALLOCATION, SCIENCE_STRUCTURES, type ScienceRoleAllocation, type ScienceShardBinding,
-  type ScienceStructure } from './goal-execution-science-request-plan.js';
+  type ScienceStructure, compileScienceCodeToolsPlanV2, isScienceCodeToolsApproval, isScienceCodeToolsProfile,
+  isScienceCodeToolsProtocol, isScienceCodeToolsStructure, isScienceCodeToolsTask, SCIENCE_CODE_TOOLS_REQUEST_CEILING,
+  SCIENCE_CODE_TOOLS_SLOTS, SCIENCE_CODE_TOOLS_DOCKER_CONTRACT, scienceCodeToolsContextFits, scienceCodeToolsRoles,
+  type ScienceBudget, type ScienceCodeToolsPlan, type ScienceCodeToolsProtocol, type ScienceCodeToolsTask,
+  type ScienceFrozenSource, type ScienceRefusal } from './goal-execution-science-request-plan.js';
 
 export interface ScienceShardTableInput {
   readonly tableId: string;
@@ -175,6 +179,7 @@ export function compileScienceShardTableV1(input: ScienceShardTableInput): Scien
 
 /** Recomputes the table digest (tamper check for a stored SHARD-PLAN). */
 export function verifyScienceShardTable(table: ScienceShardTable): boolean {
+  if (table.schema !== 'science-shard-table-v1') return false;
   const { tableSha256, ...body } = table;
   return sha(canonical(body)) === tableSha256;
 }
@@ -183,6 +188,115 @@ export function scienceShardBinding(table: ScienceShardTable, index: number): Sc
   const shard = table.shards.find(s => s.index === index);
   if (!shard) throw new Error(`no shard ${index}`);
   return { tableId: table.tableId, tableSha256: table.tableSha256, index, count: table.shards.length, repetition: shard.repetition };
+}
+
+export interface ScienceCodeToolsShardTableInput extends ScienceCodeToolsProtocol {
+  readonly tableId: string;
+  readonly approvalId: string;
+  readonly profiles: ScienceShardTableInput['profiles'];
+  readonly tasks: readonly ScienceCodeToolsTask[];
+  readonly structures: readonly ScienceStructure[];
+  readonly repetitions: number;
+  readonly seed: number;
+  readonly perRunRequestCeiling: number;
+  readonly orchestrationReserve: number;
+}
+interface CodeToolsCounts { readonly roleFrames: number; readonly toolSlots: number; readonly maxModelTurns: number }
+export interface ScienceCodeToolsShard extends Required<ScienceShard>, CodeToolsCounts {}
+export interface ScienceCodeToolsShardTable extends ScienceCodeToolsShardTableInput {
+  readonly ok: true; readonly schema: 'science-shard-table-v2'; readonly runUnit: 'trial';
+  readonly dockerContract: typeof SCIENCE_CODE_TOOLS_DOCKER_CONTRACT;
+  readonly countsPerTrial: Readonly<Partial<Record<ScienceStructure, CodeToolsCounts>>>;
+  readonly requestsPerTrial: Readonly<Partial<Record<ScienceStructure, number>>>;
+  readonly totals: ScienceShardTable['totals'] & CodeToolsCounts;
+  readonly shards: readonly ScienceCodeToolsShard[];
+  readonly tableSha256: string;
+}
+
+// This is a materialized table (not a lazy sequence); reject the whole table before allocating an unbounded deck.
+const MAX_CODE_TOOLS_SHARDS = 100_000;
+const CODE_TABLE_FIELDS = ['kind', 'limits', 'resultRule', 'retentionRule', 'tableId', 'approvalId', 'profiles', 'tasks', 'structures',
+  'repetitions', 'seed', 'perRunRequestCeiling', 'orchestrationReserve'] as const;
+
+/** One profile × task × structure × repetition per shard; counts are maxima, not model dispatches. */
+export function compileScienceCodeToolsShardTableV2(input: ScienceCodeToolsShardTableInput): ScienceCodeToolsShardTable | ScienceShardRefusal {
+  if (!isScienceCodeToolsProtocol(input) || Object.keys(input).length !== CODE_TABLE_FIELDS.length
+    || !CODE_TABLE_FIELDS.every(k => Object.hasOwn(input, k))) return refuse('protocol', 'explicit code-tools-v1 fields required; no allocation or legacy options');
+  const { kind, resultRule, retentionRule, tableId, approvalId, repetitions, seed, perRunRequestCeiling, orchestrationReserve } = input;
+  if (typeof tableId !== 'string' || !SAFE.test(tableId) || !isScienceCodeToolsApproval(approvalId) || approvalId.length > 180
+    || !isCount(repetitions, 1) || !isCount(seed) || seed > 0xffffffff
+    || !isCount(perRunRequestCeiling, 1) || !isCount(orchestrationReserve)) return refuse('table', 'invalid table id, approval, repetition, seed or budget');
+  const unique = (xs: readonly unknown[]) => xs.length > 0 && new Set(xs).size === xs.length;
+  if (!Array.isArray(input.profiles) || !Array.isArray(input.tasks) || !Array.isArray(input.structures)
+    || ![...input.profiles].every(isScienceCodeToolsProfile) || !unique(input.profiles.map(p => p.id))
+    || ![...input.tasks].every(isScienceCodeToolsTask) || !unique(input.tasks.map(t => t.id))
+    || ![...input.structures].every(isScienceCodeToolsStructure) || !unique(input.structures)) return refuse('table', 'invalid or duplicate task, profile or structure');
+  const limits = { ...input.limits }, profiles = input.profiles.map(p => ({ ...p })), tasks = input.tasks.map(t => ({ ...t }));
+  const structures: ScienceStructure[] = [...input.structures];
+  const countsPerTrial: Partial<Record<ScienceStructure, CodeToolsCounts>> = {};
+  const requestsPerTrial: Partial<Record<ScienceStructure, number>> = {};
+  let perCellGroupTurns = 0, perCellGroupRoles = 0, maxRunRequests = 0;
+  for (const s of structures) {
+    const roles = scienceCodeToolsRoles(s);
+    if (roles.some(role => !scienceCodeToolsContextFits(limits, role.toolSlots))) return refuse('context-too-large', 'one role exceeds the sealed context allowance');
+    const toolSlots = roles.reduce((sum, role) => sum + role.toolSlots, 0), maxModelTurns = toolSlots + roles.length;
+    if (toolSlots !== SCIENCE_CODE_TOOLS_SLOTS) return refuse('allocation', 'invalid B30 role allocation');
+    const required = maxModelTurns + orchestrationReserve;
+    if (!isCount(required)) return refuse('overflow', 'per-run request arithmetic overflow');
+    if (required > Math.min(perRunRequestCeiling, SCIENCE_CODE_TOOLS_REQUEST_CEILING))
+      return refuse('run-ceiling', 'a shard exceeds the request ceiling including orchestration reserve; no clamp');
+    maxRunRequests = Math.max(maxRunRequests, required);
+    countsPerTrial[s] = { roleFrames: roles.length, toolSlots, maxModelTurns };
+    requestsPerTrial[s] = maxModelTurns;
+    perCellGroupTurns += maxModelTurns; perCellGroupRoles += roles.length;
+  }
+  const groups = profiles.length * tasks.length, cells = groups * structures.length, trials = cells * repetitions;
+  const paidRequests = groups * perCellGroupTurns * repetitions, roleFrames = groups * perCellGroupRoles * repetitions;
+  const toolSlots = trials * SCIENCE_CODE_TOOLS_SLOTS;
+  if (![groups, cells, trials, paidRequests, roleFrames, toolSlots].every(n => isCount(n, 1))) return refuse('overflow', 'whole-table count arithmetic overflow');
+  if (trials > MAX_CODE_TOOLS_SHARDS) return refuse('table-too-large', 'too many materialized shards; no partial table');
+  const shards: ScienceCodeToolsShard[] = [], next = rng(seed), width = String(trials).length;
+  const units = profiles.flatMap(p => tasks.flatMap(task => structures.map(structure => ({ profileId: p.id, taskId: task.id, structure }))));
+  for (let repetition = 1; repetition <= repetitions; repetition++) {
+    const deck = [...units];
+    for (let i = deck.length - 1; i > 0; i--) { const j = next() % (i + 1); [deck[i], deck[j]] = [deck[j]!, deck[i]!]; }
+    for (const unit of deck) {
+      const index = shards.length + 1, cell = `${unit.profileId}/${unit.taskId}/${unit.structure}`, counts = countsPerTrial[unit.structure]!;
+      shards.push({ ...unit, ...counts, index, repetition, seed: next() & 0xffffff,
+        approvalId: `${approvalId}:shard-${String(index).padStart(width, '0')}`, plannedPaidRequests: counts.maxModelTurns,
+        cells: [cell], trials: [`${cell}#r${repetition}`] });
+    }
+  }
+  const body = { ok: true as const, schema: 'science-shard-table-v2' as const, kind, runUnit: 'trial' as const,
+    dockerContract: SCIENCE_CODE_TOOLS_DOCKER_CONTRACT, tableId, approvalId, profiles, tasks, structures, repetitions, seed,
+    perRunRequestCeiling, orchestrationReserve, limits, resultRule, retentionRule, countsPerTrial, requestsPerTrial, shards,
+    totals: { cells, trials, shards: shards.length, paidRequests, roleFrames, toolSlots, maxModelTurns: paidRequests, maxRunRequests } };
+  return { ...body, tableSha256: sha(canonical(body)) };
+}
+
+/** Verify content AND independently re-derive schedule, coverage and maxima (a fresh digest alone is insufficient). */
+export function verifyScienceCodeToolsShardTableV2(value: unknown): value is ScienceCodeToolsShardTable {
+  const table = value as ScienceCodeToolsShardTable | null;
+  if (table?.schema !== 'science-shard-table-v2' || !Array.isArray(table.shards) || table.shards.length > MAX_CODE_TOOLS_SHARDS) return false;
+  try {
+    const input = Object.fromEntries(CODE_TABLE_FIELDS.map(k => [k, table[k]])) as unknown as ScienceCodeToolsShardTableInput;
+    const expected = compileScienceCodeToolsShardTableV2(input);
+    return expected.ok && expected.tableSha256 === table.tableSha256 && canonical(expected) === canonical(table);
+  } catch { return false; }
+}
+
+/** Compile one table-derived trial over fresh pinned bytes and the actual settled per-run budget. */
+export function compileScienceCodeToolsShardPlanV2(table: ScienceCodeToolsShardTable, index: number,
+  sources: readonly ScienceFrozenSource[], budget: ScienceBudget): ScienceCodeToolsPlan | ScienceRefusal {
+  if (!verifyScienceCodeToolsShardTableV2(table) || !isCount(index, 1) || index > table.shards.length) return refuse('shard', 'invalid table or shard index');
+  if (!isCount(budget?.requestLimit, 1) || !isCount(budget.goalHeadroomRequests) || budget.goalHeadroomRequests < table.orchestrationReserve)
+    return refuse('budget', 'root request limit and at least the sealed orchestration reserve required');
+  const s = table.shards[index - 1]!;
+  return compileScienceCodeToolsPlanV2({ kind: table.kind, limits: table.limits, resultRule: table.resultRule, retentionRule: table.retentionRule,
+    approvalId: s.approvalId, structure: s.structure, profile: table.profiles.find(p => p.id === s.profileId)!,
+    task: table.tasks.find(t => t.id === s.taskId)!, sources,
+    budget: { ...budget, requestLimit: Math.min(table.perRunRequestCeiling, budget.requestLimit) },
+    shard: { tableId: table.tableId, tableSha256: table.tableSha256, count: table.shards.length, index, repetition: s.repetition } });
 }
 
 export type ScienceTrialDisposition = 'scored' | 'format-failure' | 'provider-refusal' | 'infrastructure-failure' | 'unknown' | 'not-run';

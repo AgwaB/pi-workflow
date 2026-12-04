@@ -1,0 +1,14 @@
+{
+  "schema": "code-tools-campaign-approval-v1",
+  "tableId": "code-smoke-07h-01",
+  "workspace": "/Users/toby/goal-code-smoke-01",
+  "tableSha256": "14064278333dec65e2835ddf595dc689ed3b48e665179453b6d72386eb8f9cae",
+  "shardListSha256": "a8e9bb6ca46c6940e42af655bfe26bb32bde9cdb1350a67b49f200e83726ce0c",
+  "structures": ["S0", "M0", "FR", "CP"],
+  "models": ["claude-sonnet-5-5"],
+  "efforts": ["high"],
+  "repetitions": 1,
+  "runs": 4,
+  "perRunCeiling": 80,
+  "approvedBy": "owner 2026-12-03 (구조별 1회 시험, 기대 $5~15)"
+}

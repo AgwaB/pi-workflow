@@ -2573,6 +2573,9 @@ export function createGoalRequestBudget(limit: number | undefined) {
   // HN-H3: paid extension-lane frames reserved in THIS Root ledger before each call (never refunded:
   // UNKNOWN consumes; never retried). Counted with records in every cap/used view.
   let paidLaneFrames = 0;
+  // Detached synthetic code-tools turns share the Root counter, but retain their own settlement state.
+  const offlineCodeTools = new Map<string, { ordinal: number; settled: boolean }>();
+  const offlineInFlight = () => [...offlineCodeTools.values()].filter(record => !record.settled).length;
   const trackOperation = (operation: Promise<void>) => {
     const generation = ++queueGeneration;
     queue = operation;
@@ -2615,7 +2618,7 @@ export function createGoalRequestBudget(limit: number | undefined) {
       // Ends once: a later release after deny does not let held work through.
     const end = (denied: boolean) => { if (!state.active) return; state.denied = denied; state.active = false; if (hold === state) hold = undefined; };
       return {
-        inFlight: () => admitting + [...records.values()].filter(record =>
+        inFlight: () => admitting + offlineInFlight() + [...records.values()].filter(record =>
           record.phase === "reserved" || record.phase === "released" || record.phase === "settling").length,
         heldForMs: () => state.waiting.size ? Date.now() - Math.min(...[...state.waiting].map(entry => entry.since)) : 0,
         /** The run continues: held requests proceed. */
@@ -2646,6 +2649,22 @@ export function createGoalRequestBudget(limit: number | undefined) {
       if (limit !== undefined && records.size + paidLaneFrames >= limit) throw new Error("Goal request cap exhausted");
       paidLaneFrames++;
       return Object.freeze({ limit, used: records.size + paidLaneFrames });
+    },
+    /** Offline fixture only. Counts against the same Root as stock and extension requests. */
+    reserveOfflineCodeToolsFrame(id: string): number {
+      if (!/^goal-code-[a-f0-9]{64}-f[0-3]-t(?:[0-9]|[12][0-9]|30)$/.test(id) || offlineCodeTools.has(id))
+        throw new Error("Goal offline turn identity invalid or already reserved");
+      if (hold?.active || settledGeneration !== queueGeneration || poisoned || offlineInFlight()
+        || limit === undefined || records.size + paidLaneFrames >= limit) throw new Error("Goal offline reservation not current");
+      const ordinal = records.size + ++paidLaneFrames;
+      offlineCodeTools.set(id, { ordinal, settled: false });
+      return ordinal;
+    },
+    finishOfflineCodeToolsFrame(id: string, ordinal: number, known: boolean): void {
+      const record = offlineCodeTools.get(id);
+      if (!record || record.ordinal !== ordinal || record.settled) throw new Error("Goal offline settlement identity mismatch");
+      record.settled = true;
+      if (!known) poisoned = true;
     },
     /** Final host-effect guard, AFTER its async barrier and directly before send. */
     assertStableLaunchCurrent(assertLive: () => void = () => undefined): void {
@@ -2678,11 +2697,11 @@ export function createGoalRequestBudget(limit: number | undefined) {
         await pending.catch(() => undefined);
         if (pending === queue && generation === queueGeneration) break;
       }
-      if (poisoned || [...records.values()].some(record => !record.owned || record.phase !== "settled")) return null;
+      if (poisoned || offlineInFlight() || [...records.values()].some(record => !record.owned || record.phase !== "settled")) return null;
       return records.size + paidLaneFrames;
     },
     assertSettled(prefix?: string) {
-      if (poisoned || [...records.entries()].some(([id, record]) =>
+      if (poisoned || offlineInFlight() || [...records.entries()].some(([id, record]) =>
           (!prefix || id.startsWith(`${prefix}:`)) && record.phase !== "settled"))
         throw new Error("Goal requests retain UNKNOWN or unsettled reservations");
     },

@@ -121,8 +121,9 @@ export function goalExtensionProviderRefusal(message: unknown): Readonly<{ categ
   if (!match || !usage) return null;
   return frozen({ category: match[1] ?? null, usage: frozen({ ...usage }) });
 }
+type GoalExtensionPayloadHook = (body: unknown) => unknown;
 export interface GoalExtensionPaidWire {
-  frame(context: unknown, signal?: AbortSignal): Promise<Readonly<{ status: "completed" | "UNKNOWN"; message?: unknown; record: GoalExtensionWireRecord }>>;
+  frame(context: unknown, signal?: AbortSignal, onPayload?: GoalExtensionPayloadHook): Promise<Readonly<{ status: "completed" | "UNKNOWN"; message?: unknown; record: GoalExtensionWireRecord }>>;
   ledger(): Readonly<{ used: number; ceiling: number; records: readonly GoalExtensionWireRecord[] }>;
 }
 type Captured = Readonly<{ provider: object; record: Readonly<GoalSdkHostExtensionAuthSource> }>;
@@ -177,7 +178,7 @@ export function openGoalExtensionPaidWire(input: Readonly<{
     return full;
   };
   return Object.freeze({
-    async frame(context: unknown, signal?: AbortSignal) {
+    async frame(context: unknown, signal?: AbortSignal, onPayload?: GoalExtensionPayloadHook) {
       if (poisoned) refuse("WIRE_POISONED");
       if (busy) refuse("WIRE_BUSY");
       verify();
@@ -202,7 +203,8 @@ export function openGoalExtensionPaidWire(input: Readonly<{
       try {
         let stream: unknown;
         try {
-          stream = (streamSimple as (...a: unknown[]) => unknown).call(provider, raw, context, { ...dto.options, ...(signal ? { signal } : {}) });
+          stream = (streamSimple as (...a: unknown[]) => unknown).call(provider, raw, context,
+            { ...dto.options, ...(signal ? { signal } : {}), ...(onPayload ? { onPayload } : {}) });
         } catch (error) { terminalError = goalExtensionWireErrorOf(error); return unknown("STREAM_CALL_THREW"); }
         streamCalled = true;
         try {
