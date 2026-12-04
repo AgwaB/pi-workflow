@@ -99,9 +99,23 @@ In `goal-initial-native-ancestor-release.test.mjs`, all four `T06 child release/
 
 ## Verification and remaining risks
 
+Local macOS verification:
+
+| Check | Result |
+| --- | --- |
+| Node 24.22.2: `check:scripts`, `check:release-workflow`, `check:public-surface`, `typecheck`, `build`, `test:build` | Passed. Non-build checks were also rerun after the T06 fixture fix. |
+| Node 24.22.2: `npm run e2e` | Passed. |
+| Full `node --test --test-concurrency=2 test/unit/*.test.mjs`, CT SDK configured | 4,863 passed, 0 failed or cancelled, 13 skipped. The final rerun used the same ignored SDK config through the supported explicit-path override. |
+| Same full suite without CT SDK configuration | 4,744 passed, 0 failed or cancelled, 132 skipped. The default file was temporarily renamed with the override unset, then restored and verified present. |
+| Seven changed path-fixture test files with `TMPDIR` unset and with an alternate `/tmp/x.*` directory | 66 passed, 0 failed in each run. |
+| Node 22.23.4: settlement ACK, IU watcher, recovery, native factory and reference batch tests | 45 passed, 0 failed. |
+| Targeted macOS campaign/draft regression and configured T06 rerun | 37 and 10 passed, respectively, 0 failed. |
+| Focused non-darwin branches on macOS (test-only `process.platform` override) | 5 passed, 5 explicit platform skips, 0 failed. A broader synthetic run also showed three unrelated draft failures; those exact tests passed on both Ubuntu jobs in run `47338735974`. |
+
 Ubuntu was not run locally; a platform-branch check on macOS is not a Linux kernel or filesystem test.
 
 - `goal-execution-controller`, `goal-native-paid-runner`, `goal-workflow-host-lifetime`, `goal-reference-batch-budget`, `goal-initial-native-settlement-ack`: use real Unix-domain sockets and filesystem modes. The Ubuntu default `/tmp` makes the socket paths shorter than the tested macOS paths; exceptionally long or unsuitable `TMPDIR` (socket limits, ownership, unsupported filesystem) remains outside this fix.
 - `goal-jb-campaign-host-wait`, `goal-jd-campaign-detached`, `goal-ki-campaign-pause-inflight`: remaining macOS end-to-end cases include watcher and UI timing. Those with an admitted real command-verifier run are intentionally not exercised on Ubuntu; portable campaign orchestration coverage remains in `goal-iu-campaign-runtime` and other campaign tests.
 - `goal-initial-native-settlement-ack`: exact CI Node 22.19.0 unavailable locally; the test-module-mock API is experimental. Node 24 emits a deprecation warning but still accepts `namedExports`; future versions may require changing the mock API once 22.19 is retired.
+- `goal-code-tools-live.test.mjs`: the offline 07h child still has a `/private/tmp` `TMPDIR` fallback if the variable is absent. It passed both Ubuntu jobs in the baseline; if the child starts relying on that directory for IO, it will need a host-derived fallback.
 - CT SDK-local fixtures cannot be verified by the public CI lane without the ignored owner-local configuration; absence should skip only those fixtures that explicitly depend on it.
