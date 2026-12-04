@@ -43,6 +43,20 @@
 - 초기 `check:public-surface` 실패 25건의 기준 비교: main 통과, parallel 5건, code-tools 20건. checker는 변경하지 않고 경로/도구 배치를 수정해 통과했다. v1 golden 원본은 code-tools 단독 archive에서 20/20 통과를 확인했다.
 - `npm run e2e`: **12 통과 / 0 실패**, packed consumer와 bundled 엔진 포함, 외부 작업 시도 0. 첫 시도는 소스 수정 후 갱신되지 않은 `dist`로 packed bytes가 불일치했고, 최종 소스로 `validate` build 후 동일 E2E가 통과했다.
 
+## 통합 검토 r1 후속 수정
+
+- **A9R-01:** v2는 정확한 캠페인 consent를 확인한 뒤 control lease 안에서 취소 표식을 내구적으로 기록하고 starting 신호를 중단한다. 승계·저널·원장 조회는 그 뒤다. 판독 실패 시 취소 표식은 유지하고 가능한 실행 ID만 보고한다. 확인된 승계·fork는 별개 취소 대상으로 안내하며, v1의 승계 및 restart-release 규칙은 유지한다.
+- **A9R-02:** 재연결 관측 watchdog은 정확한 Goal ID의 stop-intent를 원본 호스트 확인보다 먼저 기록한다. 쓰기 실패, 살아 있는 Goal, 정리 중인 stop-intent는 열린 행으로 남긴다. 중단이 확인된 뒤 기존 v2 whole-shard 규칙으로 UNKNOWN을 한 번만 정산한다. v1의 비용 추정 없는 계획에는 새 deadline을 추가하지 않았다.
+- **A9R-03:** 이전 리뷰 JSON의 증거 링크는 당시 checkout의 저장소 내 경로·줄 번호를 보존하고 홈 경로만 `$HOME`으로 마스킹한다. 현재 07h 도구는 `tools/release/`에 있다. 통합 r1 검토 JSON에도 같은 홈 경로 마스킹을 적용했다.
+- **테스트 환경:** CT SDK 및 그 경로 설정에 의존하는 테스트만 설정이 없는 경우 `initial SDK lane not configured`로 skip한다. 설정이 있는 경우와 잘못된 설정의 실패 동작은 유지하고, 독립 테스트는 계속 실행한다.
+
+### r1 후속 검증
+
+- `npm run check:scripts`, `check:release-workflow`, `check:public-surface`, `typecheck`, `build`, `test:build`를 지정한 순서로 실행해 모두 통과했다.
+- 07h 읽기 전용 fixture를 사용한 `CANCEL-DRIFT`, `A9R-01`, `A9R-02` 오프라인 회귀 3개가 모두 통과했다. 과거 리뷰 JSON 9개가 홈 마스킹 외에는 `d6444c7` 이전 바이트와 일치함을 확인했다.
+- `node --test --test-concurrency=2 test/unit/*.test.mjs`는 `TMPDIR=/private/tmp`, umask `0022`, 지정된 A9R/KI 이전 빌드 및 07h fixture를 사용했다. **SDK 설정 없음: 4,737 통과 / 2 실패 / 130 skip**(CT 의존 121개). **SDK 설정 있음: 4,858 통과 / 2 실패 / 9 skip.** CT 의존 테스트 121개는 모두 실행되어 통과했다. 마지막 skip 보완 후에도 설정을 복원하여 해당 native boundary 파일 6개 모두 통과를 확인했다. 두 전체 실행의 실패는 `node_modules` SDK symlink 환경의 기존 HX F2 및 HZ 검사뿐이다. 임시 이동했던 SDK 설정은 원위치에 복원했다.
+- `npm run e2e`: **12 통과 / 0 실패**. E2E의 금지된 외부 작업 이벤트는 0이었다.
+
 ## 남은 위험과 미해결
 
 - [엔진 TODO](../lf-review/ENGINE-TODO-OPEN.md): R5-02/R6-02(손상된 별개 캠페인 기록이 저장 정의 기반 일반 Goal resume을 차단하는 경우), R6-01(비용 추정 없는 실제 orphan에서 observer heartbeat에 의한 대기; cancel 경로는 남음).
