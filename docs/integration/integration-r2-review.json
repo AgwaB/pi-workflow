@@ -5,7 +5,7 @@
     "evidence": [
       "worktree의 HEAD와 브랜치 ref를 읽어 029864e를 확인하고, 제공된 diff의 런타임 변경을 현재 소스에 대조했습니다.",
       "v2 취소 표식 기록부터 활성 ID의 stop-intent 발행까지, 그리고 재연결 관측에서 UNKNOWN 정산과 취소 목록 제외까지 추적했습니다. 수정분에서 이중 정산이나 명시적 유료 Run 승인 우회는 찾지 못했습니다.",
-      "[CT skip 조건](file:///Users/toby/pi/piwf-goal-integration-20261204/test/unit/helpers/initial-sdk-lane.mjs#L10)은 환경변수와 기본 설정 파일이 모두 없을 때만 참입니다. 환경변수가 비어 있거나 설정 파일이 잘못돼도 그 이유로 skip하지 않습니다. 설정이 있는 분기에서 기존 단언이 약화된 변경은 찾지 못했지만, 설정이 없는 분기의 skip 범위는 과도합니다."
+      "[CT skip 조건](file://$HOME/pi/piwf-goal-integration-20261204/test/unit/helpers/initial-sdk-lane.mjs#L10)은 환경변수와 기본 설정 파일이 모두 없을 때만 참입니다. 환경변수가 비어 있거나 설정 파일이 잘못돼도 그 이유로 skip하지 않습니다. 설정이 있는 분기에서 기존 단언이 약화된 변경은 찾지 못했지만, 설정이 없는 분기의 skip 범위는 과도합니다."
     ]
   },
   "blockers": [
@@ -39,7 +39,7 @@
         "id": "A9R2-01",
         "severity": "major",
         "consequence": "spend-risk",
-        "fileLine": "[src/extension.ts:5407–5420](file:///Users/toby/pi/piwf-goal-integration-20261204/src/extension.ts#L5407), [src/goal-campaign.ts:1951–1952](file:///Users/toby/pi/piwf-goal-integration-20261204/src/goal-campaign.ts#L1951), [src/goal-campaign.ts:2338–2354](file:///Users/toby/pi/piwf-goal-integration-20261204/src/goal-campaign.ts#L2338), [src/goal-campaign.ts:2692–2693](file:///Users/toby/pi/piwf-goal-integration-20261204/src/goal-campaign.ts#L2692)",
+        "fileLine": "[src/extension.ts:5407–5420](file://$HOME/pi/piwf-goal-integration-20261204/src/extension.ts#L5407), [src/goal-campaign.ts:1951–1952](file://$HOME/pi/piwf-goal-integration-20261204/src/goal-campaign.ts#L1951), [src/goal-campaign.ts:2338–2354](file://$HOME/pi/piwf-goal-integration-20261204/src/goal-campaign.ts#L2338), [src/goal-campaign.ts:2692–2693](file://$HOME/pi/piwf-goal-integration-20261204/src/goal-campaign.ts#L2692)",
         "scenario": "재연결 관측이 v2 Goal을 running으로 읽은 직후, 같은 ID의 `checkObservedLiveRun` 재판독부터 다음 관측까지 일시적인 I/O 오류가 이어집니다. r1 코드는 재판독 예외를 전파해 행을 열어 둔 채 runner를 종료했습니다. r2는 그 예외를 삼켜 다음 관측으로 넘어갑니다. 아직 watchdog 상태나 stop-intent가 없으므로 다음 관측 실패는 `null`로 바뀌고 최종 정산됩니다.",
         "impact": "실제로 살아 있는 Goal이 UNKNOWN으로 확정돼 이후 캠페인 cancel의 활성 ID 목록에서 빠집니다. 판독이 복구돼도 원본 호스트는 stop-intent 없이 기존 승인 한도 안에서 유료 요청을 계속할 수 있습니다.",
         "minimalFix": "watchdog 상태가 없는 ID의 재판독 실패는 이전처럼 전파하거나, 그 ID를 판독 미확인 상태로 보존해 다음 관측에서도 정산하지 마세요. 최초 running 관측 뒤 두 판독이 연속 실패해도 행과 취소 대상이 유지되는 회귀 테스트를 추가하세요."
@@ -48,7 +48,7 @@
         "id": "A9R2-02",
         "severity": "minor",
         "consequence": "halt-only",
-        "fileLine": "[src/extension.ts:5212–5217](file:///Users/toby/pi/piwf-goal-integration-20261204/src/extension.ts#L5212), [src/extension.ts:5305–5314](file:///Users/toby/pi/piwf-goal-integration-20261204/src/extension.ts#L5305), [src/extension.ts:5415–5420](file:///Users/toby/pi/piwf-goal-integration-20261204/src/extension.ts#L5415), [src/engine.ts:4377–4378](file:///Users/toby/pi/piwf-goal-integration-20261204/src/engine.ts#L4377)",
+        "fileLine": "[src/extension.ts:5212–5217](file://$HOME/pi/piwf-goal-integration-20261204/src/extension.ts#L5212), [src/extension.ts:5305–5314](file://$HOME/pi/piwf-goal-integration-20261204/src/extension.ts#L5305), [src/extension.ts:5415–5420](file://$HOME/pi/piwf-goal-integration-20261204/src/extension.ts#L5415), [src/engine.ts:4377–4378](file://$HOME/pi/piwf-goal-integration-20261204/src/engine.ts#L4377)",
         "scenario": "다른 Pi가 deadline 검사에서 running 스냅샷을 읽은 뒤, stop-intent를 쓰기 전에 원본 Goal이 자연 완료되고 watcher가 종료됩니다. 관측 Pi는 뒤늦게 intent를 쓰지만 원본 호스트 검사에 실패합니다. 이후 terminal 기록과 intent가 함께 보이므로 관측은 계속 running을 반환하지만, 재확인과 캠페인 cancel은 terminal ID의 정리를 시도하지 않습니다.",
         "impact": "실행과 비용 발생이 이미 끝났어도 늦게 기록된 stop-intent 때문에 캠페인 정산이 계속 대기할 수 있습니다.",
         "minimalFix": "stop-intent 발행과 정상 완료가 경합하는 경우를 별도로 조정하세요. 실제 정리 중인 intent는 유지하되, 정리가 끝난 실행에 뒤늦게 붙은 intent는 엔진이 확인해 해소할 수 있게 하세요."
@@ -57,7 +57,7 @@
         "id": "A9R2-03",
         "severity": "minor",
         "consequence": "integrity",
-        "fileLine": "[goal-hb-paid-lane-phase-a.test.mjs:133–140](file:///Users/toby/pi/piwf-goal-integration-20261204/test/unit/goal-hb-paid-lane-phase-a.test.mjs#L133), [goal-en-paid-review-fixes.test.mjs:47–68](file:///Users/toby/pi/piwf-goal-integration-20261204/test/unit/goal-en-paid-review-fixes.test.mjs#L47), [goal-sdk-file-auth-tool.test.mjs:7–12](file:///Users/toby/pi/piwf-goal-integration-20261204/test/unit/goal-sdk-file-auth-tool.test.mjs#L7)",
+        "fileLine": "[goal-hb-paid-lane-phase-a.test.mjs:133–140](file://$HOME/pi/piwf-goal-integration-20261204/test/unit/goal-hb-paid-lane-phase-a.test.mjs#L133), [goal-en-paid-review-fixes.test.mjs:47–68](file://$HOME/pi/piwf-goal-integration-20261204/test/unit/goal-en-paid-review-fixes.test.mjs#L47), [goal-sdk-file-auth-tool.test.mjs:7–12](file://$HOME/pi/piwf-goal-integration-20261204/test/unit/goal-sdk-file-auth-tool.test.mjs#L7)",
         "scenario": "설정이 없으면 가짜 provider만 쓰는 HB-3의 승인 해시 검사와 EN-F5의 합성 프레임 handoff·크기 제한 단언도 건너뜁니다. FileAuth 인자 검사 역시 파서 자체가 아니라 모듈 최상위의 fixture 조회 때문에 skip됩니다.",
         "impact": "설정 없는 환경에서 CT SDK 없이도 검사할 수 있는 승인·요청 제한·인자 거절 회귀가 가려집니다.",
         "minimalFix": "HB-3은 일반 테스트로 복구하고, 혼합 테스트는 순수 단언과 실제 fixture 단언을 분리하세요. 순수 CLI 파서는 fixture 조회 없이 불러올 수 있게 하세요."
