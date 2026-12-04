@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { parseFileAuthCase } from "../../tools/release/qualify-goal-sdk-file-auth.mjs";
+import { initialSdkTest } from './helpers/initial-sdk-lane.mjs';
 
 // These unit tests do NOT execute SDK/FileAuth constructors or touch fixtures.
-test("FileAuth primitive CLI permits only explicit cases, never paths/keys/providers", () => {
+initialSdkTest("FileAuth primitive CLI permits only explicit cases, never paths/keys/providers", async () => {
+  const { parseFileAuthCase } = await import("../../tools/release/qualify-goal-sdk-file-auth.mjs");
   for (const name of ["stored", "lock-cancel", "shared-cancel", "source-fence"]) assert.equal(parseFileAuthCase(["--case", name]), name);
   for (const args of [[], ["--case"], ["--case", "other"], ["--path", "/user/auth.json"], ["--case", "stored", "extra"]])
     assert.throws(() => parseFileAuthCase(args));

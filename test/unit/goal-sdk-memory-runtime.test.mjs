@@ -3,9 +3,10 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { assertMemoryHeadlessSession, memoryHeadlessResources } from "../../tools/release/goal-sdk-memory-runtime.mjs";
 import { snapshotMemoryHeadlessArguments } from "../../tools/release/goal-sdk-memory-arguments.mjs";
-import { memoryFactoryProbeArguments } from "../../tools/release/qualify-goal-sdk-memory-runtime.mjs";
+import { initialSdkTest } from './helpers/initial-sdk-lane.mjs';
 
-test("no-prompt factory probe has only explicit technical cases, never a scientific profile/default override", () => {
+initialSdkTest("no-prompt factory probe has only explicit technical cases, never a scientific profile/default override", async () => {
+  const { memoryFactoryProbeArguments } = await import("../../tools/release/qualify-goal-sdk-memory-runtime.mjs");
   for (const testCase of ["normal", "session-id", "unsupported-effort"]) {
     const probe = memoryFactoryProbeArguments(["--case", testCase]);
     const invocation = snapshotMemoryHeadlessArguments(probe.invocation);

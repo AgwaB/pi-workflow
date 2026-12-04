@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import test from "node:test";
-import { initialCompositionArguments } from "../../tools/release/qualify-goal-sdk-initial-native-auth.mjs";
+import { initialSdkSkip, initialSdkTest as test } from './helpers/initial-sdk-lane.mjs';
+const { initialCompositionArguments } = initialSdkSkip ? {} : await import("../../tools/release/qualify-goal-sdk-initial-native-auth.mjs");
 
 test("initial native qualifier requires one explicit NONSECRET case", () => {
   for (const kind of ["normal", "refuse", "missing", "wrong-provider", "wrong-key", "aborted", "reused", "compaction", "branch-summary"])

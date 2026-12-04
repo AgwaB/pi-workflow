@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { parsePlainAuthCase } from "../../tools/release/qualify-goal-sdk-plain-auth.mjs";
+import { initialSdkTest } from './helpers/initial-sdk-lane.mjs';
 
-test("plain-package qualification accepts only exact owned cases, no SDK/auth override", () => {
+initialSdkTest("plain-package qualification accepts only exact owned cases, no SDK/auth override", async () => {
+  const { parsePlainAuthCase } = await import("../../tools/release/qualify-goal-sdk-plain-auth.mjs");
   for (const name of ["memory", "file", "cancel", "shared", "never-memory", "session", "extension", "readonly-reload", "nonextensible-read-state"])
     assert.equal(parsePlainAuthCase(["--case", name]), name);
   for (const args of [[], ["--case", "unknown"], ["--case", "memory", "--sdk", "/other"], ["--auth", "memory"]])

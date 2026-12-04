@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
-import { compositionArguments } from "../../tools/release/qualify-goal-sdk-native-auth-composition.mjs";
+import { initialSdkTest } from './helpers/initial-sdk-lane.mjs';
 
-test("composition qualification accepts only explicit fixed technical cases", () => {
+initialSdkTest("composition qualification accepts only explicit fixed technical cases", async () => {
+  const { compositionArguments } = await import("../../tools/release/qualify-goal-sdk-native-auth-composition.mjs");
   assert.equal(compositionArguments(["--case", "normal"]), "normal");
   assert.equal(compositionArguments(["--case", "refuse"]), "refuse");
   assert.throws(() => compositionArguments([]));

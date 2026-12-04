@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { qualifyMemoryTui } from "../../tools/release/qualify-goal-sdk-memory-tui.mjs";
+import { initialSdkTest } from './helpers/initial-sdk-lane.mjs';
 
-test("UI qualifier refuses arbitrary arguments before imports or side effects", async () => {
+initialSdkTest("UI qualifier refuses arbitrary arguments before imports or side effects", async () => {
+  const { qualifyMemoryTui } = await import("../../tools/release/qualify-goal-sdk-memory-tui.mjs");
   await assert.rejects(qualifyMemoryTui([]), assert.AssertionError);
   await assert.rejects(qualifyMemoryTui(["--case", "startup", "--sdk", "/other"]), assert.AssertionError);
 });
