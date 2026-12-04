@@ -790,3 +790,14 @@ test('campaign paid cost of a v2 run: lane usage is priced; a zero-request stop 
   assert.equal(goalCampaignConsentedRunWorstMicros({ costSha256: null, codeTools: { maxRunWorstMicros: 98_838_762 } }, null), 98_838_762);
   assert.equal(goalCampaignConsentedRunWorstMicros({ costSha256: null }, null), null);
 });
+
+test('integration r2 (A9R2-01): a v2 reattach re-read failure rides over only when the watchdog already holds the stop-intent', () => {
+  const text = readFileSync(fileURLToPath(new URL('../../src/extension.ts', import.meta.url)), 'utf8');
+  const start = text.indexOf('async checkObservedLiveRun(runId)');
+  assert.ok(start > 0);
+  const body = text.slice(start, text.indexOf('async idle(ms)', start));
+  // Without watchdog state the read failure must propagate (the runner stops with the row open and the ID cancellable).
+  assert.match(body, /if \(store\.consent\.binding\.codeTools && v2DeadlineStops\.has\(runId\)\) return null;/);
+  assert.doesNotMatch(body, /if \(store\.consent\.binding\.codeTools\) return null;/);
+  assert.match(body, /throw error;/);
+});

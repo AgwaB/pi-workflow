@@ -62,3 +62,26 @@
 - [엔진 TODO](../lf-review/ENGINE-TODO-OPEN.md): R5-02/R6-02(손상된 별개 캠페인 기록이 저장 정의 기반 일반 Goal resume을 차단하는 경우), R6-01(비용 추정 없는 실제 orphan에서 observer heartbeat에 의한 대기; cancel 경로는 남음).
 - [Pilot disposition](../review/pilot-gate-r1-DISPOSITION.md) / [Main-prep disposition](../review/mainprep-r3-DISPOSITION.md): S1/S2/S3/S5/CANCEL-DRIFT/CONSENT에 대응하는 코드·offline 회귀는 유지했다. S4(transport 내부 재전송은 stream-call 한도와 별도), S6/CTX(서명 thinking/context 및 중단), COST(가정치이며 stop line은 다음 shard에만 적용), 구형 custody 포맷 재채점 불가 및 과거 pilot 승인 범위를 그대로 남긴다. 현재 문서는 새 유료 실행 또는 승인을 부여하지 않는다.
 - 패키지의 기본 표면은 main처럼 승인/qualification 문서를 포함하지 않는다. v2 live 확인은 신뢰된 checkout과 해당 환경의 qualification 필요 조건을 만족하지 못하면 차단된다. 실제 호스트, Docker 및 provider qualification은 이번 통합에서 재실행하지 않았다.
+
+## Integration review r2 and parent fix (2026-12-04)
+
+Review r2 (fix-scoped, read-only sol high ultrafast, $0.09) — BLOCKED. A9R-01, A9R-02 and A9R-03 are resolved.
+
+- **A9R2-01** (major spend-risk), introduced by the r1 fix: `checkObservedLiveRun` swallowed v2 read failures for every run. A live run with no watchdog state could therefore be settled UNKNOWN on the next failed observation and drop out of cancellation.
+  - **Parent fix:** only a run whose watchdog already holds the stop-intent (`v2DeadlineStops`) may ride over a read failure. Otherwise the failure propagates as in r1: the runner stops with the row open and the ID cancellable.
+  - A source regression test is in `goal-code-tools-live.test.mjs`.
+- **A9R2-02** (minor halt-only) is open. A stop-intent written just after a natural completion can keep settlement waiting. The cancel path remains.
+- **A9R2-03** (minor) is open. Some CT-independent assertions in HB-3, EN-F5 and the FileAuth argument checks are skipped when the local CT SDK config is absent. They run when it is present.
+
+Owner direction: keep review rounds to a minimum, so no further round followed this one-line restoring fix.
+
+Parent verification:
+
+| check | result |
+|---|---|
+| check:scripts, check:release-workflow, check:public-surface, typecheck, build, test:build | all exit 0 |
+| related campaign / code-tools / store tests, with config | 600 / 579 pass / 0 fail / 21 skip |
+| full unit at 029864e, without config | 4869 / 4725 pass / 2 fail / 142 skip |
+| full unit at 029864e, with config | 4869 / 4846 pass / 2 fail / 21 skip |
+
+The 2 failures in both full runs are the known HX F2 and HZ checks (SDK symlink in this worktree).

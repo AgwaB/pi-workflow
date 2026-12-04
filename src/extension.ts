@@ -5414,7 +5414,10 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 		},
 		async checkObservedLiveRun(runId) {
 			const record = await readRunRecord(ctx.cwd, runId).catch(error => {
-				if (store.consent.binding.codeTools) return null; // The preceding observation kept this row open.
+				// Integration r2 (A9R2-01): only a run whose watchdog already recorded its stop-intent may ride over a read
+				// failure (the next observation keeps it open). Without that state the failure propagates as before, so the
+				// runner stops with the row still open and the ID stays a cancellation target instead of settling UNKNOWN.
+				if (store.consent.binding.codeTools && v2DeadlineStops.has(runId)) return null;
 				throw error;
 			});
 			if (record?.runId === runId && record.status === "running") return await checkLiveRun(record);
