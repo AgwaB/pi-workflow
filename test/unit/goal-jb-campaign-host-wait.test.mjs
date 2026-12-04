@@ -8,7 +8,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -231,7 +231,7 @@ test('R5-01: exhausted observations hold the unreadable Goal as an exact cancell
   assert.deepEqual(fetches, []);
 });
 
-test('R5-03: a no-estimate campaign keeps a live watcher past one hour but settles a confirmed orphan', { timeout: 20_000 }, async t => {
+test('R5-03: a no-estimate campaign keeps a live watcher past one hour', { timeout: 20_000 }, async t => {
   const f = await liveCampaign(t);
   const now = Date.now;
   let elapsed = 0, stops = 0;
@@ -249,6 +249,27 @@ test('R5-03: a no-estimate campaign keeps a live watcher past one hour but settl
   assert.equal(f.ledger().stopReason, 'unknown');
   assert.equal(f.ledger().runs[0].status, 'unknown');
   assert.equal(stops, 0);
+  assert.equal(f.dispatches(), 0);
+  assert.deepEqual(fetches, []);
+});
+
+test('R6-01: real-time observer refresh does not keep a no-estimate orphan alive', { timeout: 20_000 }, async t => {
+  const f = await liveCampaign(t);
+  assert.equal(await f.store.isWorkflowRunLeaseLive(f.cwd, f.id), true, 'live lease before watcher removal');
+  await f.engine.stopWorkflowWatchersForTests([f.cwd]);
+  // The original launch and this fixture share a PID. Remove its prior genuine
+  // heartbeat before releasing the fixture lease to represent a vanished host.
+  rmSync(join(f.workflowRoot, f.id, 'supervisor.json'), { force: true });
+  await f.release();
+  await f.until(() => f.ledger().state === 'stopped');
+  await f.done;
+  const heartbeat = JSON.parse(readFileSync(join(f.workflowRoot, f.id, 'supervisor.json'), 'utf8'));
+  assert.equal(heartbeat.pid, process.pid);
+  assert.equal(heartbeat.observationOnly, true);
+  assert.equal(await f.store.isWorkflowRunLeaseLive(f.cwd, f.id), false);
+  assert.equal((await f.store.readRunRecord(f.cwd, f.id)).status, 'running', 'observation did not stop the workflow');
+  assert.equal(f.ledger().stopReason, 'unknown');
+  assert.equal(f.ledger().runs[0].status, 'unknown');
   assert.equal(f.dispatches(), 0);
   assert.deepEqual(fetches, []);
 });

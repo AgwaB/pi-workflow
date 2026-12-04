@@ -46,6 +46,7 @@ import {
 	resumeRun,
 	hasLiveWorkflowGoalAdmission,
 	hasWorkflowRunWatcher,
+	reconcileTerminalWorkflowStopIntent,
 	pauseWorkflowGoalGracefully,
 	resumeSupervisors,
 	beginWorkflowGoalHumanReview,
@@ -5213,7 +5214,8 @@ export async function workflowGoalCampaignCommand(args: string, ctx: ExtensionCo
 		const running = run.status === "running" ? await runningOutcomeOf(run) : undefined;
 		if (running && (!store.consent.binding.codeTools || running.status === "running")) return running;
 		// A timeout does not prove a stop. A running record or pending cleanup still owns its claim.
-		if (store.consent.binding.codeTools && ((forceCodeToolsUnknown && running) || await readWorkflowStopIntent(ctx.cwd, runId)))
+		if (store.consent.binding.codeTools && ((forceCodeToolsUnknown && running) ||
+			(await readWorkflowStopIntent(ctx.cwd, runId) && (running || !await reconcileTerminalWorkflowStopIntent(ctx.cwd, runId)))))
 			return { status: "running" as const };
 		const orphaned = running?.status === "unknown";
 		const index = campaign.goalCampaignLedgerIndexOfRun((await store.readLedger()).runs, runId);
