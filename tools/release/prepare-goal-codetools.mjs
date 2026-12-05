@@ -15,11 +15,12 @@ import { formatGoalExecutionConsent } from '../../.tmp/unit/goal-consent-summary
 import { parseGoalWorkflowSpec } from '../../.tmp/unit/goal-workflow-schema.js';
 import { SCIENCE_CODE_TOOLS_CONTEXT_BYTES, SCIENCE_CODE_TOOLS_INLINE_RESULT_BYTES, SCIENCE_CODE_TOOLS_B100_SLOTS, SCIENCE_CODE_TOOLS_B100_CONTEXT_BYTES,
   SCIENCE_CODE_TOOLS_B100_JOB_MS, SCIENCE_CODE_TOOLS_B100_REQUEST_CEILING, SCIENCE_CODE_TOOLS_B100_STOP_LINE_USD,
-  SCIENCE_CODE_TOOLS_WATCHDOG_GRACE_MS, isScienceCodeToolsStructure, scienceCodeToolsSlots } from '../../.tmp/unit/goal-execution-science-request-plan.js';
+  SCIENCE_CODE_TOOLS_B100_RERUN_STOP_LINE_USD, SCIENCE_CODE_TOOLS_USAGE_DELTA, SCIENCE_CODE_TOOLS_WATCHDOG_GRACE_MS, isScienceCodeToolsStructure, scienceCodeToolsSlots } from '../../.tmp/unit/goal-execution-science-request-plan.js';
 import { codeToolsApprovalRecord } from '../../.tmp/unit/goal-code-tools-campaign-authority.js';
 import { CODE_TOOLS_ANTHROPIC_MODELS, CODE_TOOLS_QUALIFICATION_PINS } from '../../.tmp/unit/goal-code-tools-qualification-pins.js';
 import { MAIN_CATALOG, mainBoundRates, mainCostEstimate } from './code-main-07h-cost.mjs';
 import { b100CostEstimate } from './code-main-07h-b100-cost.mjs';
+import { b100RerunCostEstimate } from './code-main-07h-b100-rerun-cost.mjs';
 
 const checkout = realpathSync(fileURLToPath(new URL('../../', import.meta.url)));
 // Earlier pilot workspaces are consumed evidence. New workspace creation is create-only.
@@ -29,6 +30,12 @@ export const MAIN_CONFIG = Object.freeze({ workspace: join(homedir(), 'goal-code
   structures: Object.freeze(['S0', 'M0']), repetitions: 3, stopLineUsd: 60 });
 export const B100_CONFIG = Object.freeze({ ...MAIN_CONFIG, workspace: join(homedir(), 'goal-code-main-b100-01'), tableId: 'code-main-07h-b100-01',
   stopLineUsd: SCIENCE_CODE_TOOLS_B100_STOP_LINE_USD });
+// Rerun of the three b100-01 S0 trials the old 1-byte-1-token context guard stopped (shards 4, 5, 8): same limits plus the opt-in
+// usage-delta guard. Distinct profile ids give exactly one shard per replaced trial (same model and effort).
+export const B100_RERUN_CONFIG = Object.freeze({ workspace: join(homedir(), 'goal-code-main-b100-02'), tableId: 'code-main-07h-b100-02',
+  structures: Object.freeze(['S0']), repetitions: 1, stopLineUsd: SCIENCE_CODE_TOOLS_B100_RERUN_STOP_LINE_USD,
+  sources: Object.freeze({ 'opus55-high': 4, 'sonnet55-high': 5, 'sonnet55-high-2': 8 }) });
+const fixedB100 = tableId => [B100_CONFIG.tableId, B100_RERUN_CONFIG.tableId].includes(tableId);
 const B100_PENDING = 'PENDING — not approved. Owner must confirm the exact table, stop line and costs before issuing an approval candidate.';
 export const MAIN_APPROVED_BY = 'owner 2026-12-03 (A안 18회, 예상 $30~50, 중지선 $60)';
 import { CODE_TOOLS_07H_ROOT as R } from './code-tools-07h-fixtures.mjs';
@@ -103,14 +110,17 @@ export function readQualification(model) {
 }
 
 export function buildPilot({ tableId = SMOKE_CONFIG.tableId, structures = SMOKE_CONFIG.structures, repetitions = SMOKE_CONFIG.repetitions } = {}) {
-  const b100 = tableId === B100_CONFIG.tableId, main = b100 || tableId === MAIN_CONFIG.tableId;
-  if (main && (canonical(structures) !== canonical(MAIN_CONFIG.structures) || repetitions !== MAIN_CONFIG.repetitions)) fail('main campaign geometry is fixed');
-  const limits = b100 ? { ...LIMITS, toolBudget: SCIENCE_CODE_TOOLS_B100_SLOTS, maxContextBytes: SCIENCE_CODE_TOOLS_B100_CONTEXT_BYTES } : LIMITS;
+  const rerun = tableId === B100_RERUN_CONFIG.tableId, b100 = rerun || tableId === B100_CONFIG.tableId, main = b100 || tableId === MAIN_CONFIG.tableId;
+  const geometry = rerun ? B100_RERUN_CONFIG : MAIN_CONFIG;
+  if (main && (canonical(structures) !== canonical(geometry.structures) || repetitions !== geometry.repetitions)) fail('main campaign geometry is fixed');
+  const limits = b100 ? { ...LIMITS, toolBudget: SCIENCE_CODE_TOOLS_B100_SLOTS, maxContextBytes: SCIENCE_CODE_TOOLS_B100_CONTEXT_BYTES,
+    ...(rerun ? { contextEstimate: SCIENCE_CODE_TOOLS_USAGE_DELTA } : {}) } : LIMITS;
   const slots = scienceCodeToolsSlots(limits), condition = `B${slots}`, packetPath = `07h/public/packet-${condition}-v2.json`;
   const ceiling = b100 ? SCIENCE_CODE_TOOLS_B100_REQUEST_CEILING : PER_RUN_CEILING;
   const authorityLimits = b100 ? { ...LIMITS_AUTHORITY, jobTimeoutMs: SCIENCE_CODE_TOOLS_B100_JOB_MS, campaignRequests: ceiling } : LIMITS_AUTHORITY;
   const trialSeconds = b100 ? authorityLimits.jobTimeoutMs / 1000 - 100 : 3500;
-  const profiles = main ? CODE_TOOLS_ANTHROPIC_MODELS.map(model => ({ ...PROFILE, model, id: `${model.split('-')[1]}55-high` })) : [PROFILE];
+  const profiles = rerun ? Object.keys(B100_RERUN_CONFIG.sources).map(id => ({ ...PROFILE, id, model: `claude-${id.slice(0, id.indexOf('55'))}-5-5` }))
+    : main ? CODE_TOOLS_ANTHROPIC_MODELS.map(model => ({ ...PROFILE, model, id: `${model.split('-')[1]}55-high` })) : [PROFILE];
   const quals = new Map(profiles.map(p => [p.model, readQualification(p.model)]));
   const hostFor = (turns, model) => hostForTurns(turns, quals.get(model).qualification, main ? mainBoundRates(model) : RATES, ceiling);
   if (!/^[a-z0-9][a-z0-9.-]{0,47}$/.test(tableId) || !structures.length || new Set(structures).size !== structures.length
@@ -210,8 +220,10 @@ export function buildPilot({ tableId = SMOKE_CONFIG.tableId, structures = SMOKE_
   }
   const qualifications = Object.fromEntries([...quals].map(([model, q]) => [model, { path: q.path, sha256: q.qualification.sha256 }]));
   const priceForShard = s => codeToolsPrice({ limits }, s.structure, hostFor(s.maxModelTurns, profiles.find(p => p.id === s.profileId).model));
-  const cost = b100 ? b100CostEstimate(table, limits, ORCHESTRATION, priceForShard, { stopLineUsd: B100_CONFIG.stopLineUsd,
-    driverMinutes: authorityLimits.jobTimeoutMs / 60_000, watchdogMinutes: (authorityLimits.jobTimeoutMs + SCIENCE_CODE_TOOLS_WATCHDOG_GRACE_MS) / 60_000 })
+  const minutes = { driverMinutes: authorityLimits.jobTimeoutMs / 60_000, watchdogMinutes: (authorityLimits.jobTimeoutMs + SCIENCE_CODE_TOOLS_WATCHDOG_GRACE_MS) / 60_000 };
+  const cost = rerun ? b100RerunCostEstimate(table, limits, ORCHESTRATION, priceForShard, s => B100_RERUN_CONFIG.sources[s.profileId],
+    { stopLineUsd: B100_RERUN_CONFIG.stopLineUsd, ...minutes })
+    : b100 ? b100CostEstimate(table, limits, ORCHESTRATION, priceForShard, { stopLineUsd: B100_CONFIG.stopLineUsd, ...minutes })
     : main ? mainCostEstimate(table, limits, ORCHESTRATION, priceForShard) : costEstimate(table);
   add('COST-ESTIMATE.json', json(cost));
   // Historical generator identity is retained for byte-exact verification of existing plans.
@@ -252,8 +264,8 @@ const round = n => Math.round(n * 1e6) / 1e6;
 export async function consentPreview(workspace, approved = false) {
   const plan = await readGoalCampaignPlan(join(workspace, 'SHARD-PLAN.json'));
   if (!goalCampaignCodeToolsQualified(plan.shards)) fail('pilot shards are not the qualified live binding');
-  const b100 = plan.tableId === B100_CONFIG.tableId, main = plan.tableId === MAIN_CONFIG.tableId;
-  const stop = b100 ? B100_CONFIG.stopLineUsd : main ? MAIN_CONFIG.stopLineUsd : 30;
+  const b100 = fixedB100(plan.tableId), main = plan.tableId === MAIN_CONFIG.tableId;
+  const stop = plan.tableId === B100_RERUN_CONFIG.tableId ? B100_RERUN_CONFIG.stopLineUsd : b100 ? B100_CONFIG.stopLineUsd : main ? MAIN_CONFIG.stopLineUsd : 30;
   const approval = main || b100 ? json(codeToolsApprovalRecord(plan, workspace, b100 ? B100_PENDING : MAIN_APPROVED_BY)) : undefined;
   const approvalSha256 = approved ? assertGoalCampaignCodeToolsApproval(plan, workspace) : main && approval ? codeToolsSha256(approval) : undefined;
   const terms = { stopLineMicros: stop * 1e6, perRunCeiling: plan.perRunCeiling, pin: 'offline preview (recorded at launch)',
@@ -280,17 +292,18 @@ async function main() {
   const [mode, workspace = SMOKE_CONFIG.workspace, id, structureList, reps, ...extra] = process.argv.slice(2);
   if (!['--create', '--verify', '--approval-candidate'].includes(mode) || extra.length || !workspace.startsWith('/') || realpathSync(dirname(workspace)) !== dirname(workspace))
     fail('usage: prepare-goal-codetools.mjs --create|--verify [/absolute/workspace [table-id [structures [repetitions]]]] OR --approval-candidate /fixed/b100-workspace "owner YYYY-MM-DD (decision)"');
-  const b100Workspace = workspace === B100_CONFIG.workspace;
+  const rerunWorkspace = workspace === B100_RERUN_CONFIG.workspace;
+  const b100Workspace = rerunWorkspace || workspace === B100_CONFIG.workspace;
   const mainWorkspace = workspace === MAIN_CONFIG.workspace;
   const fixed = mainWorkspace || b100Workspace;
   const issuing = mode === '--approval-candidate';
   if (issuing ? (!b100Workspace || !/^owner \d{4}-\d{2}-\d{2} \(.+\)$/u.test(id ?? '') || structureList !== undefined || reps !== undefined)
     : fixed && (id !== undefined || structureList !== undefined || reps !== undefined)) fail('fixed campaign configuration / owner approval label required');
-  if (!fixed && [MAIN_CONFIG.tableId, B100_CONFIG.tableId].includes(id)) fail('main campaign requires its fixed workspace');
-  let config = b100Workspace ? B100_CONFIG : mainWorkspace ? MAIN_CONFIG : SMOKE_CONFIG;
+  if (!fixed && [MAIN_CONFIG.tableId, B100_CONFIG.tableId, B100_RERUN_CONFIG.tableId].includes(id)) fail('main campaign requires its fixed workspace');
+  let config = rerunWorkspace ? B100_RERUN_CONFIG : b100Workspace ? B100_CONFIG : mainWorkspace ? MAIN_CONFIG : SMOKE_CONFIG;
   if (!fixed && mode === '--verify' && id === undefined) {
     const { table } = JSON.parse(readFileSync(join(workspace, 'SHARD-PLAN.json'), 'utf8'));
-    if ([MAIN_CONFIG.tableId, B100_CONFIG.tableId].includes(table.tableId)) fail('main campaign requires its fixed workspace');
+    if ([MAIN_CONFIG.tableId, B100_CONFIG.tableId, B100_RERUN_CONFIG.tableId].includes(table.tableId)) fail('main campaign requires its fixed workspace');
     config = table;
   }
   const { files, cost, table } = buildPilot({ tableId: issuing ? config.tableId : id ?? config.tableId, structures: structureList?.split(',') ?? config.structures,

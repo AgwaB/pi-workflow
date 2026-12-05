@@ -156,7 +156,7 @@ function anthropicBody(context) {
 const usage = { input: 100, output: 20, cacheRead: 5, cacheWrite: 7, tokens: 127 };
 const assistant = (stopReason, content) => ({ role: 'assistant', api: 'cortexkit-anthropic-messages', provider: 'anthropic', model: 'claude-sonnet-5-5',
   content, usage: { ...usage, totalTokens: 132, cost: { total: 0 } }, stopReason, timestamp: 123 });
-function fakeLane(script, { driftBody, bodiesPerCall = 1, model = profile.model } = {}) {
+function fakeLane(script, { driftBody, bodiesPerCall = 1, model = profile.model, bodyDrift, usageFor } = {}) {
   const calls = [];
   const lane = async ({ id, context, signal, onPayload }) => {
     signal.throwIfAborted();
@@ -164,17 +164,23 @@ function fakeLane(script, { driftBody, bodiesPerCall = 1, model = profile.model 
     if (driftBody) driftBody(body, turn);
     calls.push({ id, context: structuredClone(context) });
     // The real sign-in extension rebuilds the body once per OAuth account it tries within one stream call.
-    try { for (let i = 0; i < bodiesPerCall; i++) calls.at(-1).refined = onPayload(structuredClone(body)); }
+    try {
+      for (let i = 0; i < bodiesPerCall; i++) {
+        const each = structuredClone(body);
+        if (bodyDrift) bodyDrift(each, turn, i);
+        calls.at(-1).refined = onPayload(each);
+      }
+    }
     catch { return { status: 'UNKNOWN', record: { status: 'UNKNOWN', reason: 'STREAM_CALL_THREW' } }; }
     const message = script(turn, context);
     if (message === 'unknown') return { status: 'UNKNOWN', record: { status: 'UNKNOWN', reason: 'PROVIDER_ERROR_EVENT' } };
-    return { status: 'completed', message: { ...message, model }, record: { status: 'completed', usage, stopReason: message.stopReason } };
+    return { status: 'completed', message: { ...message, model }, record: { status: 'completed', usage: usageFor?.(turn) ?? usage, stopReason: message.stopReason } };
   };
   return { lane, calls };
 }
 
 const localTmp = fileURLToPath(new URL('../../.tmp/', import.meta.url));
-async function liveFixture(t, { host = liveHost, used = 3, drift } = {}) {
+async function liveFixture(t, { host = liveHost, used = 3, drift, limits: l = limits, stdout } = {}) {
   await mkdir(localTmp, { recursive: true });
   const root = await realpath(await mkdtemp(join(localTmp, 'code-tools-live-')));
   t.after(async () => {
@@ -186,7 +192,7 @@ async function liveFixture(t, { host = liveHost, used = 3, drift } = {}) {
   const manifest = { schema: 'code-tools-input-v1', fileCount: 1, files: [{ path: candidate.path, bytes: candidate.bytes.length, sha256: candidate.sha256, mode: 0o444 }] };
   const task = { id: 'addition', kind: 'code-packet', packetPath: packet.path, packetSha256: packet.sha256, answerSchemaPath: schema.path,
     answerSchemaSha256: schema.sha256, candidateManifestSha256: codeToolsInputManifestSha256(manifest) };
-  const protocol = { kind: 'code-tools-v1', limits, resultRule: 'code-tools-trial-terminal-v1', retentionRule: 'goal-paid-tools-v1' };
+  const protocol = { kind: 'code-tools-v1', limits: l, resultRule: 'code-tools-trial-terminal-v1', retentionRule: 'goal-paid-tools-v1' };
   const table = compileScienceCodeToolsShardTableV2({ ...protocol, tableId: 'live-review', approvalId: 'live-fixture', profiles: [profile], tasks: [task],
     structures: ['S0'], repetitions: 1, seed: 9, perRunRequestCeiling: 80, orchestrationReserve: 16 });
   assert.ok(table.ok);
@@ -195,7 +201,7 @@ async function liveFixture(t, { host = liveHost, used = 3, drift } = {}) {
   assert.ok(plan.ok);
   const execution = { profile: 'campaign-python-v1', imageId: CODE_TOOLS_IMAGE_ID, planPath: 'public/PLAN.json', runnerPath: 'public/run.py',
     offlineTestPath: 'public/test.py', paidApproval: 'required', limits: { jobs: 1, jobTimeoutMs: 600_000, memoryMiB: 512, pids: 128, scratchMiB: 64,
-      inputBytes: 10_000, outputBytes: 10_000, campaignRequests: 80, outputTokensPerRequest: limits.maxOutputTokens, campaignConcurrency: 1, trials: 1 } };
+      inputBytes: 10_000, outputBytes: 10_000, campaignRequests: 80, outputTokensPerRequest: l.maxOutputTokens, campaignConcurrency: 1, trials: 1 } };
   const paths = [execution.planPath, execution.runnerPath, execution.offlineTestPath, packet.path, schema.path, host.manifestPath, `${host.candidateRoot}/${candidate.path}`];
   const requestPlan = { ...protocol, ...rest, profile, task, structure: 'S0', approvalId: plan.approvalId, shard: plan.shard, host };
   const doc = { schemaVersion: 1, name: 'live', goal: { objective: 'Live fixture', criteria: [{ id: 'done', verifier: { kind: 'deterministic',
@@ -206,12 +212,12 @@ async function liveFixture(t, { host = liveHost, used = 3, drift } = {}) {
   const definition = parseGoalWorkflowSpec(doc), definitionHash = goalHash(definition);
   const native = { schema: 'goal-campaign-native-plan-v1', campaign: { schema: 'goal-campaign-plan-v1', inputPaths: paths, profiles: [profile],
     cells: [{ id: 'trial', task: task.id, taskKind: 'code', structure: 'S0', repeats: 1, requestsPerTrial: plan.totals.maxModelTurns,
-      tokensPerTrial: plan.totals.maxModelTurns * (limits.maxContextTokens + limits.maxOutputTokens), toolsPerTrial: 30, secondsPerTrial: 3500,
+      tokensPerTrial: plan.totals.maxModelTurns * (l.maxContextTokens + l.maxOutputTokens), toolsPerTrial: 30, secondsPerTrial: 3500,
       agents: plan.frames.map(f => ({ id: f.role, role: f.role, after: f.handoffsFrom, profileId: profile.id, requests: f.maxModelTurns, tools: f.toolSlots,
-        tokens: f.maxModelTurns * (limits.maxContextTokens + limits.maxOutputTokens), seconds: 3500 })) }],
+        tokens: f.maxModelTurns * (l.maxContextTokens + l.maxOutputTokens), seconds: 3500 })) }],
     protocol: { seed: 'fixture', trialOrder: ['trial-r1'], trialsPerJob: 1, concurrency: 1, scorerPath: execution.offlineTestPath, primaryScore: 'none',
       secondaryScore: 'none', formatFailure: 'format-failure', infrastructureFailure: 'infra', dataDisclosure: 'synthetic', tokenAccounting: 'input-output-cache',
-      unknown: 'stop-without-retry', replay: 'forbidden' } }, sdkOptions: [{ profileId: profile.id, maxTokens: limits.maxOutputTokens, temperature: { kind: 'omitted' } }] };
+      unknown: 'stop-without-retry', replay: 'forbidden' } }, sdkOptions: [{ profileId: profile.id, maxTokens: l.maxOutputTokens, temperature: { kind: 'omitted' } }] };
   const files = [packet, schema, source(execution.planPath, JSON.stringify(native)), source(host.manifestPath, JSON.stringify(manifest)),
     source(execution.offlineTestPath, '# oracle\n'), source(execution.runnerPath, '# not executed\n'), { ...candidate, path: `${host.candidateRoot}/${candidate.path}` }];
   const pin = ({ path, sha256 }) => ({ path, sha256 });
@@ -222,7 +228,7 @@ async function liveFixture(t, { host = liveHost, used = 3, drift } = {}) {
   const runDir = join(root, 'run'); await mkdir(runDir, { mode: 0o700 });
   const rootBudget = createGoalRequestBudget(80);
   for (let i = 0; i < used; i++) rootBudget.reservePaidLaneFrame();
-  const docker = fakeDocker(), custodyRoot = join(runDir, 'goal-code-tools-live-op');
+  const docker = fakeDocker(stdout === undefined ? {} : { stdout }), custodyRoot = join(runDir, 'goal-code-tools-live-op');
   const input = (lane, override = {}) => ({ plan, spec: parseGoalCodeToolsHostSpec(host), capture, definition: definition.goal.authority.execution, definitionHash, approvedInputs,
     operationId: 'live-op', runId: 'live-run', generation: 0, custodyRoot, rootBudget, viewedUsed: used, deadline: performance.now() + 120_000,
     signal: new AbortController().signal, mayStart() {}, lane, docker: { dockerPath: '/fake/docker', endpoint: `unix://${root}/docker.sock`, spawn: docker.spawn }, ...override });
@@ -310,6 +316,56 @@ test('S1: live refuses changed captured native plan or oracle before custody, Do
     await assert.rejects(f.run(lane), /GOAL_CODE_TOOLS_APPROVED_INPUT_DRIFT/);
     assert.deepEqual([calls.length, f.docker.calls.length, existsSync(f.custodyRoot)], [0, 0, false]);
   }
+});
+
+// usage-delta-v2 on a small inline B30 plan: 20 KB per command result, a 60k-token cap, so the whole-body figure crosses the cap
+// at the 4th request while the fake provider reports only 132 tokens per call (input+cacheRead+cacheWrite+output).
+const v2Limits = { maxContextBytes: 6 * 1024 * 1024, maxContextTokens: 60_000, maxInitialContextBytes: 8192, maxHandoffBytesPerEdge: 512,
+  maxAssistantToolBytes: 16_384, maxToolResultBytes: 148_480, framingReserveBytes: 2048, maxOutputTokens: 4096, maxRoleOutputBytes: 4096,
+  contextEstimate: 'usage-delta-v2' };
+const v2Run = async (t, { stop = 6, ...laneOptions } = {}) => {
+  const f = await liveFixture(t, { limits: v2Limits, stdout: 'o'.repeat(20_000) });
+  const { lane, calls } = fakeLane(turn => turn < stop ? assistant('toolUse', [tool(`toolu_${turn}`, `cat part${turn}`)])
+    : assistant('stop', [{ type: 'text', text: '{"findings":[]}' }]), laneOptions);
+  return { f, calls, summary: await f.run(lane) };
+};
+const outcome = s => [s.status, s.requests, s.toolSlots, s.unknown];
+
+test('v2 live: runs past the whole-body cap on provider usage; cache_control moves are free', async t => {
+  const plain = await v2Run(t);
+  assert.deepEqual(outcome(plain.summary), ['known', 7, 6, 0]);
+  assert.ok(JSON.stringify(plain.calls.at(-1).refined).length > 120_000, 'the last body is far over 60k bytes');
+  // The converter marks only the newest block for caching; moving the marker must not charge the history again.
+  const moved = await v2Run(t, { bodyDrift: body => { const last = body.messages.at(-1); if (Array.isArray(last.content)) last.content.at(-1).cache_control = { type: 'ephemeral' }; } });
+  assert.deepEqual(outcome(moved.summary), ['known', 7, 6, 0]);
+});
+
+test('v2 live (R1-01): a provider body that grows beyond the frame figure is refused before send and held as UNKNOWN', async t => {
+  // A rebuilt body adds 10k of system text the SDK context never had (the frame figure cannot see it).
+  const system = await v2Run(t, { bodyDrift: (body, turn) => { if (turn === 4) body.system = [...body.system, { type: 'text', text: 's'.repeat(10_000) }]; } });
+  assert.deepEqual(outcome(system.summary), ['unknown', 5, 4, 1]);
+  assert.equal(system.calls.length, 5);
+  assert.equal(await system.f.rootBudget.settledRequestCount(), null, 'the reservation stays held');
+  // Replaced earlier content is charged from the first differing message onward.
+  const replaced = await v2Run(t, { bodyDrift: (body, turn) => { if (turn === 4) body.messages[0].content += 'r'.repeat(100); } });
+  assert.deepEqual(outcome(replaced.summary), ['unknown', 5, 4, 1]);
+  // Two different body shapes in one stream call: the usage is not attributable, so the next request counts the whole body.
+  const shapes = await v2Run(t, { bodiesPerCall: 2, bodyDrift: (body, turn, i) => { if (turn === 2 && i === 1) body.metadata = { user_id: 'second-account' }; } });
+  assert.deepEqual(outcome(shapes.summary), ['unknown', 4, 3, 1]);
+});
+
+test('v2 live: cached input counts; the frame refuses before any reservation when provider usage approaches the cap', async t => {
+  // Turn 4 is over the byte cap, so the provider figure decides: 40,022 reported tokens (mostly cache reads) + 20 KB + reserve > 60k.
+  const r = await v2Run(t, { usageFor: turn => turn === 3 ? { input: 2, output: 20, cacheRead: 40_000, cacheWrite: 0, tokens: 40_022 } : undefined });
+  assert.deepEqual([r.summary.status, r.summary.cause, r.summary.requests, r.summary.toolSlots, r.summary.unknown], ['format-failure', 'context-limit', 4, 4, 0]);
+  assert.equal(r.calls.length, 4);
+});
+
+test('usage-delta-v1 is retired: the live runner refuses it before custody, Docker or the lane', async t => {
+  const f = await liveFixture(t, { limits: v2Limits });
+  const { lane, calls } = fakeLane(() => assert.fail('no model turn'));
+  await assert.rejects(f.run(lane, { plan: { ...f.plan, limits: { ...f.plan.limits, contextEstimate: 'usage-delta-v1' } } }), /CONTEXT_ESTIMATE_RETIRED/);
+  assert.deepEqual([calls.length, f.docker.calls.length, existsSync(f.custodyRoot)], [0, 0, false]);
 });
 
 async function campaignFixture(t) {
@@ -630,12 +686,12 @@ test('v2 unknown settlement: null/blocked/orphan and lost wait use the shard who
   assert.equal((await store.readLedger()).settledCostMicros, worst + 123);
 });
 
-async function run07hFakeLane(t, { main, b100, prepare, campaign, runner, scorer, config, isolated } = {}) {
+async function run07hFakeLane(t, { main, b100, rerun, prepare, campaign, runner, scorer, config, isolated } = {}) {
   const slots = b100 ? 100 : 30, ceiling = b100 ? 150 : 80;
   const { buildPilot, consentPreview } = prepare ?? await import('../../tools/release/prepare-goal-codetools.mjs');
   const { collectPilotAnswer, scoreRaw07h } = scorer ?? await import('../../tools/release/score-code-tools-07h.mjs');
   await mkdir(localTmp, { recursive: true });
-  const ws = main ? join(isolated, b100 ? 'goal-code-main-b100-01' : 'goal-code-main-01') : await realpath(await mkdtemp(join(localTmp, 'code-pilot-run-')));
+  const ws = main ? join(isolated, rerun ? 'goal-code-main-b100-02' : b100 ? 'goal-code-main-b100-01' : 'goal-code-main-01') : await realpath(await mkdtemp(join(localTmp, 'code-pilot-run-')));
   if (!main) t.after(async () => {
     const unlock = async dir => { await chmod(dir, 0o700); for (const e of await readdir(dir, { withFileTypes: true })) if (e.isDirectory()) await unlock(join(dir, e.name)); };
     await unlock(ws); await rm(ws, { recursive: true, force: true });
@@ -644,12 +700,12 @@ async function run07hFakeLane(t, { main, b100, prepare, campaign, runner, scorer
   const cli = (mode, ...args) => JSON.parse(execFileSync(process.execPath, [join(isolated, 'tools/release/prepare-goal-codetools.mjs'), mode, ws, ...args], {
     env: { HOME: isolated, PATH: '/usr/bin:/bin', CODE_TOOLS_07H_ROOT, TMPDIR: process.env.TMPDIR ?? '/private/tmp' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000,
   }));
-  if (main) assert.equal(cli('--create').shards, 18);
+  if (main) assert.equal(cli('--create').shards, rerun ? 3 : 18);
   else for (const [rel, bytes] of files) { await mkdir(dirname(join(ws, rel)), { recursive: true }); await writeFile(join(ws, rel), bytes, { mode: 0o644 }); }
   const reviewed = await (campaign?.readGoalCampaignPlan ?? readGoalCampaignPlan)(join(ws, 'SHARD-PLAN.json'));
-  assert.deepEqual(reviewed.structures, main ? ['S0', 'M0'] : ['S0', 'M0', 'FR', 'CP']);
+  assert.deepEqual(reviewed.structures, main ? (rerun ? ['S0'] : ['S0', 'M0']) : ['S0', 'M0', 'FR', 'CP']);
   if (main) {
-    assert.equal(reviewed.runs, 18);
+    assert.equal(reviewed.runs, rerun ? 3 : 18);
     const cells = new Map();
     for (const shard of reviewed.shards) {
       const key = `${shard.model}/${shard.structure}`, reps = cells.get(key) ?? [];
@@ -659,8 +715,11 @@ async function run07hFakeLane(t, { main, b100, prepare, campaign, runner, scorer
       assert.equal(shard.codeTools.maxModelTurns, slots + (shard.structure === 'S0' ? 1 : 3));
       if (b100) assert.equal(shard.codeTools.jobTimeoutMs, 14_400_000);
     }
-    assert.equal(cells.size, 6);
-    for (const reps of cells.values()) assert.equal(new Set(reps).size, 3);
+    if (rerun) assert.deepEqual([...cells].map(([k, r]) => [k, r.length]), [['claude-opus-5-5/S0', 1], ['claude-sonnet-5-5/S0', 2]]);
+    else {
+      assert.equal(cells.size, 6);
+      for (const reps of cells.values()) assert.equal(new Set(reps).size, 3);
+    }
     assert.ok(new Set(reviewed.shards.slice(0, 6).map(s => s.model)).size > 1);
     const preview = await consentPreview(ws);
     const approvalPath = join(isolated, 'docs/approvals', `${reviewed.tableId}.json`);
@@ -675,7 +734,9 @@ async function run07hFakeLane(t, { main, b100, prepare, campaign, runner, scorer
     assert.equal(campaign.assertGoalCampaignCodeToolsApproval(reviewed, ws), sha(approval));
     assert.equal(cli('--verify').approval, 'matched');
     const approved = await consentPreview(ws, true);
-    await campaign.createGoalCampaign(ws, reviewed, approved.terms, Date.now());
+    // usage-delta-v1 (the consumed b100-02 kit) is retired: verification and approval still match, a new campaign does not start.
+    if (rerun) await assert.rejects(campaign.createGoalCampaign(ws, reviewed, approved.terms, Date.now()), /usage-delta-v1 is retired/);
+    else await campaign.createGoalCampaign(ws, reviewed, approved.terms, Date.now());
     assert.equal(approved.text === preview.text, !b100);
     for (const text of [/Owner approval record SHA-256/, /claude-opus-5-5 \(medium\)/, /65536 UTF-8 bytes/, /20480 stdout bytes/, /4096 stderr bytes/,
       /No campaign\/harness retry/, /Transport-internal retries are not counted/, /Costs are scenario estimates/,
@@ -683,8 +744,9 @@ async function run07hFakeLane(t, { main, b100, prepare, campaign, runner, scorer
       assert.match(preview.campaignText.replace(/\n/g, ' '), text);
     assert.equal(preview.campaignText, campaign.formatGoalCampaignConsent(preview.plan, preview.terms, 110));
     assert.throws(() => campaign.goalCampaignBinding(reviewed, { ...preview.terms, stopLineMicros: preview.terms.stopLineMicros + 1 }), /cannot exceed/);
-    assert.equal(cost.worst.totalUsd, b100 ? 8966.4048 : 2982.2448);
-    if (b100) {
+    assert.equal(cost.worst.totalUsd, rerun ? 1813.09715 : b100 ? 8966.4048 : 2982.2448);
+    if (rerun) assert.ok(cost.expected.lowUsd < cost.expected.totalUsd && cost.expected.totalUsd < 40);
+    else if (b100) {
       assert.ok(cost.expected.earlyStopAdjusted.highUsd < cost.expected.fullUse.highUsd);
       assert.equal(cost.expected.fullUse.turns, 1836);
       assert.ok(cost.expected.earlyStopAdjusted.turns < 1836);
@@ -714,7 +776,8 @@ async function run07hFakeLane(t, { main, b100, prepare, campaign, runner, scorer
     requestPlan: plan, codeToolsHost: { definitionHash: goalHash(definition), imageId: CODE_TOOLS_IMAGE_ID, spec: decl.host } });
   const runDir = join(ws, '.pi', 'workflows', runId); await mkdir(runDir, { recursive: true, mode: 0o700 }); await chmod(runDir, 0o700);
   const rootBudget = createGoalRequestBudget(ceiling); for (let i = 0; i < 4; i++) rootBudget.reservePaidLaneFrame();
-  // NUL exercises wire escaping. The B100 fixture stays within the decoded input cap across 100 commands.
+  // NUL exercises wire escaping. The B100 fixture stays within the decoded input cap across 100 commands. (The retired
+  // usage-delta-v1 rerun kit never reaches the lane; usage-delta-v2 liveness and refusals are covered by the 'v2 live' tests.)
   const out = '\0'.repeat((b100 ? 3 : 20) * 1024), err = 'e'.repeat(4 * 1024);
   const docker = fakeDocker({ stdout: out + (b100 ? '' : 'O'), stderr: err + 'E' }), final = 'Not JSON at all';
   const { lane, calls } = fakeLane((turn, context) => {
@@ -729,10 +792,16 @@ async function run07hFakeLane(t, { main, b100, prepare, campaign, runner, scorer
     assert.match(context.messages.at(-1).content, /Command budget exhausted/);
     return assistant('stop', [{ type: 'text', text: role === plan.finalRole ? final : `answer for ${role}` }]);
   }, { model: shard.model, driftBody: body => { body.max_tokens = 64000; } });
-  const summary = await (runner?.runWorkflowGoalCodeToolsLive ?? runWorkflowGoalCodeToolsLive)({ plan, spec: decl.host, capture, definition: definition.goal.authority.execution,
+  const runLive = () => (runner?.runWorkflowGoalCodeToolsLive ?? runWorkflowGoalCodeToolsLive)({ plan, spec: decl.host, capture, definition: definition.goal.authority.execution,
     definitionHash: goalHash(definition), approvedInputs: shard.codeTools.inputs, operationId: 'paid-op', runId, generation: 0, custodyRoot: join(runDir, 'goal-code-tools-paid-op'),
     rootBudget, viewedUsed: 4, deadline: performance.now() + (b100 ? 240_000 : 120_000), signal: new AbortController().signal, mayStart() {}, lane,
     docker: { dockerPath: '/fake/docker', endpoint: `unix://${ws}/docker.sock`, spawn: docker.spawn } });
+  if (rerun) {
+    await assert.rejects(runLive(), /CONTEXT_ESTIMATE_RETIRED/);
+    assert.deepEqual([calls.length, docker.calls.length, existsSync(join(runDir, 'goal-code-tools-paid-op'))], [0, 0, false]);
+    continue;
+  }
+  const summary = await runLive();
   assert.deepEqual([summary.status, summary.requests, summary.toolSlots], ['known', shard.codeTools.maxModelTurns, slots], JSON.stringify(summary));
   assert.equal(calls.length, shard.codeTools.maxModelTurns);
   assert.equal(docker.containers.size, 0);
@@ -744,13 +813,13 @@ async function run07hFakeLane(t, { main, b100, prepare, campaign, runner, scorer
     assert.deepEqual([scored.status, scored.valid, scored.strictRawValid, scored.metrics], ['answer-invalid', false, false, null]);
   }
   }
-  assert.equal(seen.size, main ? 6 : 4);
+  assert.equal(seen.size, main ? (rerun ? 2 : 6) : 4);
 }
 
 test('all four smoke structures: B30 streams, handoffs, runner custody and scoring bridge (offline)', { skip: !existsSync(REF) },
   t => run07hFakeLane(t));
 
-async function isolatedMainFakeLane(t, b100 = false) {
+async function isolatedMainFakeLane(t, b100 = false, rerun = false) {
   const isolated = await realpath(await mkdtemp(join(localTmp, 'code-main-test-only-')));
   t.after(async () => {
     const unlock = async dir => { await chmod(dir, 0o700); for (const e of await readdir(dir, { withFileTypes: true })) if (e.isDirectory()) await unlock(join(dir, e.name)); };
@@ -761,6 +830,7 @@ async function isolatedMainFakeLane(t, b100 = false) {
   await cp(join(root, '.tmp/unit'), join(isolated, '.tmp/unit'), { recursive: true });
   await mkdir(join(isolated, 'tools/release/fixtures'), { recursive: true });
   for (const name of ['prepare-goal-codetools.mjs', 'code-main-07h-cost.mjs', 'code-main-07h-b100-cost.mjs', 'fixtures/code-main-07h-b30-usage.json',
+    'code-main-07h-b100-rerun-cost.mjs', 'fixtures/code-main-07h-b100-rerun-usage.json',
     'score-code-tools-07h.mjs', 'code-tools-07h-fixtures.mjs'])
     await cp(join(root, 'tools/release', name), join(isolated, 'tools/release', name));
   await mkdir(join(isolated, 'docs/approvals'), { recursive: true });
@@ -783,13 +853,16 @@ async function isolatedMainFakeLane(t, b100 = false) {
   const runner = Object.assign({}, await load('.tmp/unit/goal-execution-code-tools-live.js'), await load('.tmp/unit/goal-execution-capture.js'),
     await load('.tmp/unit/goal-workflow-schema.js'));
   const scorer = await load('tools/release/score-code-tools-07h.mjs');
-  await run07hFakeLane(t, { main: true, b100, prepare, campaign, runner, scorer, config: b100 ? prepare.B100_CONFIG : prepare.MAIN_CONFIG, isolated });
+  await run07hFakeLane(t, { main: true, b100: b100 || rerun, rerun, prepare, campaign, runner, scorer,
+    config: rerun ? prepare.B100_RERUN_CONFIG : b100 ? prepare.B100_CONFIG : prepare.MAIN_CONFIG, isolated });
 }
 
 test('main: 18 seeded shards, admission, shared consent and six fake-lane evidence/bridge collections', { skip: !existsSync(REF) },
   t => isolatedMainFakeLane(t));
 test('B100 main: pending gate, 18 seeded shards and six full-budget fake-lane evidence/bridge collections',
   { skip: !existsSync(join(CODE_TOOLS_07H_ROOT, 'runtime/inputs/packet-B100.json')) }, t => isolatedMainFakeLane(t, true));
+test('B100 rerun (consumed, usage-delta-v1): kit, pending gate and approval still verify; a new campaign or live run is refused',
+  { skip: !existsSync(join(CODE_TOOLS_07H_ROOT, 'runtime/inputs/packet-B100.json')) }, t => isolatedMainFakeLane(t, false, true));
 
 test('campaign paid cost of a v2 run: lane usage is priced; a zero-request stop is a known zero; UNKNOWN stays unknown', async t => {
   const { goalCampaignRunPaidCost, goalCampaignConsentedRunWorstMicros } = await import('../../.tmp/unit/goal-campaign.js');

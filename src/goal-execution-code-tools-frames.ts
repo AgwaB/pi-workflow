@@ -4,6 +4,7 @@ import { CODE_TOOLS_OFFLINE_BINDING, assertCodeToolsLiveSpec, codeToolsInline, c
 import { byteLength, classify, data, exact, codeToolsInputEstimate, liveExpand, liveNormalize, liveSerialize, nat, permitted, rolePrompt, serialize, timestamp, toolReply,
   type Classified, type Disclosure, type HiddenThinking, type LiveEnvelope } from './goal-execution-code-tools-codec.js';
 import { codeToolsPlanBudgetCurrent } from './goal-execution-code-tools-host.js';
+import { codeToolsGuardTokens, type CodeToolsKnownContext } from './goal-execution-code-tools-guard.js';
 import { runSealedCodeTool, type CodeToolsDockerRole, type CodeToolsExecResult, type CodeToolsCleanup } from './goal-execution-code-tools-docker.js';
 import { goalJson } from './goal-json.js';
 import type { ScienceCodeToolsPlan } from './goal-execution-science-request-plan.js';
@@ -19,7 +20,9 @@ interface TurnKey { readonly id: string; readonly contextSha256: string; readonl
 export interface CodeToolsFixturePlan {
   readonly planSha256: string; readonly profile: ScienceCodeToolsPlan['profile']; readonly spec: GoalCodeToolsHostSpec;
 }
-export interface WireRequest extends TurnKey { readonly wire: string; readonly signal: AbortSignal }
+/** inputTokens: present only for usage-delta plans; the frame figure checked before this dispatch (the v2 lane hook also
+ * bounds every provider body itself). */
+export interface WireRequest extends TurnKey { readonly wire: string; readonly signal: AbortSignal; readonly inputTokens?: number }
 export interface FixtureWireResult extends TurnKey { readonly status: 'known' | 'unknown'; readonly usage?: unknown; readonly message?: unknown }
 const brand: unique symbol = Symbol('offline code-tool binding');
 export interface OfflineCodeToolsBinding { readonly [brand]: true }
@@ -142,6 +145,7 @@ export async function runWorkflowGoalPaidCodeToolFrames(input: CodeToolsRunnerIn
         : stop('format-failure', c, { kind: 'format-failure', cause: c === 'handoff-limit' ? 'handoff-cap' : 'context-cap' });
     }
     const history = [first];
+    let known: CodeToolsKnownContext | undefined;
     let closed = false, nonceRecorded = false;
     let sandbox: CodeToolsDockerRole | undefined;
     const close = async () => {
@@ -169,7 +173,8 @@ export async function runWorkflowGoalPaidCodeToolFrames(input: CodeToolsRunnerIn
         const toolsEnabled = turn < frame.toolSlots && !closed;
         const wire = wireOf(history, toolsEnabled), reserve = l.framingReserveBytes;
         const inputSize = codeToolsInline(l) ? codeToolsInputEstimate(live ? liveExpand(wire, live.hidden) : JSON.parse(wire)) : byteLength(wire);
-        if (byteLength(wire) + reserve > l.maxContextBytes || inputSize + reserve > l.maxContextTokens)
+        const guardTokens = codeToolsInline(l) ? codeToolsGuardTokens(l, inputSize, known) : inputSize + reserve;
+        if (byteLength(wire) + reserve > l.maxContextBytes || guardTokens > l.maxContextTokens)
           return stop('format-failure', 'context-limit', { kind: 'format-failure', cause: 'context-cap' });
         if (!permitted(input.disclose, 'context', Buffer.from(wire))) return local('context-quarantined', 'quarantined');
         if (requests >= plan.totals.maxModelTurns || initial.used + requests + 1 + plan.budgetCheck.headroom > initial.limit)
@@ -209,7 +214,7 @@ export async function runWorkflowGoalPaidCodeToolFrames(input: CodeToolsRunnerIn
         let reply: FixtureWireResult;
         try {
           const signal = timedSignal(input.signal, input.deadline, turnMs);
-          reply = await abortable(signal, () => model({ ...key, wire, signal }));
+          reply = await abortable(signal, () => model({ ...key, wire, signal, ...(l.contextEstimate ? { inputTokens: guardTokens } : {}) }));
         } catch { return await markUnknown('transport'); }
         if (!reply || !keyMatches(reply, key) || reply.status !== 'known') return await markUnknown('ack');
         const usage = normalizeUsage(reply.usage);
@@ -233,6 +238,7 @@ export async function runWorkflowGoalPaidCodeToolFrames(input: CodeToolsRunnerIn
         const receipt = await ledger.settle(hold, usage, micros, { response: (text ?? assistant ?? prefix)?.ref ?? null,
           stopReason: classified.stopReason, callId: classified.kind === 'tool-call' ? classified.id : null });
         settled++; heldMicros -= price.turnWorstMicros; knownMicros += micros ?? 0;
+        known = { tokens: Number(inTokens) + usage.output, bytesEstimate: inputSize };
         append({ kind: 'model-end', ...position, disposition: 'known', contextSha256: key.contextSha256, usage,
           stopReason: classified.stopReason, receipt: receipt.ref, output }, receipt, text, assistant, args, prefix);
         if (classified.kind === 'format-failure') return classified.cause === 'response-quarantined'
