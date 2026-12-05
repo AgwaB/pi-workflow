@@ -71,8 +71,9 @@ export interface GoalSdkContext {
 	tools?: GoalSdkJson[];
 }
 export interface GoalSdkSimpleOptions {
-	/** A stock SDK request option, NOT a proven wire/invoice cap. In particular,
-	 * the audited Codex SSE implementation does not serialize maxTokens. */
+	/** A stock SDK request option, NOT a proven wire/invoice cap. The audited Codex
+	 * SSE implementation does not serialize maxTokens; the stock worker adds it as
+	 * max_output_tokens and the strict wire guard verifies the exact value. */
 	maxTokens: number;
 	reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 	temperature?: number;
