@@ -761,6 +761,8 @@ function reserveWorkflowGoalPaidNativeFactory(lifetime: PreparedWorkflowGoalHost
         if (goalExecutionDockerInputs(capture).commitment.codeToolsPlan || (context.execution.requestPlan && "kind" in context.execution.requestPlan)) {
           const plan = paidRequestPlan(capture, released);
           if (!plan.ok || plan.schema !== "science-request-plan-v2") return fail("PAID_CODE_TOOLS_RELEASE_DRIFT");
+          // Paid runs use only the default whole-body context guard (see goalCampaignContextEstimateRefusal).
+          if (plan.limits.contextEstimate !== undefined) return fail("PAID_CODE_TOOLS_CONTEXT_ESTIMATE_REFUSED");
           paidPlanBudgetCurrent(plan, ledger.used, Math.min(context.requestCap!, context.execution.limits.campaignRequests));
           paidViewQualification(context, workflowGoalHostExecutionContext(lifetime), capture, nativePlan, profile, maximumRequests, ledger.remaining);
           if (!codeToolsDecl) return fail("PAID_CODE_TOOLS_RELEASE_DRIFT");

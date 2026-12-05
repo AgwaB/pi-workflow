@@ -24,15 +24,21 @@ export function codeToolsGuardTokens(l: Limits, bytesEstimate: number, known?: C
 }
 
 const plain = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
-/** A provider body as parsed JSON (the hook only sees JSON-serializable request bodies). */
-type BodyJson = null | boolean | number | string | BodyJson[] | { [key: string]: BodyJson };
-/** cache_control markers are request metadata, not content tokens, and move to the newest block every turn. */
-function normalize(v: unknown): BodyJson {
-  if (Array.isArray(v)) return v.map(normalize);
-  if (!plain(v)) return v as BodyJson;
-  return Object.fromEntries(Object.keys(v).filter(k => k !== 'cache_control').sort().map(k => [k, normalize(v[k])]));
+/** Drops a cache_control breakpoint from one holder object (a system block, a tool definition or a message content block).
+ * Breakpoints are request metadata, not content tokens, and move to the newest block every turn. */
+const unmark = (v: unknown) => plain(v) && Object.hasOwn(v, 'cache_control')
+  ? Object.fromEntries(Object.entries(v).filter(([k]) => k !== 'cache_control')) : v;
+/** Strips breakpoints only at the provider-defined holder paths; everything else (tool inputs, schemas, key order) is kept
+ * exactly, so data that merely contains a "cache_control" key is compared and charged like any other content. */
+function normalizeBody(v: unknown): Record<string, unknown> | undefined {
+  if (!plain(v)) return undefined;
+  const out: Record<string, unknown> = { ...v };
+  if (Array.isArray(v.system)) out.system = v.system.map(unmark);
+  if (Array.isArray(v.tools)) out.tools = v.tools.map(unmark);
+  if (Array.isArray(v.messages)) out.messages = v.messages.map(m => plain(m) && Array.isArray(m.content) ? { ...m, content: m.content.map(unmark) } : m);
+  return out;
 }
-const canonical = (v: unknown) => JSON.stringify(normalize(v));
+const canonical = (v: unknown) => JSON.stringify(normalizeBody(v) ?? null);
 
 /** The provider body whose usage became known, normalized, with its provider-reported input + cacheRead + cacheWrite + output. */
 export interface CodeToolsBodyBaseline { readonly tokens: number; readonly body: Readonly<Record<string, unknown>> }
@@ -43,8 +49,8 @@ export function codeToolsBodyBaseline(bodies: readonly unknown[], tokens: number
   if (!bodies.length || !Number.isSafeInteger(tokens) || tokens < 0) return undefined;
   const first = canonical(bodies[0]);
   if (!bodies.every(b => canonical(b) === first)) return undefined;
-  const body = normalize(bodies[0]);
-  return plain(body) && Array.isArray(body.messages) ? { tokens, body } : undefined;
+  const body = normalizeBody(bodies[0]);
+  return body && Array.isArray(body.messages) ? { tokens, body } : undefined;
 }
 
 /** Input-token figure for ONE provider body, checked by the lane hook before send. Default and v1 plans: the whole body counted
@@ -55,8 +61,8 @@ export function codeToolsBodyBaseline(bodies: readonly unknown[], tokens: number
 export function codeToolsBodyGuardTokens(l: Limits, payload: unknown, baseline?: CodeToolsBodyBaseline): number {
   const full = codeToolsInputEstimate(payload) + l.framingReserveBytes;
   if (l.contextEstimate !== SCIENCE_CODE_TOOLS_USAGE_DELTA_V2 || !baseline) return full;
-  const now = normalize(payload);
-  if (!plain(now) || !Array.isArray(now.messages) || !Array.isArray(baseline.body.messages)) return full;
+  const now = normalizeBody(payload);
+  if (!now || !Array.isArray(now.messages) || !Array.isArray(baseline.body.messages)) return full;
   const before = baseline.body, prior = before.messages as unknown[], messages = now.messages;
   let charged = 0;
   for (const key of Object.keys(now)) {

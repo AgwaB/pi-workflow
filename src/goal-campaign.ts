@@ -55,7 +55,7 @@ import { parseCodeToolsManifest, qualifyCodeToolsDefinition, qualifyCodeToolsNat
 import { goalHash, goalWorkflowInput } from "./goal-json.js";
 import { CODE_TOOLS_QUALIFICATION_PINS, isCodeToolsAnthropicModel } from './goal-code-tools-qualification-pins.js';
 import { parseGoalCampaignNativePlan } from "./goal-execution-native-options.js";
-import { SCIENCE_CODE_TOOLS_WATCHDOG_GRACE_MS, SCIENCE_CODE_TOOLS_B100_STOP_LINE_USD, SCIENCE_CODE_TOOLS_B100_RERUN_STOP_LINE_USD, SCIENCE_CODE_TOOLS_USAGE_DELTA, scienceCodeToolsRequestCeiling,
+import { SCIENCE_CODE_TOOLS_WATCHDOG_GRACE_MS, SCIENCE_CODE_TOOLS_B100_STOP_LINE_USD, SCIENCE_CODE_TOOLS_B100_RERUN_STOP_LINE_USD, SCIENCE_CODE_TOOLS_USAGE_DELTA, SCIENCE_CODE_TOOLS_USAGE_DELTA_V2, scienceCodeToolsRequestCeiling,
 	type ScienceCodeToolsProtocol, type ScienceStructure } from "./goal-execution-science-request-plan.js";
 
 export const GOAL_CAMPAIGN_TITLE = "Run this campaign?";
@@ -346,6 +346,16 @@ const sha = (text: string | Buffer): string => createHash("sha256").update(text)
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const count = (value: unknown, min = 0): value is number => Number.isSafeInteger(value) && (value as number) >= min;
 const refuse = (detail: string): never => { throw new Error(`Campaign refused: ${detail}`); };
+/** Paid campaigns run only the default (whole-body) context guard. usage-delta-v1 is retired (its lane hook trusted the frame
+ * figure); usage-delta-v2 bounds each provider body but is not a verified provider-token count (review r2), so it is refused
+ * for paid starts until such a count exists. Read-only verification and status stay available. */
+export function goalCampaignContextEstimateRefusal(limits?: { readonly contextEstimate?: string }): string | null {
+	const estimate = limits?.contextEstimate;
+	if (estimate === undefined) return null;
+	return estimate === SCIENCE_CODE_TOOLS_USAGE_DELTA ? "context estimate usage-delta-v1 is retired: its lane hook did not bound the provider body"
+		: estimate === SCIENCE_CODE_TOOLS_USAGE_DELTA_V2 ? "context estimate usage-delta-v2 is not a verified provider-token bound; paid campaigns refuse it"
+		: `unknown context estimate ${JSON.stringify(estimate).slice(0, 40)}`;
+}
 const usd = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.ceil(value * 1_000_000) : refuse("cost estimate invalid"));
 
 function canonical(value: unknown): string {
@@ -2122,7 +2132,8 @@ async function blockedStart(store: GoalCampaignStore, ledger: GoalCampaignLedger
 export async function stepGoalCampaign(store: GoalCampaignStore, port: GoalCampaignRunPort, now: () => number = Date.now): Promise<GoalCampaignStepResult> {
 	if ((store.consent.binding.codeTools || store.shards.some(s => s.codeTools)) && !goalCampaignCodeToolsQualified(store.shards))
 		return refuse("code-tools paid campaigns are disabled");
-	if (store.consent.binding.codeTools?.limits.contextEstimate === SCIENCE_CODE_TOOLS_USAGE_DELTA) return refuse("context estimate usage-delta-v1 is retired: its lane hook did not bound the provider body (use usage-delta-v2)");
+	const estimateRefusal = goalCampaignContextEstimateRefusal(store.consent.binding.codeTools?.limits);
+	if (estimateRefusal) return refuse(estimateRefusal);
 	return await withStepLock(store, async (releaseMutation) => {
 		// IZ (review N8): a tamper found while writing (CAS, journal) stops the campaign instead of escaping as a command error.
 		let result: GoalCampaignStepResult;
@@ -2728,7 +2739,8 @@ async function createLocked(...args: Parameters<typeof publishCampaign>): Promis
 	const [cwd, plan, terms] = args;
 	if ((plan.codeTools || plan.shards.some(s => s.codeTools)) && !goalCampaignCodeToolsQualified(plan.shards))
 		return refuse("code-tools paid campaigns are disabled");
-	if (plan.codeTools?.limits.contextEstimate === SCIENCE_CODE_TOOLS_USAGE_DELTA) return refuse("context estimate usage-delta-v1 is retired: its lane hook did not bound the provider body (use usage-delta-v2)");
+	const estimateRefusal = goalCampaignContextEstimateRefusal(plan.codeTools?.limits);
+	if (estimateRefusal) return refuse(estimateRefusal);
 	// Authenticate the caller's DTO before using it to compute or reserve a campaign ID.
 	if (plan.codeTools) assertGoalCampaignCodeToolsApproval(plan, await realpath(cwd));
 	const dir = journalDir(join(resolve(cwd), ".pi"), plan.tableSha256);
@@ -3449,6 +3461,9 @@ export async function confirmGoalCampaignResume(store: GoalCampaignStore, port: 
 	if (verified.kind === "stopped") return verified.reason;
 	// IZ (review L-N6): nothing to ask for a campaign that is over (complete, or stopped for a reason other than a setup change).
 	if (verified.ledger.state === "complete" || (verified.ledger.state === "stopped" && verified.ledger.stopReason !== "drift")) return "over";
+	// R2-03: a refused context estimate is reported before any resume dialog or control write.
+	const estimateRefusal = goalCampaignContextEstimateRefusal(store.consent.binding.codeTools?.limits);
+	if (estimateRefusal) return refuse(estimateRefusal);
 	if (!await ask(formatGoalCampaignResume(store, verified.ledger))) return "declined";
 	liveConsent.add(store);
 	return "resumed";

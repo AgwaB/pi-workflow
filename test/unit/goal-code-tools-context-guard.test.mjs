@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { goalCampaignContextEstimateRefusal } from '../../.tmp/unit/goal-campaign.js';
 import { fileURLToPath } from 'node:url';
 import { codeToolsBodyBaseline, codeToolsBodyGuardTokens, codeToolsGuardTokens } from '../../.tmp/unit/goal-execution-code-tools-guard.js';
 import { codeToolsLiveModel, codeToolsLivePayload } from '../../.tmp/unit/goal-execution-code-tools-live.js';
@@ -69,6 +69,16 @@ test('body figure (v2): baseline tokens + changed or added parts in full; cache_
   assert.equal(codeToolsBodyBaseline([prev, { ...prev, metadata: { user_id: 'other-account' } }], 300_000), undefined);
   assert.equal(codeToolsBodyBaseline([prev, structuredClone(prev)], 300_000)?.tokens, 300_000);
   assert.equal(codeToolsBodyBaseline([prev], -1), undefined);
+  // R2-01: only breakpoints at holder paths are free. A "cache_control" key inside tool data is content: charged and compared.
+  const call = input => ({ role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'sandbox_exec', input }] });
+  const withData = body([user(big), call({ command: 'ls', cache_control: 'a' })]);
+  const dataBase = codeToolsBodyBaseline([withData], 300_000);
+  const changedData = body([user(big), call({ command: 'ls', cache_control: 'b'.repeat(40_000) })]);
+  assert.ok(codeToolsBodyGuardTokens(v2, changedData, dataBase) >= 300_000 + 40_000 + R);
+  assert.equal(codeToolsBodyBaseline([withData, body([user(big), call({ command: 'ls', cache_control: 'c' })])], 300_000), undefined);
+  // Key order is kept: a reordered object is a change, charged, not silently equal.
+  const reordered = body([user(big), call({ cache_control: 'a', command: 'ls' })]);
+  assert.ok(codeToolsBodyGuardTokens(v2, reordered, dataBase) > 300_000 + R);
 });
 
 test('the estimator is plan-bound: v1 only on B100 (kept for the consumed kit), v2 on inline plans, unknown values refused', () => {
@@ -161,11 +171,17 @@ test('consent: v1 keeps its sealed line; v2 describes an estimate over provider 
 });
 
 test('R1-04: the codec module (offline context-format fingerprint) is byte-identical to e52d7b6', () => {
+  // R2-05: a pinned digest, so the check is meaningful without git history too.
   const root = fileURLToPath(new URL('../../', import.meta.url));
-  let original;
-  try { original = execFileSync('git', ['show', 'e52d7b6:src/goal-execution-code-tools-codec.ts'], { cwd: root, stdio: ['ignore', 'pipe', 'ignore'] }); }
-  catch { return; } // not a git checkout with that commit (e.g. a packed copy)
-  assert.equal(sha(readFileSync(join(root, 'src/goal-execution-code-tools-codec.ts'))), sha(original));
+  assert.equal(sha(readFileSync(join(root, 'src/goal-execution-code-tools-codec.ts'))), '755cc4f998353ea436bcd482b2eaed880b8d37cca0d25ee17fbb6c30191c8659');
+});
+
+test('paid campaigns refuse every context estimate except the default; read-only verification is unaffected', () => {
+  assert.equal(goalCampaignContextEstimateRefusal(undefined), null);
+  assert.equal(goalCampaignContextEstimateRefusal(b100), null);
+  assert.match(goalCampaignContextEstimateRefusal(v1), /usage-delta-v1 is retired/);
+  assert.match(goalCampaignContextEstimateRefusal(v2), /usage-delta-v2 is not a verified provider-token bound/);
+  assert.match(goalCampaignContextEstimateRefusal({ contextEstimate: 'x' }), /unknown context estimate/);
 });
 
 test('B100 rerun table: three S0 trials replacing b100-01 shards 4, 5, 8 with only the guard and identity changed',

@@ -10,7 +10,7 @@ The pre-dispatch guard counted the whole wire as 1 byte = 1 token, plus the 16 K
 
 No other b100-01 trial reached the guard, so the fixed guard would not have changed them. The owner approved fixing the guard and re-measuring only these three trials. The b100-01 results stay as recorded; reports show both the original and the result with the reruns substituted.
 
-> **Update after the run (review r1 BLOCKED):** `usage-delta-v1`, described below, is retired. New campaigns and live runs refuse it. Its successor `usage-delta-v2` bounds every provider body in the lane hook; see `docs/integration/B100-RERUN-20261205.md`. This kit was consumed with v1 and still verifies.
+> **Update after the run (review r1 BLOCKED):** `usage-delta-v1`, described below, is retired. New campaigns and live runs refuse it. Its successor `usage-delta-v2` bounds every provider body in the lane hook. Review r2 found that this is still not a verified provider-token count, so paid campaigns refuse both estimators and use the default whole-body guard. See `docs/integration/B100-RERUN-20261205.md`. This kit was consumed with v1 and still verifies.
 
 ## Guard change (plan-bound, opt-in)
 

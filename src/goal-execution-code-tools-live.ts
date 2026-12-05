@@ -112,7 +112,8 @@ export function codeToolsLiveModel(plan: Pick<ScienceCodeToolsPlan, 'profile' | 
       onPayload: body => {
         request.signal.throwIfAborted();
         const checked = codeToolsLivePayload(body, plan, enabled, request.inputTokens, prior);
-        bodies++; sent.push(structuredClone(checked));
+        bodies++;
+        if (plan.limits.contextEstimate === SCIENCE_CODE_TOOLS_USAGE_DELTA_V2) sent.push(structuredClone(checked));
         return checked;
       } });
     const u = out.record?.usage;
