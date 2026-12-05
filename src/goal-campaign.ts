@@ -3451,6 +3451,9 @@ export function formatGoalCampaignResume(store: GoalCampaignStore, ledger: GoalC
  */
 export async function confirmGoalCampaignResume(store: GoalCampaignStore, port: Pick<GoalCampaignRunPort, "observe">,
 	ask: (text: string) => Promise<boolean>, now: () => number = Date.now): Promise<"resumed" | "declined" | "tampered" | "superseded" | "over" | "retry"> {
+	// R2-03/R3-01: a refused context estimate is reported at entry, before ledger observation, any dialog or control write.
+	const estimateRefusal = goalCampaignContextEstimateRefusal(store.consent.binding.codeTools?.limits);
+	if (estimateRefusal) return refuse(estimateRefusal);
 	const verified = await withPartitionMutation(store, async () => {
 		await assertPartitionForkCommitted(store);
 		if (await goalCampaignSuccessor(store) !== null) return await stopWith(store, null, now, "superseded");
@@ -3461,9 +3464,6 @@ export async function confirmGoalCampaignResume(store: GoalCampaignStore, port: 
 	if (verified.kind === "stopped") return verified.reason;
 	// IZ (review L-N6): nothing to ask for a campaign that is over (complete, or stopped for a reason other than a setup change).
 	if (verified.ledger.state === "complete" || (verified.ledger.state === "stopped" && verified.ledger.stopReason !== "drift")) return "over";
-	// R2-03: a refused context estimate is reported before any resume dialog or control write.
-	const estimateRefusal = goalCampaignContextEstimateRefusal(store.consent.binding.codeTools?.limits);
-	if (estimateRefusal) return refuse(estimateRefusal);
 	if (!await ask(formatGoalCampaignResume(store, verified.ledger))) return "declined";
 	liveConsent.add(store);
 	return "resumed";
