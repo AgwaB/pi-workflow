@@ -55,7 +55,7 @@ import { parseCodeToolsManifest, qualifyCodeToolsDefinition, qualifyCodeToolsNat
 import { goalHash, goalWorkflowInput } from "./goal-json.js";
 import { CODE_TOOLS_QUALIFICATION_PINS, isCodeToolsAnthropicModel } from './goal-code-tools-qualification-pins.js';
 import { parseGoalCampaignNativePlan } from "./goal-execution-native-options.js";
-import { SCIENCE_CODE_TOOLS_WATCHDOG_GRACE_MS, SCIENCE_CODE_TOOLS_B100_STOP_LINE_USD, scienceCodeToolsRequestCeiling,
+import { SCIENCE_CODE_TOOLS_WATCHDOG_GRACE_MS, SCIENCE_CODE_TOOLS_B100_STOP_LINE_USD, SCIENCE_CODE_TOOLS_B100_RERUN_STOP_LINE_USD, scienceCodeToolsRequestCeiling,
 	type ScienceCodeToolsProtocol, type ScienceStructure } from "./goal-execution-science-request-plan.js";
 
 export const GOAL_CAMPAIGN_TITLE = "Run this campaign?";
@@ -648,6 +648,8 @@ export function goalCampaignBinding(plan: GoalCampaignPlan, terms: GoalCampaignT
 		refuse('the owner-approved main stop line cannot exceed $60');
 	if (plan.codeTools && plan.tableId === 'code-main-07h-b100-01' && terms.stopLineMicros > SCIENCE_CODE_TOOLS_B100_STOP_LINE_USD * 1e6)
 		refuse(`the B100 main stop line cannot exceed $${SCIENCE_CODE_TOOLS_B100_STOP_LINE_USD}`);
+	if (plan.codeTools && plan.tableId === 'code-main-07h-b100-02' && terms.stopLineMicros > SCIENCE_CODE_TOOLS_B100_RERUN_STOP_LINE_USD * 1e6)
+		refuse(`the B100 rerun stop line cannot exceed $${SCIENCE_CODE_TOOLS_B100_RERUN_STOP_LINE_USD}`);
 	const binding: GoalCampaignBinding = { schema: "goal-campaign-binding-v1", tableSha256: plan.tableSha256, shardListSha256: plan.shardListSha256,
 		runs: plan.runs, perRunCeiling: terms.perRunCeiling, stopLineMicros: terms.stopLineMicros, pin: terms.pin,
 		launchFactsSha256: terms.launchFactsSha256, costSha256: plan.cost?.sha256 ?? null,

@@ -16,7 +16,7 @@ import { createLiveCodeToolsBinding, runReleasedWorkflowGoalCodeTools, type Code
 import { createOfflineCodeToolsSettlement, type CodeToolsRoot } from './goal-execution-code-tools-settlement.js';
 import { createGoalPaidToolEvidence, goalPaidToolScope, GOAL_PAID_TOOL_RETENTION, type GoalPaidToolCustody,
   type GoalPaidToolScope } from './goal-paid-tool-evidence.js';
-import { SCIENCE_CODE_TOOLS_SONNET_WINDOW, type ScienceCodeToolsPlan } from './goal-execution-science-request-plan.js';
+import { SCIENCE_CODE_TOOLS_SONNET_WINDOW, SCIENCE_CODE_TOOLS_USAGE_DELTA, type ScienceCodeToolsPlan } from './goal-execution-science-request-plan.js';
 import { codeToolsPlanBudgetCurrent, codeToolsVerifyCaptureManifest, parseCodeToolsManifest, qualifyCodeToolsNativePlan } from './goal-execution-code-tools-host.js';
 import { parseGoalCampaignNativePlan } from './goal-execution-native-options.js';
 import type { GoalExecutionAuthority } from './goal-execution-policy.js';
@@ -52,7 +52,7 @@ const fail = (code: string): never => { throw new Error(`GOAL_CODE_TOOLS_LIVE_${
 
 /** The pinned converter's body for ONE turn: exact model/effort/max_tokens and adaptive thinking, paired
  * tool_use/tool_result ids, then the qualified tool surface (single sandbox_exec, no parallel use) or none. */
-export function codeToolsLivePayload(body: unknown, plan: Pick<ScienceCodeToolsPlan, 'profile' | 'limits'>, toolsEnabled: boolean) {
+export function codeToolsLivePayload(body: unknown, plan: Pick<ScienceCodeToolsPlan, 'profile' | 'limits'>, toolsEnabled: boolean, inputTokens?: number) {
   if (!plain(body) || body.model !== plan.profile.model || body.max_tokens !== plan.limits.maxOutputTokens || body.stream !== true
     || !exact(body.output_config, ['effort']) || body.output_config.effort !== plan.profile.effort
     || !plain(body.thinking) || body.thinking.type !== 'adaptive' || !Array.isArray(body.messages)) return fail('PAYLOAD');
@@ -67,14 +67,17 @@ export function codeToolsLivePayload(body: unknown, plan: Pick<ScienceCodeToolsP
   }
   if (goalJson(uses) !== goalJson(results) || new Set(uses).size !== uses.length) return fail('PAYLOAD_PAIRS');
   const payload = refineProbeToolSurface(body, toolsEnabled);
-  if (codeToolsInline(plan.limits)) assertLiveCodeToolsInput(payload, plan.limits);
+  if (codeToolsInline(plan.limits)) assertLiveCodeToolsInput(payload, plan.limits, inputTokens);
   return payload;
 }
 
-function assertLiveCodeToolsInput(context: unknown, l: ScienceCodeToolsPlan['limits']) {
+/** usage-delta-v1 plans check the frame's guard figure (provider-reported tokens plus new bytes); it never exceeds this body's
+ * byte figure by construction. Every other plan keeps the whole-body 1-byte-1-token estimate. */
+function assertLiveCodeToolsInput(context: unknown, l: ScienceCodeToolsPlan['limits'], inputTokens?: number) {
+  const tokens = l.contextEstimate === SCIENCE_CODE_TOOLS_USAGE_DELTA ? inputTokens : codeToolsInputEstimate(context) + l.framingReserveBytes;
   if (l.maxContextTokens + l.maxOutputTokens > SCIENCE_CODE_TOOLS_SONNET_WINDOW
     || byteLength(JSON.stringify(context)) + l.framingReserveBytes > l.maxContextBytes
-    || codeToolsInputEstimate(context) + l.framingReserveBytes > l.maxContextTokens) fail('CONTEXT_CAP');
+    || typeof tokens !== 'number' || !Number.isSafeInteger(tokens) || tokens < 0 || tokens > l.maxContextTokens) fail('CONTEXT_CAP');
 }
 
 export type CodeToolsLaneCall = (input: { readonly id: string; readonly context: unknown; readonly signal: AbortSignal;
@@ -92,10 +95,10 @@ export function codeToolsLiveModel(plan: Pick<ScienceCodeToolsPlan, 'profile' | 
     if (codeToolsSha256(request.wire) !== request.contextSha256) return fail('CONTEXT_DIGEST');
     const enabled = (JSON.parse(request.wire) as { toolChoice?: unknown }).toolChoice === 'auto';
     const context = liveExpand(request.wire, hidden);
-    if (codeToolsInline(plan.limits)) assertLiveCodeToolsInput(context, plan.limits);
+    if (codeToolsInline(plan.limits)) assertLiveCodeToolsInput(context, plan.limits, request.inputTokens);
     let bodies = 0;
     const out = await lane({ id: request.id, context, signal: request.signal,
-      onPayload: body => { request.signal.throwIfAborted(); const checked = codeToolsLivePayload(body, plan, enabled); bodies++; return checked; } });
+      onPayload: body => { request.signal.throwIfAborted(); const checked = codeToolsLivePayload(body, plan, enabled, request.inputTokens); bodies++; return checked; } });
     const u = out.record?.usage;
     if (out.status !== 'completed' || bodies < 1 || !u) return { ...key, status: 'unknown' };
     return { ...key, status: 'known', usage: { input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite }, message: out.message };

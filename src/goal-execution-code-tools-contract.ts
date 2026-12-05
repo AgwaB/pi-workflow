@@ -1,7 +1,7 @@
 // V2-only host descriptor and conservative, offline price envelope. Not a grant.
 import { createHash } from 'node:crypto';
 import { CODE_TOOLS_SIGN_IN, CODE_TOOLS_QUALIFICATION_PINS, isCodeToolsAnthropicModel, type CodeToolsAnthropicModel } from './goal-code-tools-qualification-pins.js';
-import { SCIENCE_CODE_TOOLS_INLINE_RESULT_BYTES, scienceCodeToolsSlots, scienceCodeToolsRoles, type ScienceCodeToolsProtocol, type ScienceStructure } from './goal-execution-science-request-plan.js';
+import { SCIENCE_CODE_TOOLS_INLINE_RESULT_BYTES, SCIENCE_CODE_TOOLS_USAGE_DELTA, SCIENCE_CODE_TOOLS_USAGE_DELTA_RESERVE_TOKENS, scienceCodeToolsSlots, scienceCodeToolsRoles, type ScienceCodeToolsProtocol, type ScienceStructure } from './goal-execution-science-request-plan.js';
 
 export const codeToolsSha256 = (v: Uint8Array | string): string => createHash('sha256').update(v).digest('hex');
 export const CODE_TOOLS_IMAGE_ID = 'sha256:81c0aac584c3e136c75a8da272f5d08e45e1f2ae00701fbce768f490dd22164b' as const;
@@ -100,6 +100,7 @@ export function codeToolsConsentLines(plan: ScienceCodeToolsProtocol & { structu
     `Roles (tool slots / model turns): ${roles.map(r => `${r.role} ${r.toolSlots}/${r.maxModelTurns}`).join(', ')}.`,
     `Only sandbox_exec(command), one call per turn; each role has a separate local Docker container. No network, /src read-only, /tmp 64 MiB, 1 CPU, 512 MiB, 128 PIDs, UID 65534.`,
     `Per model turn: ${(spec ? codeToolsTurnMs(spec) : CODE_TOOLS_TURN_MS) / 1000}s; per tool slot: ${codeToolsSlotMs(l) / 1000}s plus owned cleanup (${codeToolsCommandSeconds(l)}s command). Context ≤${l.maxContextBytes} bytes / ${l.maxContextTokens} input tokens (includes framing reserve); output ≤${l.maxOutputTokens} tokens.`,
+    ...(l.contextEstimate === SCIENCE_CODE_TOOLS_USAGE_DELTA ? [`Context guard ${SCIENCE_CODE_TOOLS_USAGE_DELTA}: after a role's first reply, input tokens = the previous request's provider-reported input+output tokens + bytes added since (1 byte = 1 token) + ${SCIENCE_CODE_TOOLS_USAGE_DELTA_RESERVE_TOKENS} reserve, never above the whole-wire byte count + framing reserve.`] : []),
     `Per command: ${CODE_TOOLS_COMMAND_BYTES} UTF-8 bytes; ${CODE_TOOLS_STDOUT_BYTES} stdout bytes and ${CODE_TOOLS_STDERR_BYTES} stderr bytes retained independently (prefixes).`,
     `Initial context ${l.maxInitialContextBytes} bytes; handoff ${l.maxHandoffBytesPerEdge} bytes/edge; assistant tool message ${l.maxAssistantToolBytes}, tool result ${l.maxToolResultBytes}, role answer ${l.maxRoleOutputBytes} bytes.`,
     spec && isCodeToolsLiveSpec(spec)
