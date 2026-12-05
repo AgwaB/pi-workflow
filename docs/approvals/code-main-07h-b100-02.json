@@ -1,0 +1,21 @@
+{
+ "schema": "code-tools-campaign-approval-v1",
+ "tableId": "code-main-07h-b100-02",
+ "workspaceSha256": "18b4ce5da3890f9e518ac9e64feb0b5247b32294d8f2c7f830ab892bf7ae5f06",
+ "tableSha256": "9bfd7de9b917c8b95bb26889ba631b9ad3a2bf6866a54db741a675e390c36195",
+ "shardListSha256": "cea2d9e3a42148072b0049e91dd6e8fbe1e9792f211fca81d5404930bc9fce92",
+ "structures": [
+  "S0"
+ ],
+ "models": [
+  "claude-opus-5-5",
+  "claude-sonnet-5-5"
+ ],
+ "efforts": [
+  "high"
+ ],
+ "repetitions": 1,
+ "runs": 3,
+ "perRunCeiling": 150,
+ "approvedBy": "owner 2026-12-05 (B100 context-cap 무효 3회 재측정 승인 \"ㄱㄱ\", 예상 $12.67~23.03, 중지선 $40)"
+}
