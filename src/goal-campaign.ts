@@ -55,7 +55,7 @@ import { parseCodeToolsManifest, qualifyCodeToolsDefinition, qualifyCodeToolsNat
 import { goalHash, goalWorkflowInput } from "./goal-json.js";
 import { CODE_TOOLS_QUALIFICATION_PINS, isCodeToolsAnthropicModel } from './goal-code-tools-qualification-pins.js';
 import { parseGoalCampaignNativePlan } from "./goal-execution-native-options.js";
-import { SCIENCE_CODE_TOOLS_WATCHDOG_GRACE_MS, SCIENCE_CODE_TOOLS_B100_STOP_LINE_USD, SCIENCE_CODE_TOOLS_B100_RERUN_STOP_LINE_USD, scienceCodeToolsRequestCeiling,
+import { SCIENCE_CODE_TOOLS_WATCHDOG_GRACE_MS, SCIENCE_CODE_TOOLS_B100_STOP_LINE_USD, SCIENCE_CODE_TOOLS_B100_RERUN_STOP_LINE_USD, SCIENCE_CODE_TOOLS_USAGE_DELTA, scienceCodeToolsRequestCeiling,
 	type ScienceCodeToolsProtocol, type ScienceStructure } from "./goal-execution-science-request-plan.js";
 
 export const GOAL_CAMPAIGN_TITLE = "Run this campaign?";
@@ -2122,6 +2122,7 @@ async function blockedStart(store: GoalCampaignStore, ledger: GoalCampaignLedger
 export async function stepGoalCampaign(store: GoalCampaignStore, port: GoalCampaignRunPort, now: () => number = Date.now): Promise<GoalCampaignStepResult> {
 	if ((store.consent.binding.codeTools || store.shards.some(s => s.codeTools)) && !goalCampaignCodeToolsQualified(store.shards))
 		return refuse("code-tools paid campaigns are disabled");
+	if (store.consent.binding.codeTools?.limits.contextEstimate === SCIENCE_CODE_TOOLS_USAGE_DELTA) return refuse("context estimate usage-delta-v1 is retired: its lane hook did not bound the provider body (use usage-delta-v2)");
 	return await withStepLock(store, async (releaseMutation) => {
 		// IZ (review N8): a tamper found while writing (CAS, journal) stops the campaign instead of escaping as a command error.
 		let result: GoalCampaignStepResult;
@@ -2727,6 +2728,7 @@ async function createLocked(...args: Parameters<typeof publishCampaign>): Promis
 	const [cwd, plan, terms] = args;
 	if ((plan.codeTools || plan.shards.some(s => s.codeTools)) && !goalCampaignCodeToolsQualified(plan.shards))
 		return refuse("code-tools paid campaigns are disabled");
+	if (plan.codeTools?.limits.contextEstimate === SCIENCE_CODE_TOOLS_USAGE_DELTA) return refuse("context estimate usage-delta-v1 is retired: its lane hook did not bound the provider body (use usage-delta-v2)");
 	// Authenticate the caller's DTO before using it to compute or reserve a campaign ID.
 	if (plan.codeTools) assertGoalCampaignCodeToolsApproval(plan, await realpath(cwd));
 	const dir = journalDir(join(resolve(cwd), ".pi"), plan.tableSha256);

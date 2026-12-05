@@ -313,6 +313,9 @@ export const SCIENCE_CODE_TOOLS_DOCKER_CONTRACT = '07h-claude-v1-docker-v1' as c
 
 /** Opt-in pre-dispatch context guard for B100 plans: the previous request's provider-reported tokens plus new bytes. */
 export const SCIENCE_CODE_TOOLS_USAGE_DELTA = 'usage-delta-v1' as const;
+/** Retired for new runs (its lane hook trusted the frame's SDK-wire figure instead of bounding the provider body); still parsed
+ * so the consumed b100-02 kit keeps its plan hash. v2 bounds every provider body in the lane hook and is allowed on inline plans. */
+export const SCIENCE_CODE_TOOLS_USAGE_DELTA_V2 = 'usage-delta-v2' as const;
 /** Fixed token margin added to the usage-delta figure (tokenization variance, framing changes between two requests). */
 export const SCIENCE_CODE_TOOLS_USAGE_DELTA_RESERVE_TOKENS = 32_768;
 
@@ -320,7 +323,7 @@ export interface ScienceCodeToolsLimits {
   /** Absent on historical B30 plans, preserving their canonical hashes. */
   readonly toolBudget?: 100;
   /** Absent on plans before the B100 rerun (whole wire counted 1 byte = 1 token plus framingReserveBytes), preserving their hashes. */
-  readonly contextEstimate?: typeof SCIENCE_CODE_TOOLS_USAGE_DELTA;
+  readonly contextEstimate?: typeof SCIENCE_CODE_TOOLS_USAGE_DELTA | typeof SCIENCE_CODE_TOOLS_USAGE_DELTA_V2;
   readonly maxInitialContextBytes: number; readonly maxContextBytes: number; readonly maxContextTokens: number;
   readonly maxHandoffBytesPerEdge: number; readonly maxAssistantToolBytes: number; readonly maxToolResultBytes: number;
   readonly framingReserveBytes: number; readonly maxOutputTokens: number; readonly maxRoleOutputBytes: number;
@@ -418,7 +421,9 @@ export function isScienceCodeToolsProtocol(v: unknown): v is ScienceCodeToolsPro
   return p?.kind === SCIENCE_CODE_TOOLS_KIND && p.resultRule === SCIENCE_CODE_TOOLS_RESULT_RULE
     && p.retentionRule === SCIENCE_CODE_TOOLS_RETENTION_RULE
     && exactKeys(p.limits, [...Object.keys(CODE_LIMIT_CAPS), ...(p.limits?.toolBudget === 100 ? ['toolBudget'] : []),
-      ...(p.limits?.toolBudget === 100 && p.limits.contextEstimate === SCIENCE_CODE_TOOLS_USAGE_DELTA ? ['contextEstimate'] : [])])
+      ...((p.limits?.toolBudget === 100 && p.limits.contextEstimate === SCIENCE_CODE_TOOLS_USAGE_DELTA)
+        || (p.limits?.maxToolResultBytes === SCIENCE_CODE_TOOLS_INLINE_RESULT_BYTES && p.limits.contextEstimate === SCIENCE_CODE_TOOLS_USAGE_DELTA_V2)
+        ? ['contextEstimate'] : [])])
     && (Object.keys(CODE_LIMIT_CAPS) as (keyof typeof CODE_LIMIT_CAPS)[]).every(k => isCount(p.limits[k], 1)
       && p.limits[k] <= (k === 'maxContextBytes' && p.limits.toolBudget === 100 ? SCIENCE_CODE_TOOLS_B100_CONTEXT_BYTES : CODE_LIMIT_CAPS[k]))
     && (p.limits.toolBudget !== 100 || (p.limits.maxToolResultBytes === SCIENCE_CODE_TOOLS_INLINE_RESULT_BYTES

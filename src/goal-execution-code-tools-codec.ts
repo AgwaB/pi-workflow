@@ -1,7 +1,7 @@
 // Exact wire for the detached synthetic binding, never an installed provider.
 import { readFileSync } from 'node:fs';
 import { CODE_TOOLS_COMMAND_BYTES, CODE_TOOLS_TOOL, CODE_TOOLS_TOOL_SHA256, codeToolsInline, codeToolsSha256 } from './goal-execution-code-tools-contract.js';
-import { SCIENCE_CODE_TOOLS_USAGE_DELTA, SCIENCE_CODE_TOOLS_USAGE_DELTA_RESERVE_TOKENS, type ScienceCodeToolsPlan } from './goal-execution-science-request-plan.js';
+import type { ScienceCodeToolsPlan } from './goal-execution-science-request-plan.js';
 import type { GoalCodeToolsTranscriptCheck } from './goal-code-tools-scoring.js';
 import type { CodeToolsExecResult, CodeToolsStream } from './goal-execution-code-tools-docker.js';
 import { goalPaidToolBlob, type GoalPaidToolFormat, type GoalPaidToolEvent } from './goal-paid-tool-evidence.js';
@@ -256,17 +256,6 @@ export function codeToolsInputEstimate(value: unknown): number {
   if (value && typeof value === 'object') return 8 + Object.entries(value).reduce((n, [k, v]) => n + k.length + 4
     + (k === 'arguments' || k === 'input' ? byteLength(JSON.stringify(v) ?? '') : codeToolsInputEstimate(v)), 0);
   return 12;
-}
-/** Provider-reported size of the previous request of the same role (input + cacheRead + cacheWrite + output tokens), and the
- * byte estimate of that request's wire. */
-export interface CodeToolsKnownContext { readonly tokens: number; readonly bytesEstimate: number }
-/** Input-token figure checked against maxContextTokens before a dispatch. Default plans: the whole wire counted 1 byte = 1 token
- * plus framingReserveBytes. usage-delta-v1 plans, once a role has one known reply: the previous provider-reported tokens plus the
- * bytes added since (1 byte = 1 token) plus a fixed token reserve, never above the default figure. */
-export function codeToolsGuardTokens(l: ScienceCodeToolsPlan['limits'], bytesEstimate: number, known?: CodeToolsKnownContext): number {
-  const bytes = bytesEstimate + l.framingReserveBytes;
-  if (l.contextEstimate !== SCIENCE_CODE_TOOLS_USAGE_DELTA || !known) return bytes;
-  return Math.min(bytes, known.tokens + Math.max(0, bytesEstimate - known.bytesEstimate) + SCIENCE_CODE_TOOLS_USAGE_DELTA_RESERVE_TOKENS);
 }
 export function liveCodeToolsCodec(plan: ScienceCodeToolsPlan, envelope: LiveEnvelope): GoalCodeToolsTranscriptCheck {
   const equal = (actual: Uint8Array, expected: string) => Buffer.from(actual).equals(Buffer.from(expected));

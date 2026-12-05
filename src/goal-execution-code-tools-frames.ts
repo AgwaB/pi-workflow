@@ -1,9 +1,10 @@
 // Host-only V2 runner. No SDK, credentials or provider transport is installed here.
 import { CODE_TOOLS_OFFLINE_BINDING, assertCodeToolsLiveSpec, codeToolsInline, codeToolsPrice, codeToolsSlotMs, codeToolsTurnMs,
   type GoalCodeToolsHostSpec } from './goal-execution-code-tools-contract.js';
-import { byteLength, classify, data, exact, codeToolsGuardTokens, codeToolsInputEstimate, type CodeToolsKnownContext, liveExpand, liveNormalize, liveSerialize, nat, permitted, rolePrompt, serialize, timestamp, toolReply,
+import { byteLength, classify, data, exact, codeToolsInputEstimate, liveExpand, liveNormalize, liveSerialize, nat, permitted, rolePrompt, serialize, timestamp, toolReply,
   type Classified, type Disclosure, type HiddenThinking, type LiveEnvelope } from './goal-execution-code-tools-codec.js';
 import { codeToolsPlanBudgetCurrent } from './goal-execution-code-tools-host.js';
+import { codeToolsGuardTokens, type CodeToolsKnownContext } from './goal-execution-code-tools-guard.js';
 import { runSealedCodeTool, type CodeToolsDockerRole, type CodeToolsExecResult, type CodeToolsCleanup } from './goal-execution-code-tools-docker.js';
 import { goalJson } from './goal-json.js';
 import type { ScienceCodeToolsPlan } from './goal-execution-science-request-plan.js';
@@ -19,7 +20,8 @@ interface TurnKey { readonly id: string; readonly contextSha256: string; readonl
 export interface CodeToolsFixturePlan {
   readonly planSha256: string; readonly profile: ScienceCodeToolsPlan['profile']; readonly spec: GoalCodeToolsHostSpec;
 }
-/** inputTokens: present only for usage-delta-v1 plans; the guard figure the frame checked before this dispatch. */
+/** inputTokens: present only for usage-delta plans; the frame figure checked before this dispatch (the v2 lane hook also
+ * bounds every provider body itself). */
 export interface WireRequest extends TurnKey { readonly wire: string; readonly signal: AbortSignal; readonly inputTokens?: number }
 export interface FixtureWireResult extends TurnKey { readonly status: 'known' | 'unknown'; readonly usage?: unknown; readonly message?: unknown }
 const brand: unique symbol = Symbol('offline code-tool binding');

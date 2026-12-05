@@ -16,7 +16,8 @@ import { createLiveCodeToolsBinding, runReleasedWorkflowGoalCodeTools, type Code
 import { createOfflineCodeToolsSettlement, type CodeToolsRoot } from './goal-execution-code-tools-settlement.js';
 import { createGoalPaidToolEvidence, goalPaidToolScope, GOAL_PAID_TOOL_RETENTION, type GoalPaidToolCustody,
   type GoalPaidToolScope } from './goal-paid-tool-evidence.js';
-import { SCIENCE_CODE_TOOLS_SONNET_WINDOW, SCIENCE_CODE_TOOLS_USAGE_DELTA, type ScienceCodeToolsPlan } from './goal-execution-science-request-plan.js';
+import { SCIENCE_CODE_TOOLS_SONNET_WINDOW, SCIENCE_CODE_TOOLS_USAGE_DELTA, SCIENCE_CODE_TOOLS_USAGE_DELTA_V2, type ScienceCodeToolsPlan } from './goal-execution-science-request-plan.js';
+import { codeToolsBodyBaseline, codeToolsBodyGuardTokens, codeToolsUsageDelta, type CodeToolsBodyBaseline } from './goal-execution-code-tools-guard.js';
 import { codeToolsPlanBudgetCurrent, codeToolsVerifyCaptureManifest, parseCodeToolsManifest, qualifyCodeToolsNativePlan } from './goal-execution-code-tools-host.js';
 import { parseGoalCampaignNativePlan } from './goal-execution-native-options.js';
 import type { GoalExecutionAuthority } from './goal-execution-policy.js';
@@ -52,7 +53,9 @@ const fail = (code: string): never => { throw new Error(`GOAL_CODE_TOOLS_LIVE_${
 
 /** The pinned converter's body for ONE turn: exact model/effort/max_tokens and adaptive thinking, paired
  * tool_use/tool_result ids, then the qualified tool surface (single sandbox_exec, no parallel use) or none. */
-export function codeToolsLivePayload(body: unknown, plan: Pick<ScienceCodeToolsPlan, 'profile' | 'limits'>, toolsEnabled: boolean, inputTokens?: number) {
+export function codeToolsLivePayload(body: unknown, plan: Pick<ScienceCodeToolsPlan, 'profile' | 'limits'>, toolsEnabled: boolean, inputTokens?: number,
+  baseline?: CodeToolsBodyBaseline) {
+  if (plan.limits.contextEstimate === SCIENCE_CODE_TOOLS_USAGE_DELTA) return fail('CONTEXT_ESTIMATE_RETIRED');
   if (!plain(body) || body.model !== plan.profile.model || body.max_tokens !== plan.limits.maxOutputTokens || body.stream !== true
     || !exact(body.output_config, ['effort']) || body.output_config.effort !== plan.profile.effort
     || !plain(body.thinking) || body.thinking.type !== 'adaptive' || !Array.isArray(body.messages)) return fail('PAYLOAD');
@@ -67,17 +70,18 @@ export function codeToolsLivePayload(body: unknown, plan: Pick<ScienceCodeToolsP
   }
   if (goalJson(uses) !== goalJson(results) || new Set(uses).size !== uses.length) return fail('PAYLOAD_PAIRS');
   const payload = refineProbeToolSurface(body, toolsEnabled);
-  if (codeToolsInline(plan.limits)) assertLiveCodeToolsInput(payload, plan.limits, inputTokens);
+  if (codeToolsInline(plan.limits)) assertLiveCodeToolsInput(payload, plan.limits, codeToolsBodyGuardTokens(plan.limits, payload, baseline), inputTokens);
   return payload;
 }
 
-/** usage-delta-v1 plans check the frame's guard figure (provider-reported tokens plus new bytes); it never exceeds this body's
- * byte figure by construction. Every other plan keeps the whole-body 1-byte-1-token estimate. */
-function assertLiveCodeToolsInput(context: unknown, l: ScienceCodeToolsPlan['limits'], inputTokens?: number) {
-  const tokens = l.contextEstimate === SCIENCE_CODE_TOOLS_USAGE_DELTA ? inputTokens : codeToolsInputEstimate(context) + l.framingReserveBytes;
+/** tokens: the figure for this exact value (the SDK context before the lane, or one refined provider body in the hook). Default
+ * plans: the whole value counted 1 byte = 1 token plus the framing reserve. usage-delta-v2: the provider body is bounded by
+ * codeToolsBodyGuardTokens, and the frame's own figure must ALSO be within the cap. */
+function assertLiveCodeToolsInput(context: unknown, l: ScienceCodeToolsPlan['limits'], tokens: number | undefined, frameTokens?: number) {
+  const checked = codeToolsUsageDelta(l) ? [tokens, frameTokens] : [tokens];
   if (l.maxContextTokens + l.maxOutputTokens > SCIENCE_CODE_TOOLS_SONNET_WINDOW
     || byteLength(JSON.stringify(context)) + l.framingReserveBytes > l.maxContextBytes
-    || typeof tokens !== 'number' || !Number.isSafeInteger(tokens) || tokens < 0 || tokens > l.maxContextTokens) fail('CONTEXT_CAP');
+    || checked.some(t => typeof t !== 'number' || !Number.isSafeInteger(t) || t < 0 || t > l.maxContextTokens)) fail('CONTEXT_CAP');
 }
 
 export type CodeToolsLaneCall = (input: { readonly id: string; readonly context: unknown; readonly signal: AbortSignal;
@@ -90,17 +94,32 @@ export type CodeToolsLaneCall = (input: { readonly id: string; readonly context:
  * checked by the payload hook, and, as in the approved v1 lane, counting is per SDK stream call (provider-internal retries
  * are not visible; the consent says so). */
 export function codeToolsLiveModel(plan: Pick<ScienceCodeToolsPlan, 'profile' | 'limits'>, lane: CodeToolsLaneCall) {
+  // usage-delta-v2: the previous known call's provider body, valid only for the next turn of the same role frame.
+  let last: { readonly frame: number; readonly turn: number; readonly baseline: CodeToolsBodyBaseline } | undefined;
   return async (request: WireRequest, hidden: Parameters<typeof liveExpand>[1]): Promise<FixtureWireResult> => {
+    if (plan.limits.contextEstimate === SCIENCE_CODE_TOOLS_USAGE_DELTA) return fail('CONTEXT_ESTIMATE_RETIRED');
     const key = { id: request.id, contextSha256: request.contextSha256, frame: request.frame, turn: request.turn };
     if (codeToolsSha256(request.wire) !== request.contextSha256) return fail('CONTEXT_DIGEST');
     const enabled = (JSON.parse(request.wire) as { toolChoice?: unknown }).toolChoice === 'auto';
     const context = liveExpand(request.wire, hidden);
-    if (codeToolsInline(plan.limits)) assertLiveCodeToolsInput(context, plan.limits, request.inputTokens);
+    if (codeToolsInline(plan.limits)) assertLiveCodeToolsInput(context, plan.limits,
+      codeToolsUsageDelta(plan.limits) ? request.inputTokens : codeToolsInputEstimate(context) + plan.limits.framingReserveBytes, request.inputTokens);
+    const prior = last && last.frame === request.frame && last.turn + 1 === request.turn ? last.baseline : undefined;
+    last = undefined;
     let bodies = 0;
+    const sent: unknown[] = [];
     const out = await lane({ id: request.id, context, signal: request.signal,
-      onPayload: body => { request.signal.throwIfAborted(); const checked = codeToolsLivePayload(body, plan, enabled, request.inputTokens); bodies++; return checked; } });
+      onPayload: body => {
+        request.signal.throwIfAborted();
+        const checked = codeToolsLivePayload(body, plan, enabled, request.inputTokens, prior);
+        bodies++; sent.push(structuredClone(checked));
+        return checked;
+      } });
     const u = out.record?.usage;
     if (out.status !== 'completed' || bodies < 1 || !u) return { ...key, status: 'unknown' };
+    const baseline = plan.limits.contextEstimate === SCIENCE_CODE_TOOLS_USAGE_DELTA_V2
+      ? codeToolsBodyBaseline(sent, u.input + u.cacheRead + u.cacheWrite + u.output) : undefined;
+    if (baseline) last = { frame: request.frame, turn: request.turn, baseline };
     return { ...key, status: 'known', usage: { input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite }, message: out.message };
   };
 }
@@ -185,6 +204,7 @@ const failedEndpoints = new Set<string>();
 export async function runWorkflowGoalCodeToolsLive(input: CodeToolsLiveInput): Promise<CodeToolsSummary> {
   const { plan, capture, definition, spec } = input;
   assertCodeToolsLiveSpec(spec);
+  if (plan.limits.contextEstimate === SCIENCE_CODE_TOOLS_USAGE_DELTA) fail('CONTEXT_ESTIMATE_RETIRED');
   if (failedEndpoints.has(input.docker.endpoint)) fail('DOCKER_FENCED');
   const envelope = codeToolsLiveEnvelope(spec.qualification!.model);
   const committed = goalExecutionDockerInputs(capture).commitment, snapshot = goalExecutionCapturedSnapshot(capture);
