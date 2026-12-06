@@ -81,6 +81,28 @@ function brokerError(): Error {
 	return new Error("Goal SDK private transport stopped");
 }
 
+/** The pinned Codex adapter builds its Responses body without the output cap.
+ * Add the declared cap as `max_output_tokens` (the Codex backend honors it as a
+ * hard cap that includes reasoning) so the strict wire guard can still verify the
+ * exact value before any HTTPS request. A body that is not a plain object or
+ * already carries a different value is refused; nothing else is changed. */
+export function goalSdkCodexDeclaredCapPayload(body: unknown, maxTokens: unknown): Record<string, unknown> {
+	if (
+		body === null ||
+		typeof body !== "object" ||
+		Array.isArray(body) ||
+		Object.getPrototypeOf(body) !== Object.prototype ||
+		typeof maxTokens !== "number" ||
+		!Number.isSafeInteger(maxTokens) ||
+		maxTokens < 1
+	)
+		throw brokerError();
+	const existing = Object.getOwnPropertyDescriptor(body, "max_output_tokens");
+	if (existing && (!("value" in existing) || !Object.is(existing.value, maxTokens)))
+		throw brokerError();
+	return { ...(body as Record<string, unknown>), max_output_tokens: maxTokens };
+}
+
 /** Realm-local broker. Native fetch is never saved or called. The only outbound
  * transport is this ORIGINAL private port. Exported solely for component tests;
  * production installs it before importing any stock SDK module. */
@@ -653,6 +675,9 @@ async function runOriginalWorker(value: unknown): Promise<void> {
 				disableContinuation: true,
 				cacheRetention: "none",
 				timeoutMs: limits.wallMs,
+				...(request.model.api === "openai-codex-responses"
+					? { onPayload: (body: unknown) => goalSdkCodexDeclaredCapPayload(body, request.options.maxTokens) }
+					: {}),
 				onProviderStreamEvent: (event: unknown) => {
 					usageObserved ||= goalSdkObservedUsage(request.model.api, event);
 					record("provider", event);
