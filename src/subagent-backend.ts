@@ -3572,7 +3572,8 @@ export async function launchSubagentTask(
 			...(taskTimeoutMs === undefined ? {} : { timeoutMs: taskTimeoutMs }),
 			runsDir,
 			correlationId,
-			...(sessionId === undefined ? {} : { sessionId }),
+			// The engine keeps headless sessions by default; only workflow-owned IDs may persist.
+			...(sessionId === undefined ? { session: { keep: false } } : { sessionId }),
 			...(durableBarrierDescriptor === undefined
 				? {}
 				: { durableLaunchBarrier: durableBarrierDescriptor }),
