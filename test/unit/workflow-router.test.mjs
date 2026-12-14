@@ -604,6 +604,7 @@ test("auto comparison sends bounded metadata once, has no tools, and never launc
 	setSubagentApiForTests({
 		async runSubagent(options) {
 			assert.equal(options.correlationId, WORKFLOW_AUTO_COMPARE_CORRELATION_ID);
+			assert.deepEqual(options.session, { keep: false });
 			assert.deepEqual(options.tools, []);
 			calls += 1;
 			packet = JSON.parse(options.task);
