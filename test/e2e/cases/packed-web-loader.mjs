@@ -333,7 +333,7 @@ try {
 		const subagentPackage = consumerRequire(
 			join(packageRoot, "node_modules", "@agwab", "pi-subagent", "package.json"),
 		);
-		assert.equal(subagentPackage.version, "0.8.4");
+		assert.equal(subagentPackage.version, "0.10.0");
 		const subagentRequire = createRequire(
 			join(packageRoot, "node_modules", "@agwab", "pi-subagent", "package.json"),
 		);

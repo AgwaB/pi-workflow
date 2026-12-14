@@ -1504,6 +1504,7 @@ async function runWorkflowAutoComparison(
 	const envelope = await runOneShotSubagentCall({
 		cwd: request.cwd,
 		backend: "headless",
+		session: { keep: false },
 		task: packet,
 		systemPrompt: AUTO_ROUTER_SYSTEM_PROMPT,
 		...((request.runtimeOverrides?.model ?? request.runtimeDefaults?.model)
